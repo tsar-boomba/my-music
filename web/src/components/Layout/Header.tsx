@@ -124,7 +124,7 @@ const Header: React.FC<HeaderSimpleProps> = ({ links }) => {
 				</Group>
 
 				<div className={mobileMenu} ref={menuRef}>
-					<Collapse in={opened}>{items}</Collapse>
+					<Collapse expanded={opened}>{items}</Collapse>
 				</div>
 			</Container>
 		</Paper>

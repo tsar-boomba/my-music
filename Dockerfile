@@ -1,5 +1,5 @@
 # 1. Web Build Stage
-FROM --platform=$BUILDPLATFORM node:23-bookworm-slim AS web-build
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-build
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable
