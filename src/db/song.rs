@@ -193,7 +193,7 @@ impl Song {
             intersperse(tags.iter().map(|_| "?"), ",").collect::<Box<str>>()
         );
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
 
         for tag in tags {
             query = query.bind(tag);

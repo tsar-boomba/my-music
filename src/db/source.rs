@@ -182,7 +182,7 @@ impl Source {
             unreachable!("source has no associated backend!");
         };
 
-        let req = if operator.info().full_capability().presign_read {
+        let req = if operator.info().capability().presign_read {
             match operator
                 // Actually expire later than the cache, to mitigate risk of returning an invalid url from cache
                 .presign_read_with(

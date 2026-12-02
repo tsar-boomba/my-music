@@ -14,8 +14,6 @@ pub enum ApiError {
     Db(#[from] db::Error),
     #[error("{0:?}")]
     Reqwest(#[from] reqwest::Error),
-    #[error("{0:?}")]
-    Rss(#[from] rss::Error),
     #[error("Not found")]
     NotFound,
     #[error("Unauthorized")]
@@ -46,7 +44,6 @@ impl IntoResponse for ApiError {
             Self::Io(_)
             | Self::Db(_)
             | Self::Reqwest(_)
-            | Self::Rss(_)
             | Self::Axum(_)
             | Self::InvalidWSMessage
             | Self::Symphonia(_)

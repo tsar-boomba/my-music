@@ -78,9 +78,7 @@ impl StorageBackendConfig {
     pub fn operator(&self) -> Result<Operator, Error> {
         Ok(match self {
             StorageBackendConfig::Fs(fs_config) => {
-                Operator::new(opendal::services::Fs::default().root(&fs_config.root))
-                    .unwrap()
-                    .finish()
+                Operator::new(opendal::services::Fs::default().root(&fs_config.root)).unwrap()
             }
             StorageBackendConfig::S3(s3_config) => Operator::new({
                 tracing::info!(
@@ -96,11 +94,10 @@ impl StorageBackendConfig {
                     .bucket(&s3_config.bucket)
                     .disable_config_load()
             })
-            .unwrap()
-            .finish(),
+            .unwrap(),
         }
         .layer(opendal::layers::RetryLayer::new())
-        .layer(opendal::layers::TracingLayer))
+        .layer(opendal::layers::TracingLayer::new()))
     }
 }
 
