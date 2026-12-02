@@ -197,6 +197,12 @@ pub struct AlbumPatch {
     year: Option<Option<i64>>,
     #[ts(optional)]
     artists: Option<Vec<String>>,
+    /// Put on every track, unknown tags are ignored
+    #[ts(optional)]
+    add_tag_ids: Option<Vec<i64>>,
+    /// Taken off every track
+    #[ts(optional)]
+    remove_tag_ids: Option<Vec<i64>>,
 }
 
 pub async fn patch_album(
@@ -255,6 +261,31 @@ pub async fn patch_album(
         .fetch_all(&mut *tx)
         .await
         .map_err(select("tracks"))?;
+    for tag_id in patch.add_tag_ids.unwrap_or_default() {
+        sqlx::query!(
+            r#"
+            INSERT OR IGNORE INTO track_tags (track_id, tag_id)
+            SELECT t.id, tag.id FROM tracks t JOIN tags tag ON tag.id = $2
+            WHERE t.album_id = $1
+            "#,
+            album_id,
+            tag_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Insert("track_tags", e))?;
+    }
+    for tag_id in patch.remove_tag_ids.unwrap_or_default() {
+        sqlx::query!(
+            "DELETE FROM track_tags WHERE tag_id = $1 AND track_id IN (SELECT id FROM tracks WHERE album_id = $2)",
+            tag_id,
+            album_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Delete("track_tags", e))?;
+    }
+
     write_tags_for(&track_ids, &mut tx).await?;
     tx.commit()
         .await

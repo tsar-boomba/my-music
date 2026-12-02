@@ -25,9 +25,9 @@ import { Dispatch, SetStateAction, useState } from 'react';
 import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames } from './uploadMusic';
 import { mutate } from 'swr';
 import { closeAllModals } from '@mantine/modals';
-import { apiSend, apiUrl } from '../../api';
+import { apiUrl } from '../../api';
+import { resolveTags } from '../../utils/tags';
 import { useLibrary } from '../../utils/maps';
-import { Tag } from '../../types/Tag';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
 
@@ -141,7 +141,10 @@ export const AddSongModal = () => {
 		setError('');
 		setLoading(true);
 		try {
-			const tagIds = await resolveTags(included.flatMap((d) => groupTags[d.group] ?? []));
+			const tagIds = await resolveTags(
+				included.flatMap((d) => groupTags[d.group] ?? []),
+				library?.tagsArray ?? [],
+			);
 			await commitUpload(
 				session.id,
 				included.map((d) => ({
@@ -170,17 +173,6 @@ export const AddSongModal = () => {
 		} finally {
 			setLoading(false);
 		}
-	};
-
-	/** Tag names to ids, creating new ones */
-	const resolveTags = async (names: string[]) => {
-		const ids = new Map(library?.tagsArray.map((tag) => [tag.name.toLowerCase(), tag.id]));
-		for (const name of names) {
-			if (ids.has(name.toLowerCase())) continue;
-			const tag = await apiSend<Tag>('/tags', 'POST', { name });
-			ids.set(name.toLowerCase(), tag.id);
-		}
-		return ids;
 	};
 
 	const cancel = async () => {

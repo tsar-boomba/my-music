@@ -6,6 +6,7 @@ import { apiSend } from '../../api';
 import { AlbumPatch } from '../../types/AlbumPatch';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
 import { useLibrary } from '../../utils/maps';
+import { resolveTags } from '../../utils/tags';
 
 const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 	const { library, mutate } = useLibrary();
@@ -14,16 +15,34 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 	const [artists, setArtists] = useState(
 		album.artistIds.flatMap((id) => library?.artists.get(id)?.name ?? []),
 	);
+	// Tags every song has can be edited, ones only some have are left alone
+	const tracks = library?.tracksArray.filter((t) => t.albumId === album.id) ?? [];
+	const tagName = (id: number) => library?.tags.get(id)?.name;
+	const sharedIds = tracks.length
+		? tracks[0].tagIds.filter((id) => tracks.every((t) => t.tagIds.includes(id)))
+		: [];
+	const someNames = [...new Set(tracks.flatMap((t) => t.tagIds))]
+		.filter((id) => !sharedIds.includes(id))
+		.flatMap((id) => tagName(id) ?? []);
+	const [tags, setTags] = useState(() => sharedIds.flatMap((id) => tagName(id) ?? []));
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState('');
 	const [confirming, setConfirming] = useState(false);
 	const navigate = useNavigate();
 
 	const save = async () => {
-		const body: AlbumPatch = { title: title.trim(), year, artists };
 		setSaving(true);
 		setError('');
 		try {
+			const ids = await resolveTags(tags, library?.tagsArray ?? []);
+			const tagIds = tags.map((name) => ids.get(name.toLowerCase())!);
+			const body: AlbumPatch = {
+				title: title.trim(),
+				year,
+				artists,
+				addTagIds: tagIds.filter((id) => !sharedIds.includes(id)),
+				removeTagIds: sharedIds.filter((id) => !tagIds.includes(id)),
+			};
 			await apiSend(`/albums/${album.id}`, 'PATCH', body);
 			await mutate();
 			closeAllModals();
@@ -64,6 +83,18 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				data={[...(library?.artists.values() ?? [])].map((a) => a.name)}
 				value={artists}
 				onChange={setArtists}
+			/>
+			<TagsInput
+				label='Tags'
+				description={
+					tracks.length
+						? `On all ${tracks.length} songs${someNames.length ? `, some also have ${someNames.join(', ')}` : ''}`
+						: 'No songs to tag'
+				}
+				disabled={!tracks.length}
+				data={library?.tagsArray.map((tag) => tag.name) ?? []}
+				value={tags}
+				onChange={setTags}
 			/>
 			{error && <Text c='red'>{error}</Text>}
 			{confirming && <Text size='sm'>Its songs stay in the library without an album.</Text>}
