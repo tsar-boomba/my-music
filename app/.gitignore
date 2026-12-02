@@ -1,3 +1,4 @@
 /gen/
+/node_modules/
 # Built from web/setup.html by `pnpm build:setup`
 /setup/

@@ -116,13 +116,57 @@ fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
 }
 
 fn window(app: &AppHandle, url: WebviewUrl) -> Result<(), String> {
-    WebviewWindowBuilder::new(app, WINDOW, url)
+    let builder = WebviewWindowBuilder::new(app, WINDOW, url.clone());
+    // Phones are full screen
+    #[cfg(desktop)]
+    let builder = builder
         .title("My Music")
         .inner_size(1100.0, 800.0)
-        .min_inner_size(360.0, 500.0)
-        .build()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .min_inner_size(360.0, 500.0);
+    #[cfg(mobile)]
+    let retry = resolve(app, &url);
+    let window = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(mobile)]
+    if let Some(url) = retry {
+        retry_first_load(window, url);
+    }
+    #[cfg(desktop)]
+    let _ = window;
+    Ok(())
+}
+
+/// Where a window's url points, to load it again
+#[cfg(mobile)]
+fn resolve(app: &AppHandle, url: &WebviewUrl) -> Option<Url> {
+    match url {
+        WebviewUrl::External(url) => Some(url.clone()),
+        WebviewUrl::App(path) => {
+            let base = match &app.config().build.dev_url {
+                Some(dev) if tauri::is_dev() => dev.clone(),
+                _ => Url::parse("tauri://localhost/").ok()?,
+            };
+            base.join(&path.to_string_lossy()).ok()
+        }
+        _ => None,
+    }
+}
+
+/// iOS fails the first local network load while it settles the permission,
+/// leaving the page blank, so try again a few times
+#[cfg(mobile)]
+fn retry_first_load(window: WebviewWindow, url: Url) {
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            match window.url() {
+                Ok(now) if now.scheme() == "about" => {
+                    tracing::info!("retrying {url}");
+                    window.navigate(url.clone()).ok();
+                }
+                _ => return,
+            }
+        }
+    });
 }
 
 /// From the setup page
