@@ -4,4 +4,4 @@ export type PlaylistInput = { name?: string,
 /**
  * Replaces the tracks, unknown ids are dropped
  */
-trackIds?: Array<number>, };
+trackIds?: Array<number>, radio?: boolean, radioShuffle?: boolean, };

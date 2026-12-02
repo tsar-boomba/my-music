@@ -55,6 +55,30 @@ pub struct Config {
     /// Rewrite tags in originals too, not just transcodes
     #[serde(default = "default_true")]
     pub write_tags_to_originals: bool,
+
+    /// Broadcast the library as moq-radio stations, off when unset
+    #[serde(default = "default_radio_config")]
+    pub radio: Option<RadioConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RadioConfig {
+    /// Relay to publish to
+    pub relay: url::Url,
+    /// Broadcast path of the top station, tags and playlists go under it
+    #[serde(default = "default_radio_path")]
+    pub path: String,
+    /// Shown for the top station
+    #[serde(default = "default_radio_name")]
+    pub name: String,
+}
+
+fn default_radio_path() -> String {
+    "my-music".into()
+}
+
+fn default_radio_name() -> String {
+    "My Music".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,7 +132,7 @@ fn default_true() -> bool {
 }
 
 fn default_max_concurrent() -> usize {
-    2
+    4
 }
 
 fn dev_domain() -> Uri {
@@ -192,4 +216,16 @@ fn default_storage_backend() -> Arc<StorageBackendConfig> {
 
 fn default_yt_dlp_cookies_path() -> Arc<str> {
     Arc::from("cookies.txt")
+}
+
+fn default_radio_config() -> Option<RadioConfig> {
+    if cfg!(debug_assertions) {
+        Some(RadioConfig {
+            name: default_radio_name(),
+            path: default_radio_path(),
+            relay: "https://cdn.moq.dev/anon/moq-radio/test".parse().unwrap()
+        })
+    } else {
+        None
+    }
 }

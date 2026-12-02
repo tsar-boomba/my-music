@@ -1,4 +1,15 @@
-import { Button, Center, Group, Loader, Stack, Text, TextInput, Title } from '@mantine/core';
+import {
+	Button,
+	Center,
+	Group,
+	Loader,
+	SegmentedControl,
+	Stack,
+	Switch,
+	Text,
+	TextInput,
+	Title,
+} from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
@@ -98,6 +109,30 @@ export const Playlist = () => {
 				</Button>
 				<Text c='dimmed'>{tracks.length} songs</Text>
 			</Group>
+			{playlist.radioPath && (
+				<Group gap='xs'>
+					<Switch
+						label='Radio station'
+						checked={playlist.radio}
+						onChange={(e) => updatePlaylist(playlist.id, { radio: e.currentTarget.checked }).catch(console.error)}
+					/>
+					{playlist.radio && (
+						<>
+							<SegmentedControl
+								size='xs'
+								data={['In order', 'Shuffle']}
+								value={playlist.radioShuffle ? 'Shuffle' : 'In order'}
+								onChange={(v) =>
+									updatePlaylist(playlist.id, { radioShuffle: v === 'Shuffle' }).catch(console.error)
+								}
+							/>
+							<Text size='sm' c='dimmed'>
+								{playlist.radioPath}
+							</Text>
+						</>
+					)}
+				</Group>
+			)}
 			<TrackList tracks={tracks} actions={actions} />
 		</Stack>
 	);

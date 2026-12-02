@@ -20,6 +20,11 @@ pub struct Playlist {
     pub name: String,
     /// In order, may repeat
     pub track_ids: Vec<i64>,
+    /// Has its own radio station
+    pub radio: bool,
+    pub radio_shuffle: bool,
+    /// Where its station is or would be, unset when the server has no radio
+    pub radio_path: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -33,6 +38,10 @@ pub struct PlaylistInput {
     /// Replaces the tracks, unknown ids are dropped
     #[ts(optional)]
     track_ids: Option<Vec<i64>>,
+    #[ts(optional)]
+    radio: Option<bool>,
+    #[ts(optional)]
+    radio_shuffle: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -124,6 +133,22 @@ pub async fn patch(
             .execute(&mut *tx)
             .await
             .map_err(|e| db::Error::Update("playlists", e))?;
+    }
+    if let Some(radio) = input.radio {
+        sqlx::query!("UPDATE playlists SET radio = $1 WHERE id = $2", radio, id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Update("playlists", e))?;
+    }
+    if let Some(shuffle) = input.radio_shuffle {
+        sqlx::query!(
+            "UPDATE playlists SET radio_shuffle = $1 WHERE id = $2",
+            shuffle,
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Update("playlists", e))?;
     }
     if let Some(track_ids) = input.track_ids {
         sqlx::query!("DELETE FROM playlist_tracks WHERE playlist_id = $1", id)
@@ -289,7 +314,7 @@ async fn get_one(username: &str, id: i64, state: &State) -> Result<Playlist, Api
 async fn load(username: &str, id: Option<i64>, state: &State) -> Result<Vec<Playlist>, ApiError> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, name, created_at AS "created_at!: String", updated_at AS "updated_at!: String"
+        SELECT id, name, radio, radio_shuffle, created_at AS "created_at!: String", updated_at AS "updated_at!: String"
         FROM playlists
         WHERE username = $1 AND ($2 IS NULL OR id = $2)
         ORDER BY updated_at DESC, id DESC
@@ -322,9 +347,12 @@ async fn load(username: &str, id: Option<i64>, state: &State) -> Result<Vec<Play
     Ok(rows
         .into_iter()
         .map(|r| Playlist {
+            radio_path: crate::radio::playlist_path(&state.config, username, &r.name),
             track_ids: tracks.remove(&r.id).unwrap_or_default(),
             id: r.id,
             name: r.name,
+            radio: r.radio,
+            radio_shuffle: r.radio_shuffle,
             created_at: r.created_at,
             updated_at: r.updated_at,
         })

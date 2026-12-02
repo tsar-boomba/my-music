@@ -28,7 +28,13 @@ export const updatePlaylist = async (id: number, input: PlaylistInput) => {
 			optimisticData: (current) =>
 				current?.map((p) =>
 					p.id === id
-						? { ...p, name: input.name?.trim() || p.name, trackIds: input.trackIds ?? p.trackIds }
+						? {
+								...p,
+								name: input.name?.trim() || p.name,
+								trackIds: input.trackIds ?? p.trackIds,
+								radio: input.radio ?? p.radio,
+								radioShuffle: input.radioShuffle ?? p.radioShuffle,
+							}
 						: p,
 				) ?? [],
 			rollbackOnError: true,

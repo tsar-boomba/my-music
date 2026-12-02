@@ -4,4 +4,12 @@ export type Playlist = { id: number, name: string,
 /**
  * In order, may repeat
  */
-trackIds: Array<number>, createdAt: string, updatedAt: string, };
+trackIds: Array<number>, 
+/**
+ * Has its own radio station
+ */
+radio: boolean, radioShuffle: boolean, 
+/**
+ * Where its station is or would be, unset when the server has no radio
+ */
+radioPath: string | null, createdAt: string, updatedAt: string, };

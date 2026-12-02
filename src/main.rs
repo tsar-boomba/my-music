@@ -21,6 +21,7 @@ mod config;
 mod db;
 mod error;
 mod jobs;
+mod radio;
 mod static_files;
 
 fn main() -> color_eyre::Result<()> {
@@ -75,6 +76,7 @@ async fn server(config: Config) -> color_eyre::Result<()> {
 
     jobs::start(sqlite.clone(), config.clone()).await?;
     api::spawn_upload_cleanup(config.clone(), sqlite.clone());
+    radio::spawn(config.clone(), sqlite.clone());
 
     let api_router = api_router(config.clone(), sqlite)?;
 
