@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use opendal::Operator;
 use rustc_hash::FxHashMap;
@@ -82,6 +85,11 @@ impl DBStorageBackend {
     }
 }
 
+/// Stalled connections error out instead of hanging forever
+const STORAGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per read or write call, a part can wait behind others on a slow link
+const STORAGE_IO_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 impl StorageBackendConfig {
     pub fn operator(&self) -> Result<Operator, Error> {
         Ok(match self {
@@ -107,8 +115,15 @@ impl StorageBackendConfig {
             })
             .unwrap(),
         }
+        // Timeout goes before retry so each attempt gets its own. Generous for slow uplinks
+        .layer(
+            opendal::layers::TimeoutLayer::new()
+                .with_timeout(STORAGE_TIMEOUT)
+                .with_io_timeout(STORAGE_IO_TIMEOUT),
+        )
         .layer(opendal::layers::RetryLayer::new())
-        .layer(opendal::layers::TracingLayer::new()))
+        .layer(opendal::layers::TracingLayer::new())
+        .layer(super::upload_progress::UploadProgressLayer))
     }
 }
 

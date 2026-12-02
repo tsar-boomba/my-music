@@ -8,6 +8,7 @@ pub mod library;
 pub mod storage_backend;
 pub mod tag;
 pub mod track;
+pub mod upload_progress;
 pub mod user;
 
 pub use album::Album;

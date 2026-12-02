@@ -1,6 +1,6 @@
 use std::{
     path::Path,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, atomic::AtomicI64},
     time::{Duration, Instant},
 };
 
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Pool, prelude::*};
 use tokio::{io::AsyncReadExt, sync::RwLock};
 
-use super::{Error, StorageBackend};
+use super::{Error, StorageBackend, upload_progress::Tracked};
 
 /// S3 multipart part size, it needs at least 5MiB
 const PART_SIZE: usize = 8 * 1024 * 1024;
@@ -121,6 +121,7 @@ impl Asset {
         mime_type: &str,
         file: &Path,
         sha256: &str,
+        sent: Arc<AtomicI64>,
         executor: &Pool<super::DB>,
     ) -> Result<Self, Error> {
         let operator = backend.operator().await?;
@@ -138,6 +139,7 @@ impl Asset {
         .last_insert_rowid();
 
         let path = media_path(id, 0, mime_type);
+        let tracked = Tracked::new(&path, sent);
         if let Err(err) = Self::stream_to(&operator, &path, file).await {
             sqlx::query!("DELETE FROM assets WHERE id = $1", id)
                 .execute(executor)
@@ -145,6 +147,7 @@ impl Asset {
                 .ok();
             return Err(err);
         }
+        tracked.finish(size);
 
         sqlx::query!("UPDATE assets SET path = $1 WHERE id = $2", path, id)
             .execute(executor)

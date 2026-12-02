@@ -381,7 +381,8 @@ pub struct CommitProgress {
 struct Committing {
     files_done: AtomicI64,
     files_total: i64,
-    bytes_done: AtomicI64,
+    /// Counted as storage accepts each part
+    bytes_done: Arc<AtomicI64>,
     bytes_total: i64,
     result: StdMutex<Option<Result<Vec<i64>, String>>>,
 }
@@ -474,7 +475,7 @@ pub async fn commit(
     let progress = Arc::new(Committing {
         files_done: AtomicI64::new(0),
         files_total: checked.len() as i64,
-        bytes_done: AtomicI64::new(0),
+        bytes_done: Default::default(),
         bytes_total,
         result: StdMutex::new(None),
     });
@@ -485,7 +486,16 @@ pub async fn commit(
 
     let initial = progress.progress();
     tokio::spawn(async move {
+        tracing::info!(
+            "commit {session_id}: storing {} files, {} MB",
+            progress.files_total,
+            progress.bytes_total / 1_000_000
+        );
+        let started = std::time::Instant::now();
         let res = commit_tracks(&state, &backend, session_id, &commit, checked, &progress).await;
+        if res.is_ok() {
+            tracing::info!("commit {session_id}: done in {:.1?}", started.elapsed());
+        }
         if let Err(err) = &res {
             tracing::error!("commit of upload {session_id} failed: {err:?}");
         }
@@ -559,12 +569,20 @@ async fn commit_tracks(
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?,
             };
-            let asset = Asset::store_file(backend, &mime, &path, &sha256, &state.sqlite).await?;
-            // Whole files only, the writer buffers ahead of what's actually stored
-            progress
-                .bytes_done
-                .fetch_add(asset.size.unwrap_or_default(), Ordering::Relaxed);
-            progress.files_done.fetch_add(1, Ordering::Relaxed);
+            let asset = Asset::store_file(
+                backend,
+                &mime,
+                &path,
+                &sha256,
+                progress.bytes_done.clone(),
+                &state.sqlite,
+            )
+            .await?;
+            let done = progress.files_done.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                "commit {session_id}: stored {done}/{} files",
+                progress.files_total
+            );
             Ok(asset)
         })
         .buffered(COMMIT_CONCURRENCY)
