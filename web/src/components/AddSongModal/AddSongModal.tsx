@@ -32,8 +32,16 @@ import { resolveTags } from '../../utils/tags';
 import { useLibrary } from '../../utils/maps';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
+import { isZip, unzipMusic } from './unzip';
 
-const ACCEPTED_MIME_TYPES = ['audio/*', 'image/jpeg', 'image/png', 'image/webp'];
+const ACCEPTED_MIME_TYPES = [
+	'audio/*',
+	'image/jpeg',
+	'image/png',
+	'image/webp',
+	'application/zip',
+	'application/x-zip-compressed',
+];
 
 /** Editable copy of a staged file's tags, names are comma separated */
 type Draft = {
@@ -366,15 +374,39 @@ export const AddSongModal = () => {
 
 export function Dropzone({
 	setFiles,
+	loading,
 	...props
 }: Partial<DropzoneProps> & {
 	setFiles: Dispatch<SetStateAction<FileWithPath[]>>;
 }) {
+	const [unzipping, setUnzipping] = useState(false);
+	const [unzipError, setUnzipError] = useState<string | null>(null);
+
+	const onDrop = async (dropped: FileWithPath[]) => {
+		setFiles((prev) => [...prev, ...dropped.filter((f) => !isZip(f))]);
+		const zips = dropped.filter(isZip);
+		if (!zips.length) return;
+		setUnzipping(true);
+		setUnzipError(null);
+		for (const zip of zips) {
+			try {
+				const inner = await unzipMusic(zip);
+				setFiles((prev) => [...prev, ...inner]);
+			} catch (err) {
+				console.error(err);
+				setUnzipError(`Couldn't unzip ${zip.name}`);
+			}
+		}
+		setUnzipping(false);
+	};
+
 	return (
+		<>
 		<MantineDropzone
-			onDrop={(files) => setFiles((prev) => [...prev, ...files])}
+			onDrop={onDrop}
 			onReject={(files) => console.log('rejected files', files)}
 			accept={ACCEPTED_MIME_TYPES}
+			loading={loading || unzipping}
 			{...props}
 		>
 			<Group
@@ -398,10 +430,16 @@ export function Dropzone({
 						Drag music here or click to select files
 					</Text>
 					<Text size='sm' c='dimmed' inline mt={7}>
-						Attach as many files as you like, whole albums and their cover images too
+						Attach as many files as you like, whole albums and their cover images too, or zips of them
 					</Text>
 				</div>
 			</Group>
 		</MantineDropzone>
+		{unzipError && (
+			<Text size='sm' c='red'>
+				{unzipError}
+			</Text>
+		)}
+		</>
 	);
 }
