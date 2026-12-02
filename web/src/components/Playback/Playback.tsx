@@ -10,6 +10,7 @@ import {
 	Badge,
 	Box,
 	Group,
+	Menu,
 	Progress,
 	Stack,
 	Text,
@@ -19,6 +20,7 @@ import * as classes from './Playback.css';
 import {
 	TbArrowsShuffle,
 	TbArrowsShuffle2,
+	TbCheck,
 	TbDeviceSpeaker,
 	TbDeviceSpeakerOff,
 	TbPlayerPause,
@@ -80,6 +82,18 @@ const fileTypeFromMime = (mimeType: string): string => {
 	return fileType;
 };
 
+/** "original - flac · 1429 kbps", the codec is left out when it's the format */
+const renditionLabel = (rendition: Rendition) => {
+	const format = fileTypeFromMime(rendition.mimeType);
+	const codec =
+		rendition.kind === 'original' && rendition.codec !== format
+			? rendition.codec
+			: null;
+	const bitrate =
+		rendition.bitrateKbps != null ? `${rendition.bitrateKbps} kbps` : null;
+	return `${rendition.kind} - ${[codec, format, bitrate].filter(Boolean).join(' · ')}`;
+};
+
 export const Playback = ({
 	track,
 	album,
@@ -118,10 +132,15 @@ export const Playback = ({
 		playPrev,
 	});
 	const [preferOriginal] = usePreferOriginal();
-	const selectedRendition = pickRendition(track.renditions, preferOriginal) ?? null;
+	const selectedRendition =
+		pickRendition(track.renditions, preferOriginal) ?? null;
 	// Locked when the track starts, a new transcode waits for the next play
-	const [playing, setPlaying] = useState<{ trackId: number; rendition: Rendition } | null>(null);
-	const shownRendition = playing?.trackId === track.id ? playing.rendition : selectedRendition;
+	const [playing, setPlaying] = useState<{
+		trackId: number;
+		rendition: Rendition;
+	} | null>(null);
+	const shownRendition =
+		playing?.trackId === track.id ? playing.rendition : selectedRendition;
 	const theme = useMantineTheme();
 
 	const updatePositionState = () => {
@@ -353,7 +372,10 @@ export const Playback = ({
 			const delta = audio.currentTime - last;
 			last = audio.currentTime;
 			if (delta > 0 && delta < 2) listened += delta;
-			if (!recorded && listened >= Math.min(30, (audio.duration || Infinity) / 2)) {
+			if (
+				!recorded &&
+				listened >= Math.min(30, (audio.duration || Infinity) / 2)
+			) {
 				recorded = true;
 				recordPlay(track.id).catch(console.error);
 			}
@@ -361,6 +383,24 @@ export const Playback = ({
 		audio.addEventListener('timeupdate', onTimeUpdate);
 		return () => audio.removeEventListener('timeupdate', onTimeUpdate);
 	}, [track.id, playCount]);
+
+	// Swaps the file in place, keeping the position and whether it was playing
+	const switchRendition = (rendition: Rendition) => {
+		if (rendition.assetId === shownRendition?.assetId) return;
+		const audio = audioRef.current;
+		const time = audio.currentTime;
+		const wasPaused = audio.paused;
+		setPlaying({ trackId: track.id, rendition });
+		audio.addEventListener(
+			'loadedmetadata',
+			() => {
+				audio.currentTime = time;
+				if (!wasPaused) audio.play();
+			},
+			{ once: true },
+		);
+		audio.src = streamUrl(track.id, rendition.kind);
+	};
 
 	// Handle track changes
 	useEffect(() => {
@@ -402,19 +442,45 @@ export const Playback = ({
 		<Box className={classes.base}>
 			<Stack gap='xs' align='stretch'>
 				<Group wrap='nowrap' align='center'>
-					<AlbumCover
-						track={track}
-						album={album}
-						canOpenModal
-					/>
+					<AlbumCover track={track} album={album} canOpenModal />
 					<Stack gap='xs' flex='1' style={{ overflow: 'hidden' }}>
 						<Group gap='xs' align='center' wrap='nowrap'>
-							<Badge
-								variant='light'
-								styles={{ label: { overflow: 'visible' } }}
-							>
-								{shownRendition.codec ?? fileTypeFromMime(shownRendition.mimeType)}
-							</Badge>
+							<Menu shadow='md' position='top-start'>
+								<Menu.Target>
+									<Badge
+										component='button'
+										variant='light'
+										style={{ cursor: 'pointer', border: 'none' }}
+										styles={{ label: { overflow: 'visible' } }}
+									>
+										{shownRendition.codec ??
+											fileTypeFromMime(shownRendition.mimeType)}
+									</Badge>
+								</Menu.Target>
+								<Menu.Dropdown>
+									{[...track.renditions]
+										.sort(
+											(a, b) =>
+												Number(b.kind === 'original') -
+												Number(a.kind === 'original'),
+										)
+										.map((rendition) => (
+											<Menu.Item
+												key={rendition.assetId}
+												leftSection={
+													rendition.assetId === shownRendition.assetId ? (
+														<TbCheck />
+													) : (
+														<Box w={14} />
+													)
+												}
+												onClick={() => switchRendition(rendition)}
+											>
+												{renditionLabel(rendition)}
+											</Menu.Item>
+										))}
+								</Menu.Dropdown>
+							</Menu>
 							<Text
 								size='lg'
 								fw={600}

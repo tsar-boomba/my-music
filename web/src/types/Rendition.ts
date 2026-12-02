@@ -3,4 +3,12 @@
 /**
  * A file for a track, either the original or a transcode
  */
-export type Rendition = { assetId: number, kind: string, mimeType: string, codec: string | null, bitrateKbps: number | null, };
+export type Rendition = { assetId: number, kind: string, mimeType: string, codec: string | null, 
+/**
+ * mp4, flac, ogg...
+ */
+container: string | null, 
+/**
+ * Probed from the file when the rendition doesn't say
+ */
+bitrateKbps: number | null, };

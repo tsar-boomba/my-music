@@ -32,6 +32,9 @@ pub struct Rendition {
     pub kind: String,
     pub mime_type: String,
     pub codec: Option<String>,
+    /// mp4, flac, ogg...
+    pub container: Option<String>,
+    /// Probed from the file when the rendition doesn't say
     pub bitrate_kbps: Option<i64>,
 }
 
@@ -111,7 +114,8 @@ impl Track {
         sqlx::query_as!(
             Rendition,
             r#"
-            SELECT r.asset_id, r.kind, a.mime_type, a.codec, r.bitrate_kbps
+            SELECT r.asset_id, r.kind, a.mime_type, a.codec, a.container,
+                COALESCE(r.bitrate_kbps, a.bitrate / 1000) AS bitrate_kbps
             FROM renditions r JOIN assets a ON a.id = r.asset_id
             WHERE r.track_id = $1
             "#,
