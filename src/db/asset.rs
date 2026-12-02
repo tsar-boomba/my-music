@@ -1,0 +1,181 @@
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+use axum::body::Bytes;
+use opendal::Operator;
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use sqlx::{Pool, prelude::*};
+use tokio::sync::RwLock;
+
+use super::{Error, StorageBackend};
+
+/// A stored blob, audio or image
+#[derive(Debug, Clone, FromRow, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/Asset.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: i64,
+    pub storage_backend_name: String,
+    pub path: String,
+    pub rev: i64,
+    pub mime_type: String,
+    pub size: Option<i64>,
+    pub upload_sha256: Option<String>,
+    pub codec: Option<String>,
+    pub container: Option<String>,
+    pub bitrate: Option<i64>,
+    pub sample_rate: Option<i64>,
+    pub bit_depth: Option<i64>,
+    pub channels: Option<i64>,
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
+    pub created_at: jiff::civil::DateTime,
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
+    pub updated_at: jiff::civil::DateTime,
+}
+
+/// 6 days
+const URL_VALID_FOR: Duration = Duration::from_secs(6 * 24 * 60 * 60);
+
+/// Presigned urls by (asset id, rev)
+static URL_CACHE: LazyLock<RwLock<FxHashMap<(i64, i64), (Instant, http::Uri)>>> =
+    LazyLock::new(Default::default);
+
+impl Asset {
+    pub async fn get_all(
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Vec<Self>, Error> {
+        sqlx::query_as!(Asset, "SELECT * FROM assets")
+            .fetch_all(executor)
+            .await
+            .map_err(|e| Error::Select("assets", e))
+    }
+
+    pub async fn get_by_id(
+        id: i64,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Option<Self>, Error> {
+        sqlx::query_as!(Asset, "SELECT * FROM assets WHERE id = $1", id)
+            .fetch_optional(executor)
+            .await
+            .map_err(|e| Error::Select("assets", e))
+    }
+
+    /// Writes data to `media/` in the backend and inserts a row for it
+    pub async fn store_new(
+        backend: &StorageBackend,
+        mime_type: &str,
+        data: Bytes,
+        executor: &Pool<super::DB>,
+    ) -> Result<Self, Error> {
+        let operator = backend.operator().await?;
+        let size = data.len() as i64;
+        // Insert first to get the id the path is built from
+        let id = sqlx::query!(
+            "INSERT INTO assets (storage_backend_name, path, mime_type, size) VALUES ($1, '', $2, $3)",
+            backend.name,
+            mime_type,
+            size
+        )
+        .execute(executor)
+        .await
+        .map_err(|e| Error::Insert("assets", e))?
+        .last_insert_rowid();
+
+        let path = media_path(id, 0, mime_type);
+        if let Err(err) = operator.write(&path, data).await {
+            sqlx::query!("DELETE FROM assets WHERE id = $1", id)
+                .execute(executor)
+                .await
+                .ok();
+            return Err(Error::Storage(Box::new(err)));
+        }
+
+        sqlx::query!("UPDATE assets SET path = $1 WHERE id = $2", path, id)
+            .execute(executor)
+            .await
+            .map_err(|e| Error::Update("assets", e))?;
+
+        Self::get_by_id(id, executor)
+            .await?
+            .ok_or_else(|| Error::InvalidRow("assets", format!("asset {id} vanished")))
+    }
+
+    pub async fn operator(
+        &self,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Operator, Error> {
+        let Some(operator) =
+            StorageBackend::operator_by_name(&self.storage_backend_name, executor).await?
+        else {
+            // foreign key constraints should make this impossible
+            unreachable!("asset has no associated backend!");
+        };
+        Ok(operator)
+    }
+
+    /// Presigned url for reading this asset, if its backend supports it
+    pub async fn presigned_url(
+        &self,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Option<http::Uri>, Error> {
+        let key = (self.id, self.rev);
+        if let Some((inserted_at, uri)) = URL_CACHE.read().await.get(&key)
+            && inserted_at.elapsed() <= URL_VALID_FOR
+        {
+            return Ok(Some(uri.clone()));
+        }
+
+        let operator = self.operator(executor).await?;
+        if !operator.info().capability().presign_read {
+            return Ok(None);
+        }
+
+        // Actually expire later than the cache, to mitigate risk of returning an invalid url from cache
+        let presigned = match operator
+            .presign_read_with(
+                &self.path,
+                URL_VALID_FOR + Duration::from_secs((24 * 60 * 60) - 1),
+            )
+            .override_content_type(&self.mime_type)
+            .override_cache_control(&format!(
+                "private, max-age={}, immutable",
+                URL_VALID_FOR.as_secs()
+            ))
+            .await
+        {
+            Ok(presigned) => presigned,
+            Err(err) => {
+                tracing::error!("error creating presigned url, falling back to api: {err:?}");
+                return Ok(None);
+            }
+        };
+
+        let uri = presigned.uri().clone();
+        URL_CACHE
+            .write()
+            .await
+            .insert(key, (Instant::now(), uri.clone()));
+        Ok(Some(uri))
+    }
+}
+
+pub fn media_path(id: i64, rev: i64, mime_type: &str) -> String {
+    format!("media/{id}-{rev}.{}", extension_for(mime_type))
+}
+
+fn extension_for(mime_type: &str) -> &str {
+    match mime_type {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/flac" => "flac",
+        "audio/ogg" => "ogg",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        other => other.split_once('/').map_or("bin", |(_, sub)| sub),
+    }
+}

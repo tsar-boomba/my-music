@@ -1,0 +1,173 @@
+use serde::Serialize;
+use sqlx::{Pool, prelude::*};
+
+use super::{Asset, Error};
+
+#[derive(Debug, FromRow, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/Track.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub id: i64,
+    pub title: String,
+    pub album_id: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub track_no: Option<i64>,
+    pub duration_ms: Option<i64>,
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
+    pub created_at: jiff::civil::DateTime,
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
+    pub updated_at: jiff::civil::DateTime,
+}
+
+/// A file for a track, either the original or a transcode
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/Rendition.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct Rendition {
+    pub asset_id: i64,
+    pub kind: String,
+    pub mime_type: String,
+    pub bitrate_kbps: Option<i64>,
+}
+
+pub const ORIGINAL: &str = "original";
+pub const OPUS: &str = "opus";
+
+impl Track {
+    pub async fn get_all(
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Vec<Self>, Error> {
+        sqlx::query_as!(Track, "SELECT * FROM tracks")
+            .fetch_all(executor)
+            .await
+            .map_err(|e| Error::Select("tracks", e))
+    }
+
+    pub async fn insert(
+        title: &str,
+        album_id: Option<i64>,
+        conn: &mut super::Conn,
+    ) -> Result<i64, Error> {
+        sqlx::query!(
+            "INSERT INTO tracks (title, album_id) VALUES ($1, $2)",
+            title,
+            album_id
+        )
+        .execute(conn)
+        .await
+        .map_err(|e| Error::Insert("tracks", e))
+        .map(|r| r.last_insert_rowid())
+    }
+
+    pub async fn add_rendition(
+        track_id: i64,
+        asset_id: i64,
+        kind: &str,
+        conn: &mut super::Conn,
+    ) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO renditions (track_id, asset_id, kind) VALUES ($1, $2, $3)",
+            track_id,
+            asset_id,
+            kind
+        )
+        .execute(conn)
+        .await
+        .map_err(|e| Error::Insert("renditions", e))
+        .map(|_| ())
+    }
+
+    pub async fn add_artists(
+        track_id: i64,
+        artist_ids: &[i64],
+        conn: &mut super::Conn,
+    ) -> Result<(), Error> {
+        for (position, artist_id) in artist_ids.iter().enumerate() {
+            let position = position as i64;
+            sqlx::query!(
+                "INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES ($1, $2, $3)",
+                track_id,
+                artist_id,
+                position
+            )
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::Insert("track_artists", e))?;
+        }
+        Ok(())
+    }
+
+    pub async fn renditions(
+        track_id: i64,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Vec<Rendition>, Error> {
+        sqlx::query_as!(
+            Rendition,
+            r#"
+            SELECT r.asset_id, r.kind, a.mime_type, r.bitrate_kbps
+            FROM renditions r JOIN assets a ON a.id = r.asset_id
+            WHERE r.track_id = $1
+            "#,
+            track_id
+        )
+        .fetch_all(executor)
+        .await
+        .map_err(|e| Error::Select("renditions", e))
+    }
+
+    pub async fn original_asset(
+        track_id: i64,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Option<Asset>, Error> {
+        sqlx::query_as!(
+            Asset,
+            r#"
+            SELECT a.* FROM renditions r JOIN assets a ON a.id = r.asset_id
+            WHERE r.track_id = $1 AND r.kind = 'original'
+            LIMIT 1
+            "#,
+            track_id
+        )
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| Error::Select("assets", e))
+    }
+
+    /// Deletes the track and its asset rows, stored files are left alone
+    pub async fn delete_w_assets(id: i64, executor: &Pool<super::DB>) -> Result<(), Error> {
+        let mut transaction = executor
+            .begin()
+            .await
+            .map_err(|e| Error::Transaction("tracks", e))?;
+
+        sqlx::query!(
+            "DELETE FROM assets WHERE id IN (SELECT asset_id FROM renditions WHERE track_id = $1)",
+            id
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| Error::Delete("assets", e))?;
+
+        sqlx::query!("DELETE FROM tracks WHERE id = $1", id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| Error::Delete("tracks", e))?;
+
+        transaction
+            .commit()
+            .await
+            .map_err(|e| Error::Transaction("tracks", e))
+    }
+}
+
+/// Picks the rendition to stream, opus unless the original is preferred
+pub fn pick_rendition(renditions: &[Rendition], prefer_original: bool) -> Option<&Rendition> {
+    let find = |kind: &str| renditions.iter().find(|r| r.kind == kind);
+    if prefer_original {
+        find(ORIGINAL).or_else(|| find(OPUS))
+    } else {
+        find(OPUS).or_else(|| find(ORIGINAL))
+    }
+}

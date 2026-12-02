@@ -1,27 +1,23 @@
-use serde::{Deserialize, Serialize};
-use sqlx::{prelude::*, Pool};
+use serde::Serialize;
+use sqlx::prelude::*;
 
 use super::Error;
 
-#[derive(Debug, FromRow, Serialize, Deserialize, ts_rs::TS)]
+#[derive(Debug, FromRow, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../web/src/types/Album.ts")]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
+    pub id: i64,
     pub title: String,
-
+    pub sort_title: Option<String>,
+    pub year: Option<i64>,
     pub link: Option<String>,
-
-    #[ts(type = "number | null")]
-    pub cover_image_source_id: Option<i64>,
-
+    pub cover_asset_id: Option<i64>,
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
-    #[serde(skip_deserializing)]
     pub created_at: jiff::civil::DateTime,
-
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
-    #[serde(skip_deserializing)]
     pub updated_at: jiff::civil::DateTime,
 }
 
@@ -29,106 +25,56 @@ impl Album {
     pub async fn get_all(
         executor: impl Executor<'_, Database = super::DB>,
     ) -> Result<Vec<Self>, Error> {
-        sqlx::query_as!(
-            Album,
-            "SELECT a.* FROM albums a JOIN tags t ON t.name = a.title"
-        )
-        .fetch_all(executor)
-        .await
-        .map_err(|e| Error::Select("albums", e))
+        sqlx::query_as!(Album, "SELECT * FROM albums")
+            .fetch_all(executor)
+            .await
+            .map_err(|e| Error::Select("albums", e))
     }
 
-    pub async fn insert_w_tag<'a>(
-        title: &'a str,
-        executor: &Pool<super::DB>,
-    ) -> Result<&'a str, Error> {
-        let mut transaction = executor
-            .begin()
+    pub async fn get_by_id(
+        id: i64,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Option<Self>, Error> {
+        sqlx::query_as!(Album, "SELECT * FROM albums WHERE id = $1", id)
+            .fetch_optional(executor)
             .await
-            .map_err(|e| Error::Transaction("songs", e))?;
-
-        sqlx::query!("INSERT OR IGNORE INTO albums (title) VALUES ($1)", title)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| Error::Insert("sources", e))?;
-
-        sqlx::query!(
-            "INSERT OR IGNORE INTO tags(name, album_id) VALUES ($1, $2)",
-            title,
-            title,
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(|e| Error::Insert("tags", e))?;
-
-        transaction
-            .commit()
-            .await
-            .map_err(|e| Error::Transaction("songs", e))?;
-
-        Ok(title)
+            .map_err(|e| Error::Select("albums", e))
     }
 
-    pub async fn insert_w_source_and_tag<'a>(
-        title: &'a str,
-        path: &str,
-        mime_type: &str,
-        backend: &str,
-        executor: &Pool<super::DB>,
-    ) -> Result<&'a str, Error> {
-        let mut transaction = executor
-            .begin()
-            .await
-            .map_err(|e| Error::Transaction("songs", e))?;
-
-        let mut cover_image_source_id = sqlx::query!(
-            "SELECT cover_image_source_id FROM albums WHERE title = $1",
+    /// Returns the id of the album with this exact title, creating it if needed
+    pub async fn find_or_create(title: &str, conn: &mut super::Conn) -> Result<(i64, bool), Error> {
+        if let Some(id) = sqlx::query_scalar!(
+            "SELECT id FROM albums WHERE title = $1 ORDER BY id LIMIT 1",
             title
         )
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| Error::Select("albums", e))?
-        .and_then(|record| record.cover_image_source_id);
-
-        if cover_image_source_id.is_none() {
-            cover_image_source_id = Some(
-                            sqlx::query!(
-                            "INSERT INTO sources (path, mime_type, storage_backend_name) VALUES ($1, $2, $3)",
-                            path,
-                            mime_type,
-                            backend
-                        )
-                            .execute(&mut *transaction)
-                            .await
-                            .unwrap()
-                            .last_insert_rowid(),
-                        );
+        {
+            return Ok((id, false));
         }
 
-        let album_id = sqlx::query!(
-            "INSERT OR REPLACE INTO albums (title, cover_image_source_id) VALUES ($1, $2)",
-            title,
-            cover_image_source_id
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(|e| Error::Insert("sources", e))?
-        .last_insert_rowid();
-
-        sqlx::query!(
-            "INSERT OR IGNORE INTO tags(name, album_id) VALUES ($1, $2)",
-            title,
-            album_id
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(|e| Error::Insert("tags", e))?;
-
-        transaction
-            .commit()
+        let id = sqlx::query!("INSERT INTO albums (title) VALUES ($1)", title)
+            .execute(&mut *conn)
             .await
-            .map_err(|e| Error::Transaction("songs", e))?;
+            .map_err(|e| Error::Insert("albums", e))?
+            .last_insert_rowid();
+        Ok((id, true))
+    }
 
-        Ok(title)
+    pub async fn set_cover(
+        id: i64,
+        asset_id: i64,
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE albums SET cover_asset_id = $1 WHERE id = $2",
+            asset_id,
+            id
+        )
+        .execute(executor)
+        .await
+        .map_err(|e| Error::Update("albums", e))
+        .map(|_| ())
     }
 }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::{Json, body::Bytes, extract};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
+use sqlx::{Pool, Sqlite};
 use symphonia::core::{
     formats::{FormatOptions, probe::Hint},
     io::{Cursor, MediaSourceStream},
@@ -11,7 +12,7 @@ use symphonia::core::{
 
 use crate::{
     ApiError,
-    db::{Album, Song, Source, StorageBackend},
+    db::{Album, Asset, StorageBackend, Track},
 };
 
 use super::{
@@ -89,37 +90,33 @@ pub async fn try_populate_album_covers(
     }
 
     let albums = Album::get_all(&state.sqlite).await?;
-    let songs = Song::get_all_with_tags(&state.sqlite).await?;
+    let tracks = Track::get_all(&state.sqlite).await?;
     let mut populated = Vec::with_capacity(albums.len());
 
-    for album in albums {
-        // get song from op
-        let Some(song) = songs.iter().find(|s| s.tags.contains(&album.title)) else {
-            tracing::debug!("No song for album {}", album.title);
+    for album in albums.into_iter().filter(|a| a.cover_asset_id.is_none()) {
+        let Some(track) = tracks.iter().find(|t| t.album_id == Some(album.id)) else {
+            tracing::debug!("No track for album {}", album.title);
             continue;
         };
-        let Ok(sources) = Source::for_song(song.song.id, &state.sqlite).await else {
-            continue;
-        };
-        let Some(source) = sources.first().cloned() else {
-            tracing::debug!("song has no sources {}", song.song.title);
+        let Some(asset) = Track::original_asset(track.id, &state.sqlite).await? else {
+            tracing::debug!("track has no original {}", track.title);
             continue;
         };
         let Some(backend) =
-            StorageBackend::get_by_name(&source.storage_backend_name, &state.sqlite).await?
+            StorageBackend::get_by_name(&asset.storage_backend_name, &state.sqlite).await?
         else {
             continue;
         };
         let Ok(operator) = backend.operator().await else {
             continue;
         };
-        let song = operator.read(&source.path).await?;
+        let data = operator.read(&asset.path).await?;
         let Ok(meta) = get_metadata(
-            song.to_bytes(),
+            data.to_bytes(),
             &InitSongInfo::Uploaded(UploadedInitSongInfo {
                 name: Arc::from(""),
                 size: 0,
-                mime_type: Arc::from(source.mime_type.as_str()),
+                mime_type: Arc::from(asset.mime_type.as_str()),
             }),
         )
         .await
@@ -131,35 +128,33 @@ pub async fn try_populate_album_covers(
             tracing::debug!("No cover for {}", album.title);
             continue;
         };
-        let cover_image_mime_type = &*album_cover.mime_type;
-        let cover_image_path = format!(
-            "images/{}.{}",
-            album.title.replace("/", "~slash~"),
-            cover_image_mime_type.split_once("/").unwrap().1
-        );
-        let write_image_res = operator.write(&cover_image_path, album_cover.data).await;
-        if let Err(err) = write_image_res {
-            tracing::error!("Error writing album cover to backend: {err:?}");
-            continue;
-        } else {
-            let Ok(_) = Album::insert_w_source_and_tag(
-                &album.title,
-                &cover_image_path,
-                cover_image_mime_type,
-                &source.storage_backend_name,
-                &state.sqlite,
-            )
-            .await
-            else {
-                tracing::error!("Error writing new source to DB");
-                continue;
-            };
+        match store_album_cover(&backend, album.id, album_cover, &state.sqlite).await {
+            Ok(true) => populated.push(album.title),
+            Ok(false) => {}
+            Err(err) => tracing::error!("Error storing album cover: {err:?}"),
         }
-
-        populated.push(album.title);
     }
 
     Ok(Json(populated))
+}
+
+/// Stores the cover if the album doesn't have one yet, returns whether it did
+pub async fn store_album_cover(
+    backend: &StorageBackend,
+    album_id: i64,
+    cover: AlbumCover,
+    executor: &Pool<Sqlite>,
+) -> Result<bool, ApiError> {
+    let Some(album) = Album::get_by_id(album_id, executor).await? else {
+        return Ok(false);
+    };
+    if album.cover_asset_id.is_some() {
+        return Ok(false);
+    }
+
+    let asset = Asset::store_new(backend, &cover.mime_type, cover.data, executor).await?;
+    Album::set_cover(album_id, asset.id, executor).await?;
+    Ok(true)
 }
 
 pub async fn get_metadata(

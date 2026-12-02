@@ -1,50 +1,55 @@
 import useSWR, { KeyedMutator } from 'swr';
-import { Tag } from '../types/Tag';
+import { useMemo } from 'react';
 import { apiFetcher } from '../api';
-import { Song } from '../types/Song';
+import { Library } from '../types/Library';
+import { LibraryTrack } from '../types/LibraryTrack';
+import { LibraryAlbum } from '../types/LibraryAlbum';
+import { Artist } from '../types/Artist';
+import { Tag } from '../types/Tag';
+import { Rendition } from '../types/Rendition';
 
-export const useTags = (): {
-	tags?: Map<string, Tag>;
-	tagsArray?: Tag[];
-	error: unknown;
-	mutate: KeyedMutator<Tag[]>;
-} => {
-	const {
-		data: tagsArray,
-		error,
-		mutate,
-	} = useSWR<Tag[]>('/tags', apiFetcher, {});
-
-	return {
-		tags: tagsArray
-			? new Map(tagsArray.map((tag) => [tag.name, tag]))
-			: undefined,
-		tagsArray,
-		error,
-		mutate,
-	};
+export type LibraryMaps = {
+	tracksArray: LibraryTrack[];
+	tracks: Map<number, LibraryTrack>;
+	albums: Map<number, LibraryAlbum>;
+	artists: Map<number, Artist>;
+	tagsArray: Tag[];
+	tags: Map<number, Tag>;
 };
 
-export type SongWTags = Song & { tags: string[] };
+const byId = <T extends { id: number }>(items: T[]) =>
+	new Map(items.map((item) => [item.id, item]));
 
-export const useSongs = (): {
-	songs?: Map<number, SongWTags>;
-	songsArray?: SongWTags[];
+export const useLibrary = (): {
+	library?: LibraryMaps;
 	error: unknown;
-	mutate: KeyedMutator<SongWTags[]>;
+	mutate: KeyedMutator<Library>;
 } => {
-	const {
-		data: songsArray,
-		error,
-		mutate,
-	} = useSWR<SongWTags[]>('/songs', apiFetcher, {});
+	const { data, error, mutate } = useSWR<Library>('/library', apiFetcher);
 
-	return {
-		songs: songsArray
-			? new Map(songsArray.map((song) => [song.id, song]))
-			: undefined,
-		songsArray,
-		error,
-		mutate,
-	};
+	const library = useMemo(
+		() =>
+			data && {
+				tracksArray: data.tracks,
+				tracks: byId(data.tracks),
+				albums: byId(data.albums),
+				artists: byId(data.artists),
+				tagsArray: data.tags,
+				tags: byId(data.tags),
+			},
+		[data],
+	);
+
+	return { library, error, mutate };
+};
+
+// Same choice the server makes for /tracks/{id}/stream
+export const pickRendition = (
+	renditions: Rendition[],
+	preferOriginal = false,
+): Rendition | undefined => {
+	const find = (kind: string) => renditions.find((r) => r.kind === kind);
+	return preferOriginal
+		? (find('original') ?? find('opus'))
+		: (find('opus') ?? find('original'));
 };

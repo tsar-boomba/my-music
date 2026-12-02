@@ -1,61 +1,53 @@
-use serde::{Deserialize, Serialize};
-use sqlx::{prelude::*, Pool};
+use serde::Serialize;
+use sqlx::prelude::*;
 
 use super::Error;
 
-#[derive(Debug, FromRow, Serialize, Deserialize, ts_rs::TS)]
+#[derive(Debug, FromRow, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../web/src/types/Artist.ts")]
 #[serde(rename_all = "camelCase")]
 pub struct Artist {
+    pub id: i64,
     pub name: String,
-
+    pub sort_name: Option<String>,
     pub link: Option<String>,
-
-    #[ts(type = "number | null")]
-    pub image_source_id: Option<i64>,
-
+    pub image_asset_id: Option<i64>,
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
-    #[serde(skip_deserializing)]
     pub created_at: jiff::civil::DateTime,
-
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
-    #[serde(skip_deserializing)]
     pub updated_at: jiff::civil::DateTime,
 }
 
 impl Artist {
-    pub async fn insert_w_tags<'a, 'b>(
-        artists: &'a [&'b str],
-        executor: &Pool<super::DB>,
-    ) -> Result<&'a [&'b str], Error> {
-        let mut transaction = executor
-            .begin()
+    pub async fn get_all(
+        executor: impl Executor<'_, Database = super::DB>,
+    ) -> Result<Vec<Self>, Error> {
+        sqlx::query_as!(Artist, "SELECT * FROM artists")
+            .fetch_all(executor)
             .await
-            .map_err(|e| Error::Transaction("songs", e))?;
+            .map_err(|e| Error::Select("artists", e))
+    }
 
-        for artist in artists {
-            sqlx::query!("INSERT OR IGNORE INTO artists (name) VALUES ($1)", artist)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|e| Error::Insert("sources", e))?;
-
-            sqlx::query!(
-                "INSERT OR IGNORE INTO tags(name, artist_id) VALUES ($1, $2)",
-                artist,
-                artist
-            )
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| Error::Insert("tags", e))?;
+    /// Returns the id of the artist with this exact name, creating it if needed
+    pub async fn find_or_create(name: &str, conn: &mut super::Conn) -> Result<(i64, bool), Error> {
+        if let Some(id) = sqlx::query_scalar!(
+            "SELECT id FROM artists WHERE name = $1 ORDER BY id LIMIT 1",
+            name
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| Error::Select("artists", e))?
+        {
+            return Ok((id, false));
         }
 
-        transaction
-            .commit()
+        let id = sqlx::query!("INSERT INTO artists (name) VALUES ($1)", name)
+            .execute(&mut *conn)
             .await
-            .map_err(|e| Error::Transaction("songs", e))?;
-
-        Ok(artists)
+            .map_err(|e| Error::Insert("artists", e))?
+            .last_insert_rowid();
+        Ok((id, true))
     }
 }

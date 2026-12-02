@@ -107,16 +107,6 @@ impl StorageBackendConfig {
 static OPERATORS: OnceLock<RwLock<FxHashMap<String, Operator>>> = OnceLock::new();
 
 impl StorageBackend {
-    pub fn from_raw_parts(name: &str, config: &str) -> Result<Self, Error> {
-        Ok(Self {
-            name: name.to_string(),
-            config: serde_json::from_str(config)
-                .map_err(|e| Error::Deserialize("storage_backends", e))?,
-            created_at: jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()),
-            updated_at: jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()),
-        })
-    }
-
     pub async fn get_by_name(
         name: &str,
         executor: impl Executor<'_, Database = super::DB>,

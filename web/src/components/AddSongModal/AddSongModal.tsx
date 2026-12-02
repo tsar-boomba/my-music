@@ -89,10 +89,8 @@ export const AddSongModal = () => {
 									}
 
 									console.log('upload done');
-									mutate('/songs');
-									mutate('/sources');
-									mutate('/songs/sources');
-									mutate('/albums/sources');
+									mutate('/library');
+									mutate('/assets');
 									closeAllModals();
 									nextStep();
 								})

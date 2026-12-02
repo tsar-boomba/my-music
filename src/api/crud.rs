@@ -1,60 +1,68 @@
-use axum::{extract, Json};
+use std::hash::{Hash, Hasher};
+
+use axum::{
+    Json, extract,
+    response::{IntoResponse, Response},
+};
 use axum_extra::extract::CookieJar;
+use http::{
+    HeaderMap, HeaderValue, StatusCode,
+    header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+};
+use rustc_hash::FxHasher;
 use serde::Deserialize;
 
 use crate::{
-    db::{song::SongWTags, source::{AlbumSource, SongSource}, Song, Source, Tag, User},
     ApiError,
+    db::{Asset, Library, Track, User},
 };
 
 use super::{
-    auth::{authenticate, AUTH_COOKIE},
     State,
+    auth::{AUTH_COOKIE, authenticate},
 };
 
-pub async fn get_songs(
+pub async fn get_library(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
-) -> Result<Json<Vec<SongWTags>>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    Ok(Json(Song::get_all_with_tags(&state.sqlite).await?))
+    let body = serde_json::to_vec(&Library::load(&state.sqlite).await?)?;
+
+    let mut hasher = FxHasher::default();
+    body.hash(&mut hasher);
+    let etag = format!("\"{:016x}\"", hasher.finish());
+    let headers_out = [
+        (ETAG, HeaderValue::from_str(&etag).unwrap()),
+        (CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
+    ];
+
+    if headers
+        .get(IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+    {
+        return Ok((StatusCode::NOT_MODIFIED, headers_out).into_response());
+    }
+
+    Ok((
+        headers_out,
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        body,
+    )
+        .into_response())
 }
 
-pub async fn get_sources_for_song(
-    extract::Path(song_id): extract::Path<i64>,
+pub async fn get_assets(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
-) -> Result<Json<Vec<Source>>, ApiError> {
+) -> Result<Json<Vec<Asset>>, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    Ok(Json(Source::for_song(song_id, &state.sqlite).await?))
+    Ok(Json(Asset::get_all(&state.sqlite).await?))
 }
 
-pub async fn get_sources(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-) -> Result<Json<Vec<Source>>, ApiError> {
-    let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    Ok(Json(Source::get_all(&state.sqlite).await?))
-}
-
-pub async fn get_all_sources_for_songs(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-) -> Result<Json<Vec<SongSource>>, ApiError> {
-    let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    Ok(Json(Source::get_all_for_songs(&state.sqlite).await?))
-}
-
-pub async fn get_all_sources_for_albums(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-) -> Result<Json<Vec<AlbumSource>>, ApiError> {
-    let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    Ok(Json(Source::get_all_for_albums(&state.sqlite).await?))
-}
-
-pub async fn delete_song(
-    extract::Path(song_id): extract::Path<i64>,
+pub async fn delete_track(
+    extract::Path(track_id): extract::Path<i64>,
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
@@ -63,7 +71,7 @@ pub async fn delete_song(
         return Err(ApiError::Unauthorized);
     }
 
-    Song::delete_w_sources(song_id, &state.sqlite).await?;
+    Track::delete_w_assets(track_id, &state.sqlite).await?;
     Ok(())
 }
 
@@ -106,13 +114,4 @@ pub async fn create_user(
     .await?;
 
     Ok(())
-}
-
-pub async fn get_tags(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-) -> Result<Json<Vec<Tag>>, ApiError> {
-    let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-
-    Ok(Json(Tag::get_all(&state.sqlite).await?))
 }

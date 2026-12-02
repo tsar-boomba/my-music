@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ApiError,
-    api::audio::{InitSongInfo, YtInitSongInfo, get_metadata},
-    db::{self, Album, Artist, Song, StorageBackend, User},
+    api::audio::{InitSongInfo, YtInitSongInfo, get_metadata, store_album_cover},
+    db::{self, Album, Artist, Asset, StorageBackend, Track, User, track},
 };
 
 use super::{
@@ -198,101 +198,53 @@ async fn add_song(
     final_meta: FinalMetadata,
     album_cover: Option<AlbumCover>,
 ) -> Result<AddSongResult, ApiError> {
-    let storage_backend = StorageBackend::get_by_name(&final_meta.storage_backend, &state.sqlite)
+    let backend = StorageBackend::get_by_name(&final_meta.storage_backend, &state.sqlite)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let operator = storage_backend.operator().await?;
-    let path = format!(
-        "songs/{}-{}.{}",
-        final_meta.title.replace("/", "~slash~"),
-        jiff::Timestamp::now().as_second(),
-        mime_type.split_once("/").unwrap().1
-    );
 
     // Write to storage backend first since its waaaaaay more likely to fail
-    let _ = operator.write(&path, song_data).await?;
-    let song_id = Song::insert_w_source(
-        &final_meta.title,
-        &path,
-        &mime_type,
-        &final_meta.storage_backend,
-        &state.sqlite,
-    )
-    .await?;
+    let asset = Asset::store_new(&backend, &mime_type, song_data, &state.sqlite).await?;
     let mut res = AddSongResult::default();
+    let mut tx = state
+        .sqlite
+        .begin()
+        .await
+        .map_err(|e| db::Error::Transaction("tracks", e))?;
 
-    // Create & add album tag to song
-    if let Some(album_title) = final_meta.album {
-        let album_tag_res = if let Some(album_cover) = album_cover {
-            // TODO: album cover from song metadata, needs some image encoding/decoding stuff and operator
-
-            let cover_image_mime_type = &*album_cover.mime_type;
-            let cover_image_path = format!(
-                "images/{}.{}",
-                album_title.replace("/", "~slash~"),
-                cover_image_mime_type.split_once("/").unwrap().1
-            );
-            let write_image_res = operator.write(&cover_image_path, album_cover.data).await;
-            if let Err(err) = write_image_res {
-                Err(db::Error::Insert(
-                    "albums",
-                    sqlx::Error::Io(std::io::Error::other(format!(
-                        "couldn't write album cover to backend: {err:?}"
-                    ))),
-                ))
-            } else {
-                Album::insert_w_source_and_tag(
-                    &album_title,
-                    &cover_image_path,
-                    cover_image_mime_type,
-                    &final_meta.storage_backend,
-                    &state.sqlite,
-                )
-                .await
-            }
-        } else {
-            Album::insert_w_tag(&album_title, &state.sqlite).await
-        };
-
-        match album_tag_res {
-            Ok(album_tag) => {
-                res.created_album = Some(true);
-                Song::add_tag(song_id, album_tag, &state.sqlite)
-                    .await
-                    .inspect(|_| res.added_album = Some(true))
-                    .inspect_err(|err| {
-                        res.added_album = Some(false);
-                        tracing::error!("Error adding album to song: {err:?}")
-                    })
-                    .ok();
-            }
-            Err(err) => {
-                res.added_album = Some(false);
-                tracing::error!("Error creating album: {err:?}");
-            }
+    let album_id = match final_meta.album.as_deref() {
+        Some(title) => {
+            let (id, created) = Album::find_or_create(title, &mut tx).await?;
+            res.created_album = Some(created);
+            res.added_album = Some(true);
+            Some(id)
         }
+        None => None,
+    };
+
+    let track_id = Track::insert(&final_meta.title, album_id, &mut tx).await?;
+    Track::add_rendition(track_id, asset.id, track::ORIGINAL, &mut tx).await?;
+
+    if !final_meta.artists.is_empty() {
+        let mut artist_ids = Vec::with_capacity(final_meta.artists.len());
+        let mut created_any = false;
+        for name in final_meta.artists.iter() {
+            let (id, created) = Artist::find_or_create(name, &mut tx).await?;
+            created_any |= created;
+            artist_ids.push(id);
+        }
+        Track::add_artists(track_id, &artist_ids, &mut tx).await?;
+        res.created_artists = Some(created_any);
+        res.added_artists = Some(true);
     }
 
-    // Create and add artist tags to song
-    if !final_meta.artists.is_empty() {
-        let artists_slice = final_meta.artists.iter().map(|s| &**s).collect::<Vec<_>>();
-        match Artist::insert_w_tags(&artists_slice, &state.sqlite).await {
-            Ok(tags) => {
-                res.created_artists = Some(true);
-                Song::add_tags(song_id, tags, &state.sqlite)
-                    .await
-                    .inspect(|_| res.added_artists = Some(true))
-                    .inspect_err(|err| {
-                        res.added_artists = Some(false);
-                        tracing::error!("Error adding artists to song: {err:?}")
-                    })
-                    .ok();
-            }
-            Err(err) => {
-                res.created_artists = Some(false);
-                tracing::error!("Error creating artist tags: {err:?}");
-            }
-        };
+    tx.commit()
+        .await
+        .map_err(|e| db::Error::Transaction("tracks", e))?;
+
+    if let (Some(album_id), Some(album_cover)) = (album_id, album_cover)
+        && let Err(err) = store_album_cover(&backend, album_id, album_cover, &state.sqlite).await
+    {
+        tracing::error!("Error storing album cover: {err:?}");
     }
 
     Ok(res)

@@ -3,21 +3,24 @@ use thiserror::Error;
 
 pub mod album;
 pub mod artist;
-pub mod song;
-pub mod source;
+pub mod asset;
+pub mod library;
 pub mod storage_backend;
 pub mod tag;
+pub mod track;
 pub mod user;
 
 pub use album::Album;
 pub use artist::Artist;
-pub use song::Song;
-pub use source::Source;
+pub use asset::Asset;
+pub use library::Library;
+pub use track::Track;
 pub use storage_backend::{FsConfig, StorageBackend, StorageBackendConfig};
 pub use tag::Tag;
 pub use user::User;
 
 type DB = Sqlite;
+pub type Conn = sqlx::SqliteConnection;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -35,6 +38,8 @@ pub enum Error {
     Transaction(&'static str, sqlx::Error),
     #[error("Error deserializing JSON for {0}: {1:?}")]
     Deserialize(&'static str, serde_json::Error),
+    #[error("Storage error: {0:?}")]
+    Storage(Box<opendal::Error>),
 }
 
 impl Error {
@@ -46,7 +51,9 @@ impl Error {
             Error::Select(_, error) => error,
             Error::Delete(_, error) => error,
             Error::Transaction(_, error) => error,
-            Error::InvalidRow(_, _) | Error::Deserialize(_, _) => panic!("No sqlx error"),
+            Error::InvalidRow(_, _) | Error::Deserialize(_, _) | Error::Storage(_) => {
+                panic!("No sqlx error")
+            }
         }
     }
 }

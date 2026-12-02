@@ -1,7 +1,7 @@
 import { RefObject, useEffect, useRef, useState } from 'react';
-import { HOST } from '../../api';
-import { Song } from '../../types/Song';
-import { Source } from '../../types/Source';
+import { assetUrl, streamUrl } from '../../api';
+import { LibraryTrack } from '../../types/LibraryTrack';
+import { LibraryAlbum } from '../../types/LibraryAlbum';
 import {
 	ActionIcon,
 	Badge,
@@ -27,7 +27,8 @@ import {
 } from 'react-icons/tb';
 import { useInterval, useLocalStorage } from '@mantine/hooks';
 import { AlbumCover } from './AlbumCover';
-import { SongWTags } from '../../utils/maps';
+import { pickRendition } from '../../utils/maps';
+import { SessionTrack } from './PlaybackManager';
 
 export type PlayerState = {
 	loopState: 'loop' | 'loop-song';
@@ -38,34 +39,16 @@ export type PlayerState = {
 	secondsPlayed: number;
 };
 
-type GetSourceRequest = {
-	method: string;
-	uri: string;
-	headers: Record<string, string>;
-};
-
-export type SongSource = Source & {
-	songId: number;
-	request: GetSourceRequest;
-};
-
-export type AlbumSource = Source & {
-	title: string;
-	link: string | null;
-	request: GetSourceRequest;
-};
-
 type SongCallbacks = {
 	playPrev: () => void;
 	playNext: () => void;
-	peekNext: () => Song | null;
-	peekPrev: () => Song | null;
+	peekNext: () => SessionTrack | null;
+	peekPrev: () => SessionTrack | null;
 };
 
 type Props = {
-	song: SongWTags;
-	albums: AlbumSource[] | undefined;
-	sources: SongSource[] | undefined;
+	track: LibraryTrack;
+	album: LibraryAlbum | undefined;
 	isRestored: boolean;
 	playerStateRef: RefObject<PlayerState>;
 } & SongCallbacks;
@@ -91,16 +74,9 @@ const fileTypeFromMime = (mimeType: string): string => {
 	return fileType;
 };
 
-export const uriForSource = (source: { request: GetSourceRequest }) => {
-	const uri = source.request.uri;
-	const localUri = uri.startsWith('/');
-	return localUri ? `${location.protocol}//${HOST}${uri}` : uri;
-};
-
 export const Playback = ({
-	song,
-	albums,
-	sources,
+	track,
+	album,
 	isRestored,
 	playerStateRef,
 	playNext,
@@ -129,9 +105,8 @@ export const Playback = ({
 		playNext,
 		playPrev,
 	});
-	const selectedSource = sources?.[0] ?? null;
+	const selectedRendition = pickRendition(track.renditions) ?? null;
 	const theme = useMantineTheme();
-	const album = albums?.[0];
 
 	const updatePositionState = () => {
 		if (MEDIA_SESSION && !isNaN(audioRef.current.duration)) {
@@ -352,20 +327,23 @@ export const Playback = ({
 		};
 	}, []);
 
-	// Handle song/source changes
+	// Handle track changes
 	useEffect(() => {
-		if (!selectedSource) return;
+		if (!selectedRendition) return;
 
 		const audio = audioRef.current;
-		audio.src = uriForSource(selectedSource);
+		audio.src = streamUrl(track.id);
 
 		if (MEDIA_SESSION) {
 			navigator.mediaSession.metadata = new MediaMetadata({
-				title: song.title,
+				title: track.title,
 				artist: `Ibomb's Music`,
 				artwork: [
 					{
-						src: album ? uriForSource(album) : DEFAULT_MEDIA_SESSION_IMAGE,
+						src:
+							album?.coverAssetId != null
+								? assetUrl(album.coverAssetId)
+								: DEFAULT_MEDIA_SESSION_IMAGE,
 						type: 'image/svg+xml',
 					},
 				],
@@ -379,9 +357,9 @@ export const Playback = ({
 			: volume;
 		audio.muted = muted;
 		audio.play();
-	}, [selectedSource?.id]);
+	}, [track.id, selectedRendition?.assetId]);
 
-	if ((sources && !sources.length) || !selectedSource) {
+	if (!selectedRendition) {
 		return <Text>No sources to play from</Text>;
 	}
 
@@ -390,7 +368,7 @@ export const Playback = ({
 			<Stack gap='xs' align='stretch'>
 				<Group wrap='nowrap' align='center'>
 					<AlbumCover
-						song={song}
+						track={track}
 						album={album}
 						canOpenModal
 					/>
@@ -400,7 +378,7 @@ export const Playback = ({
 								variant='light'
 								styles={{ label: { overflow: 'visible' } }}
 							>
-								{fileTypeFromMime(selectedSource.mimeType)}
+								{fileTypeFromMime(selectedRendition.mimeType)}
 							</Badge>
 							<Text
 								size='lg'
@@ -412,7 +390,7 @@ export const Playback = ({
 									textOverflow: 'ellipsis',
 								}}
 							>
-								{song.title}
+								{track.title}
 							</Text>
 						</Group>
 						<Group align='center' justify='center' gap='xs'>

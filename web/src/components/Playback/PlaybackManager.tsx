@@ -6,21 +6,21 @@ import {
 	useMemo,
 	useRef,
 } from 'react';
-import { Song } from '../../types/Song';
-import { AlbumSource, Playback, PlayerState, SongSource } from './Playback';
+import { Playback, PlayerState } from './Playback';
 import { useInterval, useLocalStorage } from '@mantine/hooks';
-import useSWR from 'swr';
-import { apiFetcher } from '../../api';
-import { useSongs } from '../../utils/maps';
+import { useLibrary } from '../../utils/maps';
+
+// Kept small since the whole session lives in localStorage
+export type SessionTrack = { id: number; title: string };
 
 export type SessionInit = {
-	songs: Song[];
+	songs: SessionTrack[];
 	start: number;
 };
 
 export type PlayingManagerContext = {
 	startSession: (session: SessionInit) => void;
-	playing: Song | null;
+	playing: SessionTrack | null;
 };
 
 const shuffleArray = <T extends unknown>(array: T[]): T[] => {
@@ -32,7 +32,7 @@ const shuffleArray = <T extends unknown>(array: T[]): T[] => {
 };
 
 const playbackContext = createContext<{
-	playing: () => Song | null;
+	playing: () => SessionTrack | null;
 	startSession: (session: SessionInit) => void;
 }>({
 	playing: () => null,
@@ -66,7 +66,7 @@ export const PlaybackManager = ({
 }: {
 	ref: RefObject<PlayingManagerContext>;
 }) => {
-	const [songs, setSongs] = useLocalStorage<Song[]>({
+	const [songs, setSongs] = useLocalStorage<SessionTrack[]>({
 		key: 'session.songs',
 		defaultValue: [],
 		serialize: JSON.stringify,
@@ -76,16 +76,8 @@ export const PlaybackManager = ({
 		key: 'session.playing',
 		defaultValue: 0,
 	});
-	const song: Song | null = songs[playing] ?? null;
-	const { songs: allSongs } = useSongs();
-	const { data: allSources } = useSWR<SongSource[]>(
-		'/songs/sources',
-		apiFetcher,
-	);
-	const { data: allAlbums } = useSWR<AlbumSource[]>(
-		'/albums/sources',
-		apiFetcher,
-	);
+	const song: SessionTrack | null = songs[playing] ?? null;
+	const { library } = useLibrary();
 	const playerStateRef = useRef<PlayerState>({
 		playState: 'none',
 		loopState: 'loop',
@@ -97,7 +89,7 @@ export const PlaybackManager = ({
 	const isRestored = useRef(true);
 
 	ref.current.startSession = (session) => {
-		setSongs(session.songs);
+		setSongs(session.songs.map(({ id, title }) => ({ id, title })));
 		setPlaying(Math.max(Math.min(session.songs.length - 1, session.start), 0));
 		isRestored.current = false;
 	};
@@ -119,13 +111,13 @@ export const PlaybackManager = ({
 		[songs],
 	);
 
-	if (!songs.length || !song || !allSongs || !allSources || !allAlbums) {
+	if (!songs.length || !song || !library) {
 		return null;
 	}
 
-	const tags = allSongs.get(song.id)?.tags;
+	const track = library.tracks.get(song.id);
 
-	if (!tags) {
+	if (!track) {
 		return null;
 	}
 
@@ -143,10 +135,9 @@ export const PlaybackManager = ({
 	return (
 		<div>
 			<Playback
-				song={{ ...song, tags }}
+				track={track}
 				isRestored={isRestored.current}
-				albums={allAlbums.filter((a) => tags.includes(a.title))}
-				sources={allSources.filter((s) => s.songId === song.id)}
+				album={track.albumId != null ? library.albums.get(track.albumId) : undefined}
 				playerStateRef={playerStateRef}
 				playNext={() => {
 					isRestored.current = false;

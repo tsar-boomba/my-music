@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 
 use api::api_router;
 use axum::{extract, Router};
@@ -26,7 +26,7 @@ fn main() -> color_eyre::Result<()> {
     let config = Config::from_json(&std::fs::read_to_string("./my-music-config.json")?)?;
 
     tracing_subscriber::fmt()
-        .with_ansi(false)
+        .with_ansi(std::io::stdout().is_terminal())
         .with_env_filter(&config.tracing_filter)
         .init();
 

@@ -1,5 +1,5 @@
 import { Button, Center, Group, Loader, Stack, TextInput } from '@mantine/core';
-import { useTags } from '../../utils/maps';
+import { useLibrary } from '../../utils/maps';
 import { Tag } from '../Tag';
 import { TbPlus } from 'react-icons/tb';
 import { useState } from 'react';
@@ -10,7 +10,8 @@ import { openModal } from '@mantine/modals';
 import { EditTagModal } from './EditTagModal';
 
 export const Tags = () => {
-	const { tags, error, mutate } = useTags();
+	const { library, error, mutate } = useLibrary();
+	const tags = library?.tags;
 	const [creatingSource, setCreatingSource] = useState(false);
 	const { register, handleSubmit } = useForm<{
 		name: string;
@@ -47,13 +48,11 @@ export const Tags = () => {
 				component='form'
 				onSubmit={handleSubmit(
 					async ({ name, backgroundColor, borderColor, textColor }) => {
-						const body: TagType = {
+						const body: Omit<TagType, 'id'> = {
 							name,
 							backgroundColor,
 							borderColor,
 							textColor,
-							albumId: null,
-							artistId: null,
 
 							createdAt: new Date().toISOString(),
 							updatedAt: new Date().toISOString(),
@@ -97,7 +96,7 @@ export const Tags = () => {
 				{Array.from(tags.values()).map((tag) => (
 					<div style={{ cursor: 'pointer' }}>
 						<Tag
-							key={tag.name}
+							key={tag.id}
 							tag={tag}
 							onClick={() =>
 								openModal({

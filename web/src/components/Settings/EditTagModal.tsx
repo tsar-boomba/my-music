@@ -32,10 +32,9 @@ export const EditTagModal = ({
 						backgroundColor,
 						borderColor,
 						textColor,
+						id: tag.id,
 						name: tag.name,
-						albumId: null,
-						artistId: null,
-						
+
 						createdAt: '',
 						updatedAt: '',
 					};

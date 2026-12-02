@@ -2,6 +2,8 @@ export const HOST = location.host;
 export const BASE_URL = import.meta.env.DEV ? `http://${HOST}` : ''; // TODO: get base path from cookie?
 
 export const apiUrl = (path: string) => `${BASE_URL}/api${path}`;
+export const streamUrl = (trackId: number) => apiUrl(`/tracks/${trackId}/stream`);
+export const assetUrl = (assetId: number) => apiUrl(`/assets/${assetId}`);
 export const staticUrl = (path: string) => `${BASE_URL}${path}`;
 
 export const fetcher = <JSON = unknown>(url: string): Promise<JSON> =>

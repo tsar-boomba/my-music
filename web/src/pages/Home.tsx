@@ -1,4 +1,4 @@
-import { apiFetcher, apiUrl } from '../api';
+import { apiUrl } from '../api';
 import {
 	ActionIcon,
 	Center,
@@ -13,24 +13,17 @@ import {
 import { useViewportSize } from '@mantine/hooks';
 import { MOBILE_WIDTH } from '../components/Layout';
 import { useRef } from 'react';
-import { useSongs, useTags } from '../utils/maps';
+import { useLibrary } from '../utils/maps';
 import { useAuth } from '../utils/useAuth';
-import { Song } from '../types/Song';
 import { usePlayback } from '../components/Playback';
 import { modals } from '@mantine/modals';
 import { TbDots, TbTrash } from 'react-icons/tb';
 import { openSongDetailModal } from '../components/SongDetailModal/SongDetailModal';
-import useSWR from 'swr';
-import { AlbumSource } from '../components/Playback/Playback';
+import { LibraryTrack } from '../types/LibraryTrack';
 
 export const Home = () => {
-	const { songsArray: songs, error, mutate } = useSongs();
+	const { library, error, mutate } = useLibrary();
 	const { user } = useAuth();
-	const { tags, error: tagsError } = useTags();
-	const { data: albums, error: albumsError } = useSWR<AlbumSource[]>(
-		'/albums/sources',
-		apiFetcher,
-	);
 	const { width } = useViewportSize();
 	const ref = useRef<HTMLDivElement>(null);
 	const { startSession } = usePlayback();
@@ -39,15 +32,7 @@ export const Home = () => {
 		return error.toString();
 	}
 
-	if (tagsError) {
-		return tagsError.toString();
-	}
-
-	if (albumsError) {
-		return albumsError.toString();
-	}
-
-	if (!songs || !tags || !user || !albums) {
+	if (!library || !user) {
 		return (
 			<Center>
 				<Loader size='xl' />
@@ -55,7 +40,9 @@ export const Home = () => {
 		);
 	}
 
-	const createDeleteModal = (song: Song) => () =>
+	const songs = library.tracksArray;
+
+	const createDeleteModal = (song: LibraryTrack) => () =>
 		modals.openConfirmModal({
 			title: `Delete ${song.title}`,
 			centered: true,
@@ -67,7 +54,7 @@ export const Home = () => {
 			onCancel: () => {},
 			onConfirm: async () => {
 				try {
-					const res = await fetch(apiUrl(`/songs/${song.id}`), {
+					const res = await fetch(apiUrl(`/tracks/${song.id}`), {
 						method: 'DELETE',
 						credentials: 'include',
 					});
@@ -82,7 +69,8 @@ export const Home = () => {
 		});
 
 	const renderedItems = songs.map((song, i) => {
-		const album = albums?.filter((a) => song.tags.includes(a.title))?.[0];
+		const album =
+			song.albumId != null ? library.albums.get(song.albumId) : undefined;
 		return (
 			<UnstyledButton
 				key={song.id}
@@ -105,7 +93,7 @@ export const Home = () => {
 								<Menu.Dropdown onClick={(e) => e.stopPropagation()}>
 									<Menu.Item
 										leftSection={<TbDots />}
-										onClick={() => openSongDetailModal({ song, album })}
+										onClick={() => openSongDetailModal({ track: song, album })}
 									>
 										Details
 									</Menu.Item>

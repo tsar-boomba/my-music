@@ -1,10 +1,10 @@
 import useSWR from 'swr';
 import { apiFetcher } from '../../api';
-import { Source } from '../../types/Source';
+import { Asset } from '../../types/Asset';
 import { Center, Group, Loader, Paper, Stack, Text } from '@mantine/core';
 
 export const Sources = () => {
-	const { data: sources, error } = useSWR<Source[]>('/sources', apiFetcher);
+	const { data: sources, error } = useSWR<Asset[]>('/assets', apiFetcher);
 
 	if (error) {
 		return error.toString();

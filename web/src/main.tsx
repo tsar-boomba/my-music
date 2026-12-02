@@ -9,10 +9,7 @@ import { Settings } from './pages/Settings.tsx';
 import { Login } from './pages/Login.tsx';
 
 preload('/check-auth', apiFetcher);
-preload('/tags', apiFetcher);
-preload('/sources', apiFetcher);
-preload('/songs/sources', apiFetcher);
-preload('/albums/sources', apiFetcher);
+preload('/library', apiFetcher);
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
 	<React.StrictMode>

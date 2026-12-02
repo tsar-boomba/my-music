@@ -17,15 +17,20 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
+use serde::Deserialize;
 use axum_extra::extract::CookieJar;
 use headers::HeaderMapExt;
 use http::{
-    header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE},
+    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, LOCATION},
     HeaderMap, StatusCode,
 };
 use sqlx::{Pool, Sqlite};
 
-use crate::{config::Config, db::Source, ApiError};
+use crate::{
+    config::Config,
+    db::{Asset, Track, track::pick_rendition},
+    ApiError,
+};
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -38,37 +43,73 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
     let router = Router::new()
         .route("/login", post(auth::login))
         .route("/check-auth", get(auth::check_auth))
-        .route("/tags", get(crud::get_tags))
+        .route("/library", get(crud::get_library))
         .route("/add-songs", get(add_song::handler))
-        .route("/songs", get(crud::get_songs))
-        .route("/songs/{id}", delete(crud::delete_song))
-        .route("/songs/{id}/sources", get(crud::get_sources_for_song))
-        .route("/songs/sources", get(crud::get_all_sources_for_songs))
-        .route("/albums/sources", get(crud::get_all_sources_for_albums))
+        .route("/tracks/{id}", delete(crud::delete_track))
+        .route("/tracks/{id}/stream", get(stream_track))
         .route("/albums/populate-covers", get(audio::try_populate_album_covers))
-        .route("/sources", get(crud::get_sources))
-        .route("/sources/{id}/data", get(get_source))
+        .route("/assets", get(crud::get_assets))
+        .route("/assets/{id}", get(get_asset))
         .route("/users", get(crud::get_users).post(crud::create_user))
         .with_state(state);
 
     Ok(router)
 }
 
-async fn get_source(
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamQuery {
+    #[serde(default)]
+    prefer: Option<String>,
+}
+
+async fn stream_track(
     extract::State(state): extract::State<State>,
-    extract::Path(source_id): extract::Path<i64>,
+    extract::Path(track_id): extract::Path<i64>,
+    extract::Query(query): extract::Query<StreamQuery>,
     headers: HeaderMap,
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
 
-    let Some((source, backend)) = Source::get_by_id_w_backend(source_id, &state.sqlite).await?
-    else {
-        return Err(ApiError::NotFound);
-    };
+    let renditions = Track::renditions(track_id, &state.sqlite).await?;
+    let prefer_original = query.prefer.as_deref() == Some("original");
+    let rendition = pick_rendition(&renditions, prefer_original).ok_or(ApiError::NotFound)?;
+    let asset = Asset::get_by_id(rendition.asset_id, &state.sqlite)
+        .await?
+        .ok_or(ApiError::NotFound)?;
 
-    let operator = backend.operator().await?;
-    let meta = operator.stat(&source.path).await?;
+    serve_asset(&state, asset, &headers).await
+}
+
+async fn get_asset(
+    extract::State(state): extract::State<State>,
+    extract::Path(asset_id): extract::Path<i64>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+) -> Result<Response, ApiError> {
+    let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
+
+    let asset = Asset::get_by_id(asset_id, &state.sqlite)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    serve_asset(&state, asset, &headers).await
+}
+
+/// Redirects to a presigned url if the backend has them, otherwise serves the bytes
+async fn serve_asset(state: &State, asset: Asset, headers: &HeaderMap) -> Result<Response, ApiError> {
+    if let Some(uri) = asset.presigned_url(&state.sqlite).await? {
+        return Ok(Response::builder()
+            .status(StatusCode::FOUND)
+            .header(LOCATION, uri.to_string())
+            .header(CACHE_CONTROL, "private, max-age=86400")
+            .body(Body::empty())
+            .unwrap());
+    }
+
+    let operator = asset.operator(&state.sqlite).await?;
+    let meta = operator.stat(&asset.path).await?;
     let mut status = StatusCode::OK;
     let range = match headers
         .typed_get::<headers::Range>()
@@ -81,7 +122,7 @@ async fn get_source(
         None => (Bound::Included(0), Bound::Unbounded),
     };
 
-    let reader = match operator.reader(&source.path).await {
+    let reader = match operator.reader(&asset.path).await {
         Ok(reader) => reader,
         Err(err) => match err.kind() {
             opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
@@ -92,7 +133,7 @@ async fn get_source(
     let body = Body::from_stream(reader.into_bytes_stream(range).await?);
     let mut builder = Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, &source.mime_type)
+        .header(CONTENT_TYPE, &asset.mime_type)
         .header(ACCEPT_RANGES, "bytes");
 
     if status == StatusCode::PARTIAL_CONTENT {
