@@ -18,6 +18,8 @@ pub enum ApiError {
     NotFound,
     #[error("Unauthorized")]
     Unauthorized,
+    #[error("Bad request: {0}")]
+    BadRequest(String),
     #[error("Axum Error: {0:?}")]
     Axum(#[from] axum::Error),
     #[error("Invalid WS Message")]
@@ -52,6 +54,7 @@ impl IntoResponse for ApiError {
             }
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found").into_response(),
+            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
             Self::SerdeJson(_) => (StatusCode::BAD_REQUEST, "invalid json").into_response(),
         }
     }

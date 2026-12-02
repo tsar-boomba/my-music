@@ -1,6 +1,7 @@
 pub mod add_song;
 mod auth;
 mod crud;
+mod edit;
 pub mod audio;
 mod jobs;
 
@@ -15,7 +16,7 @@ use axum::{
     body::Body,
     extract,
     response::Response,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use serde::Deserialize;
@@ -46,9 +47,12 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/check-auth", get(auth::check_auth))
         .route("/library", get(crud::get_library))
         .route("/add-songs", get(add_song::handler))
-        .route("/tracks/{id}", delete(crud::delete_track))
+        .route("/tracks/{id}", delete(crud::delete_track).patch(edit::patch_track))
         .route("/tracks/{id}/stream", get(stream_track))
+        .route("/albums/{id}", patch(edit::patch_album))
         .route("/albums/populate-covers", get(audio::try_populate_album_covers))
+        .route("/tags", post(edit::create_tag))
+        .route("/tags/{id}", patch(edit::patch_tag).delete(edit::delete_tag))
         .route("/assets", get(crud::get_assets))
         .route("/assets/{id}", get(get_asset))
         .route("/jobs", get(jobs::status))

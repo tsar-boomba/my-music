@@ -1,4 +1,7 @@
-import { Group, Loader, Stack, Text } from '@mantine/core';
+import { Group, Loader, MultiSelect, Stack, Text } from '@mantine/core';
+import { useState } from 'react';
+import { apiSend } from '../../api';
+import { TrackPatch } from '../../types/TrackPatch';
 import { useLibrary } from '../../utils/maps';
 import { plainTag, Tag } from '../Tag';
 import { openModal } from '@mantine/modals';
@@ -12,7 +15,23 @@ type Props = {
 };
 
 export const SongDetailModal = ({ track, album }: Props) => {
-	const { library } = useLibrary();
+	const { library, mutate } = useLibrary();
+	// The prop is a snapshot, edits show up in the library
+	const live = library?.tracks.get(track.id) ?? track;
+	const [saving, setSaving] = useState(false);
+
+	const setTags = async (ids: string[]) => {
+		const body: TrackPatch = { tagIds: ids.map(Number) };
+		setSaving(true);
+		try {
+			await apiSend(`/tracks/${track.id}`, 'PATCH', body);
+			await mutate();
+		} catch (e) {
+			console.error(e);
+		} finally {
+			setSaving(false);
+		}
+	};
 
 	return (
 		<Stack align='center'>
@@ -26,7 +45,7 @@ export const SongDetailModal = ({ track, album }: Props) => {
 							const artist = library.artists.get(id);
 							return artist ? <Tag key={`artist-${id}`} tag={plainTag(artist.name)} /> : null;
 						})}
-						{track.tagIds.map((id) => {
+						{live.tagIds.map((id) => {
 							const tag = library.tags.get(id);
 							return tag ? <Tag key={`tag-${id}`} tag={tag} /> : null;
 						})}
@@ -35,6 +54,18 @@ export const SongDetailModal = ({ track, album }: Props) => {
 					<Loader size='md' />
 				)}
 			</Group>
+			{library && library.tagsArray.length > 0 && (
+				<MultiSelect
+					w='100%'
+					label='Tags'
+					placeholder='Add tags'
+					searchable
+					disabled={saving}
+					data={library.tagsArray.map((tag) => ({ value: String(tag.id), label: tag.name }))}
+					value={live.tagIds.map(String)}
+					onChange={setTags}
+				/>
+			)}
 		</Stack>
 	);
 };

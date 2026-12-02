@@ -1,5 +1,6 @@
 //! Persistent job queue in SQLite, worked by two lanes: transcodes and everything else
 
+mod file_tags;
 mod handlers;
 pub mod media;
 
@@ -15,6 +16,8 @@ use crate::{config::Config, db};
 const MAX_ATTEMPTS: i64 = 5;
 const GENERAL_CONCURRENCY: usize = 2;
 const IDLE_POLL: Duration = Duration::from_secs(30);
+/// Old files outlive presigned urls handed out for them
+const BLOB_GRACE: &str = "+7 days";
 
 static GENERAL_READY: Notify = Notify::const_new();
 static TRANSCODE_READY: Notify = Notify::const_new();
@@ -28,6 +31,10 @@ pub enum Job {
     Probe { asset_id: i64 },
     /// Make the opus rendition for a track
     Transcode { track_id: i64 },
+    /// Write the DB's tags into every file of a track
+    WriteTags { track_id: i64 },
+    /// Delete a stored file, only ever under `media/`
+    DeleteBlob { backend: String, path: String },
 }
 
 impl Job {
@@ -36,6 +43,8 @@ impl Job {
             Job::MigrateCopy { .. } => "migrate_copy",
             Job::Probe { .. } => "probe",
             Job::Transcode { .. } => "transcode",
+            Job::WriteTags { .. } => "write_tags",
+            Job::DeleteBlob { .. } => "delete_blob",
         }
     }
 
@@ -44,7 +53,10 @@ impl Job {
             Job::MigrateCopy { asset_id } | Job::Probe { asset_id } => {
                 format!("{}:asset:{asset_id}", self.kind())
             }
-            Job::Transcode { track_id } => format!("{}:track:{track_id}", self.kind()),
+            Job::Transcode { track_id } | Job::WriteTags { track_id } => {
+                format!("{}:track:{track_id}", self.kind())
+            }
+            Job::DeleteBlob { backend, path } => format!("{}:{backend}:{path}", self.kind()),
         }
     }
 
@@ -57,14 +69,24 @@ impl Job {
         &self,
         executor: impl Executor<'_, Database = Sqlite>,
     ) -> Result<(), db::Error> {
+        self.enqueue_after("+0 seconds", executor).await
+    }
+
+    /// Like `enqueue`, delay is an SQLite modifier like "+7 days"
+    pub async fn enqueue_after(
+        &self,
+        delay: &str,
+        executor: impl Executor<'_, Database = Sqlite>,
+    ) -> Result<(), db::Error> {
         let kind = self.kind();
         let dedupe_key = self.dedupe_key();
         let payload = serde_json::to_string(self).unwrap();
         sqlx::query!(
-            "INSERT OR IGNORE INTO jobs (kind, dedupe_key, payload) VALUES ($1, $2, $3)",
+            "INSERT OR IGNORE INTO jobs (kind, dedupe_key, payload, run_after) VALUES ($1, $2, $3, datetime('now', $4))",
             kind,
             dedupe_key,
-            payload
+            payload,
+            delay
         )
         .execute(executor)
         .await
@@ -125,6 +147,24 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
         ctx.config.transcode.max_concurrent,
     ));
     Ok(())
+}
+
+/// Deletes a file once nothing could still be reading it
+pub async fn delete_blob_later(
+    backend: &str,
+    path: &str,
+    executor: impl Executor<'_, Database = Sqlite>,
+) -> Result<(), db::Error> {
+    // Legacy files are never touched
+    if !path.starts_with("media/") {
+        return Ok(());
+    }
+    Job::DeleteBlob {
+        backend: backend.to_string(),
+        path: path.to_string(),
+    }
+    .enqueue_after(BLOB_GRACE, executor)
+    .await
 }
 
 /// Queues whatever work the library is missing, safe to run any time
@@ -243,6 +283,10 @@ async fn claim(pool: &Pool<Sqlite>, transcode: bool) -> Result<Option<Claimed>> 
             SELECT id FROM jobs
             WHERE status = 'pending' AND run_after <= CURRENT_TIMESTAMP
             AND (kind = 'transcode') = $1
+            -- One at a time per key, e.g. two write_tags on a track would race
+            AND (dedupe_key IS NULL OR dedupe_key NOT IN (
+                SELECT dedupe_key FROM jobs WHERE status = 'running' AND dedupe_key IS NOT NULL
+            ))
             ORDER BY id LIMIT 1
         )
         RETURNING id AS "id!", payload AS "payload!", attempts AS "attempts!"

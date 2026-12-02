@@ -4,10 +4,7 @@ use serde::Serialize;
 
 use crate::{ApiError, db, jobs};
 
-use super::{
-    State,
-    auth::{AUTH_COOKIE, authenticate},
-};
+use super::{State, auth::authenticate_admin};
 
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../web/src/types/JobsStatus.ts")]
@@ -37,19 +34,11 @@ pub struct FailedJob {
     pub error: Option<String>,
 }
 
-async fn admin(state: &State, cookies: &CookieJar) -> Result<(), ApiError> {
-    let user = authenticate(state, cookies.get(AUTH_COOKIE)).await?;
-    if !user.admin {
-        return Err(ApiError::Unauthorized);
-    }
-    Ok(())
-}
-
 pub async fn status(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
 ) -> Result<Json<JobsStatus>, ApiError> {
-    admin(&state, &cookies).await?;
+    authenticate_admin(&state, &cookies).await?;
 
     let counts = sqlx::query_as!(
         JobCount,
@@ -75,7 +64,7 @@ pub async fn backfill(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
-    admin(&state, &cookies).await?;
+    authenticate_admin(&state, &cookies).await?;
     let ctx = jobs::Ctx {
         pool: state.sqlite.clone(),
         config: state.config.clone(),
@@ -90,7 +79,7 @@ pub async fn retry_failed(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
-    admin(&state, &cookies).await?;
+    authenticate_admin(&state, &cookies).await?;
     jobs::retry_failed(&state.sqlite).await?;
     Ok(())
 }

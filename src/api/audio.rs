@@ -12,7 +12,7 @@ use symphonia::core::{
 
 use crate::{
     ApiError,
-    db::{Album, Asset, StorageBackend, Track},
+    db::{Album, Asset, StorageBackend, Track, artist},
 };
 
 use super::{
@@ -213,11 +213,55 @@ pub fn populate_from_meta(meta: &mut ParsedMetadata, parsed_meta: &MetadataConta
             })
         });
 
-    if let Some(artist) =
-        get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::Artist(_))).map(Arc::from)
-    {
-        meta.artists.push(artist);
+    meta.artists = parse_artists(&parsed_meta.tags, meta.title.as_deref())
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+}
+
+/// ARTISTS lists one name per value, else ARTIST gets split up. Featured ones in the title go last
+fn parse_artists(tags: &[Tag], title: Option<&str>) -> Vec<String> {
+    let strings = |is: &dyn Fn(&Tag) -> bool| -> Vec<&str> {
+        tags.iter()
+            .filter(|t| is(t))
+            .filter_map(|t| match &t.raw.value {
+                RawValue::String(v) => Some(v.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Picard's multi-value tag, e.g. TXXX:ARTISTS or ----:com.apple.iTunes:ARTISTS
+    let listed = strings(&|t| {
+        t.raw
+            .key
+            .rsplit(':')
+            .next()
+            .is_some_and(|k| k.eq_ignore_ascii_case("ARTISTS"))
+            || t.raw.sub_fields.iter().flatten().any(|f| {
+                matches!(&f.value, RawValue::String(v) if v.eq_ignore_ascii_case("ARTISTS"))
+            })
+    });
+
+    let mut names = Vec::new();
+    if listed.is_empty() {
+        for raw in strings(&|t| matches!(t.std, Some(StandardTag::Artist(_)))) {
+            artist::merge_names(&mut names, artist::split_names(raw));
+        }
+    } else {
+        artist::merge_names(
+            &mut names,
+            listed
+                .iter()
+                .flat_map(|v| v.split('\0'))
+                .map(str::to_string)
+                .collect(),
+        );
     }
+    if let Some(title) = title {
+        artist::merge_names(&mut names, artist::featured_in_title(title));
+    }
+    names
 }
 
 pub fn get_string_tag(tags: &[Tag], is_key: impl Fn(&StandardTag) -> bool) -> Option<&str> {

@@ -17,3 +17,16 @@ export const fetcher = <JSON = unknown>(url: string): Promise<JSON> =>
 
 export const apiFetcher = <JSON = unknown>(path: string): Promise<JSON> =>
 	fetcher<JSON>(apiUrl(path));
+
+/** Sends JSON with the auth cookie, throws the server's message on failure */
+export const apiSend = async <T = void>(path: string, method: string, body?: unknown): Promise<T> => {
+	const res = await fetch(apiUrl(path), {
+		method,
+		credentials: 'include',
+		headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+		body: body === undefined ? undefined : JSON.stringify(body),
+	});
+	if (!res.ok) throw new Error((await res.text()) || `Bad response ${res.status}`);
+	const text = await res.text();
+	return (text ? JSON.parse(text) : undefined) as T;
+};

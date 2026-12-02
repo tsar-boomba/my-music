@@ -138,12 +138,24 @@ impl Track {
         .map_err(|e| Error::Select("assets", e))
     }
 
-    /// Deletes the track and its asset rows, stored files are left alone
+    /// Deletes the track and its asset rows, files in `media/` get deleted later
     pub async fn delete_w_assets(id: i64, executor: &Pool<super::DB>) -> Result<(), Error> {
         let mut transaction = executor
             .begin()
             .await
             .map_err(|e| Error::Transaction("tracks", e))?;
+
+        let files = sqlx::query!(
+            "SELECT a.storage_backend_name, a.path FROM renditions r JOIN assets a ON a.id = r.asset_id WHERE r.track_id = $1",
+            id
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|e| Error::Select("assets", e))?;
+        for file in files {
+            crate::jobs::delete_blob_later(&file.storage_backend_name, &file.path, &mut *transaction)
+                .await?;
+        }
 
         sqlx::query!(
             "DELETE FROM assets WHERE id IN (SELECT asset_id FROM renditions WHERE track_id = $1)",

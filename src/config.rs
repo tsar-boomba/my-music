@@ -51,6 +51,10 @@ pub struct Config {
 
     #[serde(default)]
     pub transcode: TranscodeConfig,
+
+    /// Rewrite tags in originals too, not just transcodes
+    #[serde(default = "default_true")]
+    pub write_tags_to_originals: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +97,10 @@ impl Config {
 
 fn default_opus_bitrate_kbps() -> u32 {
     192
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_max_concurrent() -> usize {

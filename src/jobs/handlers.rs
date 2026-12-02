@@ -5,9 +5,13 @@ use color_eyre::eyre::{Result, bail};
 use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 
-use super::{Ctx, Job, media};
+use super::{
+    Ctx, Job, delete_blob_later,
+    file_tags::{self, FileTags},
+    media,
+};
 use crate::db::{
-    Artist, Asset, StorageBackend, Track,
+    Artist, Asset, StorageBackend, Track, artist,
     asset::media_path,
     track::{self, ORIGINAL},
 };
@@ -18,6 +22,11 @@ pub async fn run(ctx: &Ctx, job: &Job, work_dir: &Path) -> Result<String> {
         Job::MigrateCopy { asset_id } => migrate_copy(ctx, asset_id, work_dir).await,
         Job::Probe { asset_id } => probe(ctx, asset_id, work_dir).await,
         Job::Transcode { track_id } => transcode(ctx, track_id, work_dir).await,
+        Job::WriteTags { track_id } => write_tags(ctx, track_id, work_dir).await,
+        Job::DeleteBlob {
+            ref backend,
+            ref path,
+        } => delete_blob(ctx, backend, path).await,
     }
 }
 
@@ -157,14 +166,18 @@ async fn probe(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
         .fetch_optional(&mut *tx)
         .await?
     {
-        let (artist_id, _) = Artist::find_or_create(album_artist, &mut tx).await?;
-        sqlx::query!(
-            "INSERT OR IGNORE INTO album_artists (album_id, artist_id) VALUES ($1, $2)",
-            album_id,
-            artist_id
-        )
-        .execute(&mut *tx)
-        .await?;
+        for (position, name) in artist::split_names(album_artist).iter().enumerate() {
+            let (artist_id, _) = Artist::find_or_create(name, &mut tx).await?;
+            let position = position as i64;
+            sqlx::query!(
+                "INSERT OR IGNORE INTO album_artists (album_id, artist_id, position) VALUES ($1, $2, $3)",
+                album_id,
+                artist_id,
+                position
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     tx.commit().await?;
 
@@ -212,6 +225,10 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
 
     let output = work_dir.join("out.m4a");
     media::encode_opus_mp4(&input, &output, kbps, work_dir).await?;
+    // The DB may have been edited since upload
+    if let Some(tags) = load_file_tags(ctx, track_id).await? {
+        write_file_tags(output.clone(), tags).await?;
+    }
 
     let Some(backend) =
         StorageBackend::get_by_name(&original.storage_backend_name, &ctx.pool).await?
@@ -269,6 +286,170 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
         asset.path,
         asset.size.unwrap_or_default()
     ))
+}
+
+/// Rewrites tags in each of the track's files, uploading changed ones as a new rev
+async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> {
+    let Some(tags) = load_file_tags(ctx, track_id).await? else {
+        return Ok(format!("skipped, track {track_id} is gone"));
+    };
+
+    let mut written = Vec::new();
+    for rendition in Track::renditions(track_id, &ctx.pool).await? {
+        if rendition.kind == ORIGINAL && !ctx.config.write_tags_to_originals {
+            continue;
+        }
+        let Some(asset) = Asset::get_by_id(rendition.asset_id, &ctx.pool).await? else {
+            continue;
+        };
+        if !asset.path.starts_with("media/") {
+            // Retried once migrate_copy has run
+            bail!("asset {} isn't copied to media/ yet", asset.id);
+        }
+
+        let file = work_dir.join(format!("{}", asset.id));
+        download(ctx, &asset, &file).await?;
+        let before = media::sha256_file(&file).await?;
+        if !write_file_tags(file.clone(), tags.clone()).await? {
+            written.push(format!("{} unsupported", asset.path));
+            continue;
+        }
+        if media::sha256_file(&file).await? == before {
+            written.push(format!("{} unchanged", asset.path));
+            continue;
+        }
+
+        let new_path = replace_data(ctx, &asset, &file).await?;
+        written.push(format!("{} -> {new_path}", asset.path));
+    }
+
+    Ok(format!("track {track_id}: {}", written.join(", ")))
+}
+
+/// Uploads as the next rev, swaps the row over, then deletes the old file later
+async fn replace_data(ctx: &Ctx, asset: &Asset, file: &Path) -> Result<String> {
+    let data = Bytes::from(tokio::fs::read(file).await?);
+    let size = data.len() as i64;
+    let rev = asset.rev + 1;
+    let path = media_path(asset.id, rev, &asset.mime_type);
+    let operator = asset.operator(&ctx.pool).await?;
+    operator.write(&path, data).await?;
+
+    let mut tx = ctx.pool.begin().await?;
+    let swapped = sqlx::query!(
+        "UPDATE assets SET rev = $1, path = $2, size = $3 WHERE id = $4 AND rev = $5",
+        rev,
+        path,
+        size,
+        asset.id,
+        asset.rev
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if swapped == 0 {
+        drop(tx);
+        // Someone else's rev could live at this path
+        let in_use = sqlx::query_scalar!("SELECT 1 FROM assets WHERE path = $1", path)
+            .fetch_optional(&ctx.pool)
+            .await?
+            .is_some();
+        if !in_use {
+            operator.delete(&path).await.ok();
+        }
+        bail!("asset {} changed while writing tags", asset.id);
+    }
+    delete_blob_later(&asset.storage_backend_name, &asset.path, &mut *tx).await?;
+    tx.commit().await?;
+    Ok(path)
+}
+
+async fn delete_blob(ctx: &Ctx, backend: &str, path: &str) -> Result<String> {
+    if !path.starts_with("media/") {
+        bail!("refusing to delete {path}, it's outside media/");
+    }
+    // Still in use, e.g. a rev that got reverted
+    let in_use = sqlx::query_scalar!(
+        "SELECT 1 FROM assets WHERE storage_backend_name = $1 AND path = $2",
+        backend,
+        path
+    )
+    .fetch_optional(&ctx.pool)
+    .await?
+    .is_some();
+    if in_use {
+        return Ok(format!("kept {path}, still in use"));
+    }
+
+    let Some(operator) = StorageBackend::operator_by_name(backend, &ctx.pool).await? else {
+        return Ok(format!("skipped {path}, backend {backend} is gone"));
+    };
+    operator.delete(path).await?;
+    Ok(format!("deleted {path}"))
+}
+
+/// What the DB says the track's files should be tagged with
+async fn load_file_tags(ctx: &Ctx, track_id: i64) -> Result<Option<FileTags>> {
+    let Some(track) = sqlx::query!(
+        r#"
+        SELECT t.title, t.track_no, t.disc_no, t.album_id, al.title AS "album?", al.year, al.cover_asset_id
+        FROM tracks t LEFT JOIN albums al ON al.id = t.album_id
+        WHERE t.id = $1
+        "#,
+        track_id
+    )
+    .fetch_optional(&ctx.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let artists = sqlx::query_scalar!(
+        "SELECT a.name FROM track_artists ta JOIN artists a ON a.id = ta.artist_id WHERE ta.track_id = $1 ORDER BY ta.position",
+        track_id
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    let album_artists = sqlx::query_scalar!(
+        "SELECT a.name FROM album_artists aa JOIN artists a ON a.id = aa.artist_id WHERE aa.album_id = $1 ORDER BY aa.position",
+        track.album_id
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    let user_tags = sqlx::query_scalar!(
+        "SELECT g.name FROM track_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.track_id = $1 ORDER BY g.name",
+        track_id
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+
+    let cover = match track.cover_asset_id {
+        Some(id) => match Asset::get_by_id(id, &ctx.pool).await? {
+            Some(asset) => {
+                let data = asset.operator(&ctx.pool).await?.read(&asset.path).await?;
+                Some((data.to_vec(), asset.mime_type))
+            }
+            None => None,
+        },
+        None => None,
+    };
+
+    Ok(Some(FileTags {
+        title: track.title,
+        album: track.album,
+        album_artists,
+        artists,
+        track_no: track.track_no.and_then(|n| u32::try_from(n).ok()),
+        disc_no: track.disc_no.and_then(|n| u32::try_from(n).ok()),
+        year: track.year.and_then(|y| u16::try_from(y).ok()),
+        cover,
+        user_tags,
+    }))
+}
+
+/// lofty is blocking
+async fn write_file_tags(file: std::path::PathBuf, tags: FileTags) -> Result<bool> {
+    tokio::task::spawn_blocking(move || file_tags::write(&file, &tags)).await?
 }
 
 async fn download(ctx: &Ctx, asset: &Asset, dest: &Path) -> Result<()> {

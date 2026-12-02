@@ -5,7 +5,8 @@ import { TbPlus } from 'react-icons/tb';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Tag as TagType } from '../../types/Tag';
-import { apiUrl } from '../../api';
+import { TagInput } from '../../types/TagInput';
+import { apiSend, apiUrl } from '../../api';
 import { openModal } from '@mantine/modals';
 import { EditTagModal } from './EditTagModal';
 
@@ -48,32 +49,17 @@ export const Tags = () => {
 				component='form'
 				onSubmit={handleSubmit(
 					async ({ name, backgroundColor, borderColor, textColor }) => {
-						const body: Omit<TagType, 'id'> = {
+						const body: TagInput = {
 							name,
-							backgroundColor,
-							borderColor,
-							textColor,
-
-							createdAt: new Date().toISOString(),
-							updatedAt: new Date().toISOString(),
+							backgroundColor: backgroundColor || null,
+							borderColor: borderColor || null,
+							textColor: textColor || null,
 						};
 						setCreatingSource(true);
 
 						try {
-							const res = await fetch(apiUrl('/tags'), {
-								method: 'POST',
-								body: JSON.stringify(body, null, 4),
-								headers: {
-									['content-type']: 'application/json',
-								},
-							});
-
-							if (res.ok) {
-								console.log('Created source:', await res.json());
-								await mutate();
-							} else {
-								console.error('Failed to create source:', await res.text());
-							}
+							await apiSend<TagType>('/tags', 'POST', body);
+							await mutate();
 						} catch (e) {
 							console.error(e);
 						} finally {
@@ -83,20 +69,15 @@ export const Tags = () => {
 				)}
 			>
 				<TextInput {...register('name')} label='Name' withAsterisk />
-				<TextInput
-					{...register('backgroundColor')}
-					label='Background Color'
-					withAsterisk
-				/>
+				<TextInput {...register('backgroundColor')} label='Background Color' />
 				<Button leftSection={<TbPlus />} type='submit' loading={creatingSource}>
 					Add Tag
 				</Button>
 			</Stack>
 			<Group px={8}>
 				{Array.from(tags.values()).map((tag) => (
-					<div style={{ cursor: 'pointer' }}>
+					<div key={tag.id} style={{ cursor: 'pointer' }}>
 						<Tag
-							key={tag.id}
 							tag={tag}
 							onClick={() =>
 								openModal({

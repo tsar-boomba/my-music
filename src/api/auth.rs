@@ -72,6 +72,14 @@ pub async fn authenticate<'a>(
     Ok(user)
 }
 
+pub async fn authenticate_admin(state: &State, cookies: &CookieJar) -> Result<User, ApiError> {
+    let user = authenticate(state, cookies.get(AUTH_COOKIE)).await?;
+    if !user.admin {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(user)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Login {
     username: String,
