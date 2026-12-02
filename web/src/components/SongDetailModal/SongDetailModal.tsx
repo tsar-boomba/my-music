@@ -3,7 +3,6 @@ import {
 	Button,
 	Group,
 	Loader,
-	MultiSelect,
 	NumberInput,
 	Stack,
 	TagsInput,
@@ -16,6 +15,7 @@ import { TrackPatch } from '../../types/TrackPatch';
 import { useLibrary } from '../../utils/maps';
 import { useAuth } from '../../utils/useAuth';
 import { plainTag, Tag } from '../Tag';
+import { TagIdsSelect } from '../TagInputs';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useNavigate } from 'react-router';
 import { AlbumCover } from '../Playback/AlbumCover';
@@ -121,13 +121,12 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 				/>
 			)}
 			{user?.admin && library && library.tagsArray.length > 0 && (
-				<MultiSelect
+				<TagIdsSelect
 					w='100%'
 					label='Tags'
 					placeholder='Add tags'
 					searchable
 					disabled={saving}
-					data={library.tagsArray.map((tag) => ({ value: String(tag.id), label: tag.name }))}
 					value={live.tagIds.map(String)}
 					onChange={(ids) => patch({ tagIds: ids.map(Number) })}
 				/>

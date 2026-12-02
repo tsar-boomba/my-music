@@ -1,7 +1,6 @@
 import {
 	Button,
 	Center,
-	Chip,
 	Group,
 	Loader,
 	Paper,
@@ -12,6 +11,7 @@ import {
 	Title,
 	UnstyledButton,
 } from '@mantine/core';
+import { Tag } from '../components/Tag';
 import { useViewportSize } from '@mantine/hooks';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -65,15 +65,20 @@ export const Home = () => {
 				onChange={(e) => setQuery(e.target.value)}
 			/>
 			{!!library.tagsArray.length && (
-				<Chip.Group multiple value={tagIds} onChange={setTagIds}>
-					<Group gap='xs'>
-						{library.tagsArray.map((tag) => (
-							<Chip key={tag.id} value={String(tag.id)} size='xs'>
-								{tag.name}
-							</Chip>
-						))}
-					</Group>
-				</Chip.Group>
+				<Group gap='xs'>
+					{library.tagsArray.map((tag) => {
+						const id = String(tag.id);
+						const on = tagIds.includes(id);
+						return (
+							<Tag
+								key={tag.id}
+								tag={tag}
+								selected={on}
+								onClick={() => setTagIds(on ? tagIds.filter((t) => t !== id) : [...tagIds, id])}
+							/>
+						);
+					})}
+				</Group>
 			)}
 			{!filtering && <Playlists />}
 			{!filtering && <RecentlyPlayed library={library} />}

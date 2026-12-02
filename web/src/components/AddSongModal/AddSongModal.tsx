@@ -11,7 +11,6 @@ import {
 	Select,
 	Stack,
 	Stepper,
-	TagsInput,
 	Text,
 	TextInput,
 } from '@mantine/core';
@@ -25,6 +24,7 @@ import { useAuth } from '../../utils/useAuth';
 import { Dispatch, SetStateAction, useState } from 'react';
 import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames, UploadProgress } from './uploadMusic';
 import { CommitProgress } from '../../types/CommitProgress';
+import { TagNamesInput } from '../TagInputs';
 import { mutate } from 'swr';
 import { closeAllModals } from '@mantine/modals';
 import { apiUrl } from '../../api';
@@ -304,9 +304,8 @@ export const AddSongModal = () => {
 										/>
 									)}
 								</Group>
-								<TagsInput
+								<TagNamesInput
 									placeholder='Tags for every song'
-									data={library?.tagsArray.map((tag) => tag.name) ?? []}
 									value={groupTags[group] ?? []}
 									onChange={(names) => setGroupTags((prev) => ({ ...prev, [group]: names }))}
 								/>

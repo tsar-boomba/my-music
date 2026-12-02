@@ -7,6 +7,7 @@ import { AlbumPatch } from '../../types/AlbumPatch';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
 import { useLibrary } from '../../utils/maps';
 import { resolveTags } from '../../utils/tags';
+import { TagNamesInput } from '../TagInputs';
 
 const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 	const { library, mutate } = useLibrary();
@@ -84,7 +85,7 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				value={artists}
 				onChange={setArtists}
 			/>
-			<TagsInput
+			<TagNamesInput
 				label='Tags'
 				description={
 					tracks.length
@@ -92,7 +93,6 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 						: 'No songs to tag'
 				}
 				disabled={!tracks.length}
-				data={library?.tagsArray.map((tag) => tag.name) ?? []}
 				value={tags}
 				onChange={setTags}
 			/>
