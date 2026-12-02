@@ -5,6 +5,7 @@ import { ModalsProvider } from '@mantine/modals';
 import { theme } from './theme';
 import { Outlet, useLocation } from 'react-router';
 import { Layout } from './components/Layout';
+import { NativeTheme } from './components/NativeTheme';
 
 export default function App() {
 	const location = useLocation();
@@ -12,6 +13,7 @@ export default function App() {
 	if (location.pathname === '/login') {
 		return (
 			<MantineProvider theme={theme}>
+				<NativeTheme />
 				<ModalsProvider>
 					<Outlet />
 				</ModalsProvider>
@@ -21,6 +23,7 @@ export default function App() {
 
 	return (
 		<MantineProvider theme={theme}>
+			<NativeTheme />
 			<ModalsProvider>
 				<Layout>
 					<Outlet />

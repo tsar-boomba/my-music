@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-send"
+description = "Enables the player_send command without any pre-configured scope."
+commands.allow = ["player_send"]
+
+[[permission]]
+identifier = "deny-player-send"
+description = "Denies the player_send command without any pre-configured scope."
+commands.deny = ["player_send"]

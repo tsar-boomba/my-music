@@ -1,0 +1,284 @@
+import type { PlayerCommand, PlayerEvent, PlayerSnapshot, SourceKind, Sources } from './bindings';
+import { DEFAULT_SNAPSHOT, PlayerBackend } from './backend';
+import { Queue } from './queue';
+
+/** Heard this long, or half a shorter song, counts as a play */
+const LISTEN_SECS = 30;
+const MEDIA_SESSION = 'mediaSession' in navigator;
+const DEFAULT_ARTWORK =
+	'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💣</text></svg>';
+
+/** Like the Rust player's Sources::pick */
+export const pickSource = (sources: Sources, preferOriginal: boolean): SourceKind | null => {
+	const original = sources.original ? 'original' : null;
+	const opus = sources.opus ? 'opus' : null;
+	return preferOriginal ? (original ?? opus) : (opus ?? original);
+};
+
+/** Plays through an audio element, with the OS controls from the media session */
+export class WebBackend implements PlayerBackend {
+	private audio = new Audio();
+	private queue = new Queue([]);
+	/** Settings and status, the rest comes from the audio element */
+	private state: PlayerSnapshot = { ...DEFAULT_SNAPSHOT };
+	private snapshot: PlayerSnapshot = { ...DEFAULT_SNAPSHOT };
+	private listeners = new Set<() => void>();
+	private eventListeners = new Set<(event: PlayerEvent) => void>();
+	private listened = { last: 0, heard: 0, sent: false };
+
+	constructor() {
+		const audio = this.audio;
+		audio.preload = 'auto';
+		if ('audioSession' in navigator) {
+			// Safari: this is music, not a sound effect
+			(navigator.audioSession as { type: string }).type = 'playback';
+		}
+		const setStatus = (status: PlayerSnapshot['status']) => () => {
+			this.state.status = status;
+			this.emit();
+		};
+		audio.addEventListener('playing', setStatus('playing'));
+		audio.addEventListener('waiting', setStatus('loading'));
+		audio.addEventListener('pause', () => {
+			if (!audio.ended) setStatus('paused')();
+		});
+		audio.addEventListener('ended', () => this.songEnded());
+		audio.addEventListener('error', () => {
+			this.state.status = 'paused';
+			this.error(`couldn't play this song: ${audio.error?.message || 'unknown error'}`);
+			this.emit();
+		});
+		audio.addEventListener('timeupdate', () => {
+			this.trackListening();
+			this.emit();
+		});
+		for (const name of ['durationchange', 'progress', 'seeked', 'volumechange']) {
+			audio.addEventListener(name, () => this.emit());
+		}
+
+		if (MEDIA_SESSION) {
+			const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+				['play', () => this.send({ type: 'play' })],
+				['pause', () => this.send({ type: 'pause' })],
+				['nexttrack', () => this.send({ type: 'next' })],
+				['previoustrack', () => this.send({ type: 'prev' })],
+				['seekbackward', (d) => this.send({ type: 'seek', seconds: audio.currentTime - (d.seekOffset ?? 10) })],
+				['seekforward', (d) => this.send({ type: 'seek', seconds: audio.currentTime + (d.seekOffset ?? 10) })],
+				['seekto', (d) => this.send({ type: 'seek', seconds: d.seekTime ?? 0 })],
+			];
+			for (const [action, handler] of handlers) navigator.mediaSession.setActionHandler(action, handler);
+		}
+	}
+
+	send(command: PlayerCommand) {
+		const audio = this.audio;
+		switch (command.type) {
+			case 'load':
+				this.queue = new Queue(command.queue);
+				if (command.queue.length) {
+					this.start(command.index, command.position, command.autoplay);
+				} else {
+					this.stop();
+				}
+				break;
+			case 'play':
+				this.setPlaying(true);
+				break;
+			case 'pause':
+				this.setPlaying(false);
+				break;
+			case 'toggle':
+				this.setPlaying(audio.paused);
+				break;
+			case 'next':
+				this.step(1);
+				break;
+			case 'prev':
+				this.step(-1);
+				break;
+			case 'seek':
+				if (this.state.index != null) {
+					audio.currentTime = Math.max(0, command.seconds);
+					this.listened.last = audio.currentTime;
+				}
+				break;
+			case 'setVolume':
+				audio.volume = Math.min(Math.max(command.volume, 0), 1);
+				break;
+			case 'setMuted':
+				audio.muted = command.muted;
+				break;
+			case 'setLoop':
+				this.state.loopMode = command.mode;
+				break;
+			case 'setShuffle':
+				this.state.shuffle = command.shuffle;
+				break;
+			case 'setPreferOriginal':
+				this.state.preferOriginal = command.prefer;
+				break;
+			case 'setSource':
+				if (this.state.source != null && this.state.source !== command.kind) {
+					this.playFrom(command.kind, audio.currentTime, !audio.paused);
+				}
+				break;
+		}
+		this.emit();
+	}
+
+	getSnapshot = () => this.snapshot;
+
+	subscribe = (listener: () => void) => {
+		this.listeners.add(listener);
+		return () => void this.listeners.delete(listener);
+	};
+
+	onEvent = (listener: (event: PlayerEvent) => void) => {
+		this.eventListeners.add(listener);
+		return () => void this.eventListeners.delete(listener);
+	};
+
+	/** Nothing loaded, like a fresh player */
+	private stop() {
+		this.audio.pause();
+		this.audio.removeAttribute('src');
+		this.audio.load();
+		this.state = { ...this.state, index: null, source: null, status: 'idle' };
+		if (MEDIA_SESSION) navigator.mediaSession.metadata = null;
+	}
+
+	private step(by: number) {
+		const next = this.queue.step(this.state.index ?? 0, this.state.shuffle, by);
+		if (next != null) this.start(next, 0, true);
+	}
+
+	private setPlaying(playing: boolean) {
+		if (this.state.index == null) {
+			if (playing && this.queue.items.length) this.start(0, 0, true);
+			return;
+		}
+		if (playing) this.play();
+		else this.audio.pause();
+	}
+
+	private play() {
+		this.state.status = 'loading';
+		// Browsers refuse until the page has been interacted with
+		this.audio.play().catch((e) => {
+			if (e instanceof DOMException && e.name === 'AbortError') return;
+			this.state.status = 'paused';
+			this.emit();
+		});
+	}
+
+	/** A new play of the song at `index` */
+	private start(index: number, position: number, play: boolean) {
+		const item = this.queue.items[index];
+		if (!item) return;
+		const kind = pickSource(item.sources, this.state.preferOriginal);
+		if (!kind) {
+			this.error(`${item.title} has no files to play`);
+			return;
+		}
+		this.state.index = index;
+		this.state.playId += 1;
+		this.listened = { last: position, heard: 0, sent: false };
+		this.playFrom(kind, position, play);
+
+		if (MEDIA_SESSION) {
+			navigator.mediaSession.metadata = new MediaMetadata({
+				title: item.title,
+				artist: item.artist,
+				album: item.album,
+				artwork: item.artwork
+					? [{ src: item.artwork, sizes: '700x700' }]
+					: [{ src: DEFAULT_ARTWORK, type: 'image/svg+xml' }],
+			});
+		}
+	}
+
+	/** Loads the current song's `kind` file at `position`, for a start or a new file */
+	private playFrom(kind: SourceKind, position: number, play: boolean) {
+		const item = this.state.index != null ? this.queue.items[this.state.index] : undefined;
+		const url = item?.sources[kind];
+		if (!url) return;
+		const audio = this.audio;
+		this.state.source = kind;
+		audio.src = url;
+		if (position > 0) {
+			audio.addEventListener('loadedmetadata', () => (audio.currentTime = position), { once: true });
+		}
+		if (play) {
+			this.play();
+		} else {
+			this.state.status = 'paused';
+		}
+	}
+
+	private songEnded() {
+		if (this.state.loopMode === 'song') {
+			this.state.playId += 1;
+			this.listened = { last: 0, heard: 0, sent: false };
+			this.audio.currentTime = 0;
+			this.play();
+		} else {
+			this.step(1);
+		}
+		this.emit();
+	}
+
+	private trackListening() {
+		if (this.audio.paused || this.listened.sent) return;
+		const position = this.audio.currentTime;
+		const delta = position - this.listened.last;
+		this.listened.last = position;
+		if (delta > 0 && delta < 2) this.listened.heard += delta;
+		const needed = Math.min(LISTEN_SECS, (this.audio.duration || Infinity) / 2);
+		const item = this.state.index != null ? this.queue.items[this.state.index] : undefined;
+		if (this.listened.heard >= needed && item) {
+			this.listened.sent = true;
+			this.dispatch({ type: 'listened', trackId: item.trackId });
+		}
+	}
+
+	private error(message: string) {
+		console.warn('player:', message);
+		this.dispatch({ type: 'error', message });
+	}
+
+	private dispatch(event: PlayerEvent) {
+		this.eventListeners.forEach((listener) => listener(event));
+	}
+
+	/** New snapshot for the ui and the OS controls */
+	private emit() {
+		const audio = this.audio;
+		const duration = Number.isFinite(audio.duration) ? audio.duration : null;
+		let buffered = 0;
+		for (let i = 0; i < audio.buffered.length; i++) {
+			if (audio.buffered.start(i) <= audio.currentTime && audio.currentTime <= audio.buffered.end(i)) {
+				buffered = audio.buffered.end(i) - audio.currentTime;
+			}
+		}
+		this.snapshot = {
+			...this.state,
+			position: audio.currentTime,
+			duration,
+			buffered,
+			volume: audio.volume,
+			muted: audio.muted,
+		};
+		if (MEDIA_SESSION) {
+			navigator.mediaSession.playbackState =
+				this.state.status === 'paused' ? 'paused' : this.state.index != null ? 'playing' : 'none';
+			if (duration != null) {
+				navigator.mediaSession.setPositionState({
+					duration,
+					position: Math.min(audio.currentTime, duration),
+					playbackRate: audio.playbackRate,
+				});
+			}
+		}
+		this.listeners.forEach((listener) => listener());
+	}
+}

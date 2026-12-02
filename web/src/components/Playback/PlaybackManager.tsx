@@ -1,15 +1,12 @@
-import {
-	createContext,
-	ReactNode,
-	RefObject,
-	useContext,
-	useMemo,
-	useRef,
-	useState,
-} from 'react';
-import { Playback, PlayerState } from './Playback';
+import { createContext, ReactNode, RefObject, useContext, useEffect, useRef } from 'react';
+import { Playback } from './Playback';
 import { useInterval, useLocalStorage } from '@mantine/hooks';
-import { useLibrary } from '../../utils/maps';
+import { LibraryMaps, useLibrary } from '../../utils/maps';
+import { player, usePlayerSnapshot } from '../../player';
+import type { QueueItem } from '../../player/bindings';
+import { assetUrl, streamUrl } from '../../api';
+import { recordPlay } from '../../utils/playlists';
+import { usePreferOriginal } from '../../utils/usePreferOriginal';
 
 // Kept small since the whole session lives in localStorage
 export type SessionTrack = { id: number; title: string };
@@ -24,13 +21,10 @@ export type PlayingManagerContext = {
 	playing: SessionTrack | null;
 };
 
-const shuffleArray = <T extends unknown>(array: T[]): T[] => {
-	for (let i = array.length - 1; i > 0; i--) {
-		const j = Math.floor(Math.random() * (i + 1));
-		[array[i], array[j]] = [array[j], array[i]]; // Swap elements
-	}
-	return array;
-};
+const SONGS_KEY = 'session.songs';
+const INDEX_KEY = 'session.playing';
+const POSITION_KEY = 'player.secondsPlayed';
+const VOLUME_KEY = 'playback.volume';
 
 const playbackContext = createContext<{
 	playing: () => SessionTrack | null;
@@ -53,8 +47,7 @@ export const PlaybackManagerProvider = ({
 		<playbackContext.Provider
 			value={{
 				playing: () => ref.current.playing,
-				startSession: (session: SessionInit) =>
-					ref.current.startSession(session),
+				startSession: (session: SessionInit) => ref.current.startSession(session),
 			}}
 		>
 			{children}
@@ -62,102 +55,111 @@ export const PlaybackManagerProvider = ({
 	);
 };
 
-export const PlaybackManager = ({
-	ref,
-}: {
-	ref: RefObject<PlayingManagerContext>;
-}) => {
+/** What the player needs for a song, including what the OS shows */
+const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
+	const track = library.tracks.get(song.id);
+	if (!track) {
+		// Deleted since, the player says it can't play it
+		return { trackId: song.id, title: song.title, artist: '', album: '', sources: {} };
+	}
+	const album = track.albumId != null ? library.albums.get(track.albumId) : undefined;
+	const cover = track.coverAssetId ?? album?.coverAssetId;
+	const has = (kind: string) => track.renditions.some((r) => r.kind === kind);
+	return {
+		trackId: track.id,
+		title: track.title,
+		artist:
+			track.artistIds
+				.map((id) => library.artists.get(id)?.name)
+				.filter(Boolean)
+				.join(', ') || `Ibomb's Music`,
+		album: album?.title ?? '',
+		artwork: cover != null ? assetUrl(cover, 700) : undefined,
+		sources: {
+			original: has('original') ? streamUrl(track.id, 'original') : undefined,
+			opus: has('opus') ? streamUrl(track.id, 'opus') : undefined,
+		},
+	};
+};
+
+export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext> }) => {
 	const [songs, setSongs] = useLocalStorage<SessionTrack[]>({
-		key: 'session.songs',
+		key: SONGS_KEY,
 		defaultValue: [],
 		serialize: JSON.stringify,
 		deserialize: (v) => JSON.parse(v ?? '[]'),
 	});
-	const [playing, setPlaying] = useLocalStorage({
-		key: 'session.playing',
-		defaultValue: 0,
-	});
-	const song: SessionTrack | null = songs[playing] ?? null;
+	const [, setIndex] = useLocalStorage({ key: INDEX_KEY, defaultValue: 0 });
 	const { library } = useLibrary();
-	const playerStateRef = useRef<PlayerState>({
-		playState: 'none',
-		loopState: 'loop',
-		muted: false,
-		shuffle: 'none',
-		volume: 1,
-		secondsPlayed: Number(localStorage.getItem('player.secondsPlayed')),
-	});
-	const isRestored = useRef(true);
-	const [playCount, setPlayCount] = useState(0);
+	const [preferOriginal] = usePreferOriginal();
+	const snapshot = usePlayerSnapshot();
+	const restored = useRef(false);
 
 	ref.current.startSession = (session) => {
-		setSongs(session.songs.map(({ id, title }) => ({ id, title })));
-		setPlaying(Math.max(Math.min(session.songs.length - 1, session.start), 0));
-		setPlayCount((n) => n + 1);
-		isRestored.current = false;
+		if (!library) return;
+		const kept = session.songs.map(({ id, title }) => ({ id, title }));
+		setSongs(kept);
+		// A new session replaces the saved one
+		restored.current = true;
+		player.send({
+			type: 'load',
+			queue: kept.map((song) => queueItem(library, song)),
+			index: Math.max(Math.min(kept.length - 1, session.start), 0),
+			position: 0,
+			autoplay: true,
+		});
 	};
-	ref.current.playing = song;
+	ref.current.playing = snapshot.index != null ? (songs[snapshot.index] ?? null) : null;
 
+	// The last session comes back paused where it was
+	useEffect(() => {
+		if (restored.current || !library) return;
+		restored.current = true;
+		player.send({ type: 'setVolume', volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1) });
+		const saved: SessionTrack[] = JSON.parse(localStorage.getItem(SONGS_KEY) ?? '[]');
+		if (!saved.length) return;
+		player.send({
+			type: 'load',
+			queue: saved.map((song) => queueItem(library, song)),
+			index: Math.min(Number(localStorage.getItem(INDEX_KEY)) || 0, saved.length - 1),
+			position: Number(localStorage.getItem(POSITION_KEY)) || 0,
+			autoplay: false,
+		});
+	}, [library]);
+
+	useEffect(() => player.send({ type: 'setPreferOriginal', prefer: preferOriginal }), [preferOriginal]);
+	useEffect(() => {
+		if (snapshot.index != null) setIndex(snapshot.index);
+	}, [snapshot.index]);
+	useEffect(() => localStorage.setItem(VOLUME_KEY, String(snapshot.volume)), [snapshot.volume]);
 	useInterval(
 		() => {
-			localStorage.setItem(
-				'player.secondsPlayed',
-				playerStateRef.current.secondsPlayed.toString(),
-			);
+			const { index, position } = player.getSnapshot();
+			if (index != null) localStorage.setItem(POSITION_KEY, String(position));
 		},
 		1000,
 		{ autoInvoke: true },
 	);
-	const normalIndices = useMemo(() => Array.from(songs.keys()), [songs]);
-	const shuffledIndices = useMemo(
-		() => shuffleArray(Array.from(songs.keys())),
-		[songs],
+	useEffect(
+		() =>
+			player.onEvent((event) => {
+				if (event.type === 'listened') recordPlay(event.trackId).catch(console.error);
+			}),
+		[],
 	);
 
-	if (!songs.length || !song || !library) {
+	const song = snapshot.index != null ? songs[snapshot.index] : undefined;
+	const track = song && library?.tracks.get(song.id);
+	if (!library || !track) {
 		return null;
 	}
-
-	const track = library.tracks.get(song.id);
-
-	if (!track) {
-		return null;
-	}
-
-	const playerState = playerStateRef.current;
-	// Steps from where the current song sits in the order, shuffled or not
-	const stepIndex = (shuffle: boolean, by: 1 | -1) => {
-		const source = shuffle ? shuffledIndices : normalIndices;
-		const position = Math.max(source.indexOf(playing), 0);
-		return source[(position + by + source.length) % source.length];
-	};
-	const nextIndex = (shuffle: boolean) => stepIndex(shuffle, 1);
-	const prevIndex = (shuffle: boolean) => stepIndex(shuffle, -1);
 
 	return (
 		<div>
 			<Playback
 				track={track}
-				isRestored={isRestored.current}
 				album={track.albumId != null ? library.albums.get(track.albumId) : undefined}
-				playerStateRef={playerStateRef}
-				playCount={playCount}
-				playNext={() => {
-					isRestored.current = false;
-					setPlaying(nextIndex(playerState.shuffle === 'shuffle'));
-					setPlayCount((n) => n + 1);
-				}}
-				playPrev={() => {
-					isRestored.current = false;
-					setPlaying(prevIndex(playerState.shuffle === 'shuffle'));
-					setPlayCount((n) => n + 1);
-				}}
-				peekNext={() => {
-					return songs[nextIndex(playerState.shuffle === 'shuffle')];
-				}}
-				peekPrev={() => {
-					return songs[prevIndex(playerState.shuffle === 'shuffle')];
-				}}
+				snapshot={snapshot}
 			/>
 		</div>
 	);
