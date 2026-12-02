@@ -13,11 +13,15 @@ pub struct Song {
 
     pub title: String,
 
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
-    pub created_at: chrono::NaiveDateTime,
+    pub created_at: jiff::civil::DateTime,
 
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
-    pub updated_at: chrono::NaiveDateTime,
+    pub updated_at: jiff::civil::DateTime,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -60,8 +64,8 @@ impl Song {
                 song: Song {
                     id: r.id,
                     title: r.title,
-                    created_at: r.created_at,
-                    updated_at: r.updated_at,
+                    created_at: r.created_at.to_jiff(),
+                    updated_at: r.updated_at.to_jiff(),
                 },
                 tags: r
                     .tags

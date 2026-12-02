@@ -31,10 +31,11 @@ tokio-util = { version = "0.7.20", features = ["io-util"] }
 tokio-stream = "0.1.19"
 mime_guess = "2.0.5"
 http-body = "1.1.0"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "derive", "macros", "migrate", "chrono"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "derive", "macros", "migrate", "sqlx-toml"] }
+jiff = { version = "1.1.0", features = ["serde"] }
+jiff-sqlx = { version = "1.0.0", features = ["sqlite", "serde"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "hickory-dns"] }
-ts-rs = { version = "12.0.1", features = ["chrono-impl"] }
+ts-rs = "12.0.1"
 itertools = "0.15.0"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 futures = "0.3.34"

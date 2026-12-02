@@ -40,6 +40,7 @@ COPY migrations migrations
 COPY src src
 COPY Cargo.toml Cargo.toml
 COPY Cargo.lock Cargo.lock
+COPY sqlx.toml sqlx.toml
 RUN cargo build --release -p my-music
 
 # 6. Final Runtime Stage

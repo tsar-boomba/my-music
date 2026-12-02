@@ -24,11 +24,15 @@ pub struct Source {
 
     pub storage_backend_name: String,
 
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
-    pub created_at: chrono::NaiveDateTime,
+    pub created_at: jiff::civil::DateTime,
 
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
-    pub updated_at: chrono::NaiveDateTime,
+    pub updated_at: jiff::civil::DateTime,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,8 +95,8 @@ impl Source {
                 path: record.path,
                 mime_type: record.mime_type,
                 storage_backend_name: record.storage_backend_name,
-                created_at: record.created_at,
-                updated_at: record.updated_at,
+                created_at: record.created_at.to_jiff(),
+                updated_at: record.updated_at.to_jiff(),
             };
 
             results_w_reqs.push(SongSource {
@@ -118,8 +122,8 @@ impl Source {
                 path: record.path,
                 mime_type: record.mime_type,
                 storage_backend_name: record.storage_backend_name,
-                created_at: record.created_at,
-                updated_at: record.updated_at,
+                created_at: record.created_at.to_jiff(),
+                updated_at: record.updated_at.to_jiff(),
             };
 
             results_w_reqs.push(AlbumSource {
@@ -154,8 +158,8 @@ impl Source {
                 path: result.path,
                 mime_type: result.mime_type,
                 storage_backend_name: result.storage_backend_name,
-                created_at: result.created_at,
-                updated_at: result.updated_at,
+                created_at: result.created_at.to_jiff(),
+                updated_at: result.updated_at.to_jiff(),
             },
             StorageBackend::from_raw_parts(&result.name, &result.config)?,
         )))

@@ -1,6 +1,5 @@
 use std::sync::{Arc, OnceLock};
 
-use chrono::Utc;
 use opendal::Operator;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -16,9 +15,11 @@ struct DBStorageBackend {
 
     pub config: String,
 
-    pub created_at: chrono::NaiveDateTime,
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
+    pub created_at: jiff::civil::DateTime,
 
-    pub updated_at: chrono::NaiveDateTime,
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
+    pub updated_at: jiff::civil::DateTime,
 }
 
 /// A storage backend we can store songs and images in
@@ -29,11 +30,13 @@ pub struct StorageBackend {
 
     pub config: StorageBackendConfig,
 
+    #[ts(type = "string")]
     #[serde(skip_deserializing)]
-    pub created_at: chrono::NaiveDateTime,
+    pub created_at: jiff::civil::DateTime,
 
+    #[ts(type = "string")]
     #[serde(skip_deserializing)]
-    pub updated_at: chrono::NaiveDateTime,
+    pub updated_at: jiff::civil::DateTime,
 }
 
 #[derive(Debug, Serialize, Deserialize, ts_rs::TS)]
@@ -109,8 +112,8 @@ impl StorageBackend {
             name: name.to_string(),
             config: serde_json::from_str(config)
                 .map_err(|e| Error::Deserialize("storage_backends", e))?,
-            created_at: Utc::now().naive_utc(),
-            updated_at: Utc::now().naive_utc(),
+            created_at: jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()),
+            updated_at: jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()),
         })
     }
 

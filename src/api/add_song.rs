@@ -205,7 +205,7 @@ async fn add_song(
     let path = format!(
         "songs/{}-{}.{}",
         final_meta.title.replace("/", "~slash~"),
-        chrono::Utc::now().timestamp(),
+        jiff::Timestamp::now().as_second(),
         mime_type.split_once("/").unwrap().1
     );
 

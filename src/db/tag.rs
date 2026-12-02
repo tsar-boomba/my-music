@@ -21,11 +21,15 @@ pub struct Tag {
     #[ts(type = "number | null")]
     pub album_id: Option<i64>,
 
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
-    pub created_at: chrono::NaiveDateTime,
+    pub created_at: jiff::civil::DateTime,
 
+    #[ts(type = "string")]
+    #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
-    pub updated_at: chrono::NaiveDateTime,
+    pub updated_at: jiff::civil::DateTime,
 }
 
 impl Tag {

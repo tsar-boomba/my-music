@@ -9,7 +9,6 @@ use axum_extra::extract::{
     cookie::{Cookie, SameSite},
     CookieJar,
 };
-use chrono::Utc;
 use hmac::{Hmac, Mac};
 use http::StatusCode;
 use jwt::{SignWithKey, VerifyWithKey};
@@ -27,7 +26,7 @@ static KEY: OnceLock<Hmac<Sha256>> = OnceLock::new();
 fn create_cookie(config: &Config, user: &User) -> Cookie<'static> {
     let mut claims = FxHashMap::default();
     claims.insert("sub", user.username.to_string());
-    claims.insert("iat", Utc::now().timestamp().to_string());
+    claims.insert("iat", jiff::Timestamp::now().as_second().to_string());
     Cookie::build((
         AUTH_COOKIE,
         claims
