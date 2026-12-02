@@ -55,6 +55,8 @@ type Props = {
 	album: LibraryAlbum | undefined;
 	isRestored: boolean;
 	playerStateRef: RefObject<PlayerState>;
+	/** Changes on every next/prev/new session, so playing the same song again restarts it */
+	playCount: number;
 } & SongCallbacks;
 
 const MEDIA_SESSION = 'mediaSession' in navigator;
@@ -87,6 +89,7 @@ export const Playback = ({
 	playPrev,
 	peekNext,
 	peekPrev,
+	playCount,
 }: Props) => {
 	const audioRef = useRef<HTMLAudioElement>(new Audio());
 	const { library } = useLibrary();
@@ -357,7 +360,7 @@ export const Playback = ({
 		};
 		audio.addEventListener('timeupdate', onTimeUpdate);
 		return () => audio.removeEventListener('timeupdate', onTimeUpdate);
-	}, [track.id]);
+	}, [track.id, playCount]);
 
 	// Handle track changes
 	useEffect(() => {
@@ -389,7 +392,7 @@ export const Playback = ({
 			: volume;
 		audio.muted = muted;
 		audio.play();
-	}, [track.id, selectedRendition != null]);
+	}, [track.id, playCount, selectedRendition != null]);
 
 	if (!shownRendition) {
 		return <Text>No sources to play from</Text>;

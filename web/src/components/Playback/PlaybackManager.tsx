@@ -5,6 +5,7 @@ import {
 	useContext,
 	useMemo,
 	useRef,
+	useState,
 } from 'react';
 import { Playback, PlayerState } from './Playback';
 import { useInterval, useLocalStorage } from '@mantine/hooks';
@@ -87,10 +88,12 @@ export const PlaybackManager = ({
 		secondsPlayed: Number(localStorage.getItem('player.secondsPlayed')),
 	});
 	const isRestored = useRef(true);
+	const [playCount, setPlayCount] = useState(0);
 
 	ref.current.startSession = (session) => {
 		setSongs(session.songs.map(({ id, title }) => ({ id, title })));
 		setPlaying(Math.max(Math.min(session.songs.length - 1, session.start), 0));
+		setPlayCount((n) => n + 1);
 		isRestored.current = false;
 	};
 	ref.current.playing = song;
@@ -139,13 +142,16 @@ export const PlaybackManager = ({
 				isRestored={isRestored.current}
 				album={track.albumId != null ? library.albums.get(track.albumId) : undefined}
 				playerStateRef={playerStateRef}
+				playCount={playCount}
 				playNext={() => {
 					isRestored.current = false;
 					setPlaying(nextIndex(playerState.shuffle === 'shuffle'));
+					setPlayCount((n) => n + 1);
 				}}
 				playPrev={() => {
 					isRestored.current = false;
 					setPlaying(prevIndex(playerState.shuffle === 'shuffle'));
+					setPlayCount((n) => n + 1);
 				}}
 				peekNext={() => {
 					return songs[nextIndex(playerState.shuffle === 'shuffle')];
