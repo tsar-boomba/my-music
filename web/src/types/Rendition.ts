@@ -11,4 +11,8 @@ container: string | null,
 /**
  * Probed from the file when the rendition doesn't say
  */
-bitrateKbps: number | null, };
+bitrateKbps: number | null, sampleRate: number | null, 
+/**
+ * Lossless only
+ */
+bitDepth: number | null, };

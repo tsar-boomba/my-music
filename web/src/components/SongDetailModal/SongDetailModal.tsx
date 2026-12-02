@@ -21,6 +21,7 @@ import { useNavigate } from 'react-router';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
+import { renditionDetails } from '../../utils/rendition';
 
 type Props = {
 	track: LibraryTrack;
@@ -96,6 +97,17 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 						<Loader size='md' />
 					)}
 				</Group>
+			)}
+			{!editing && (
+				<Stack gap={2} w='100%'>
+					{[...live.renditions]
+						.sort((a, b) => Number(b.kind === 'original') - Number(a.kind === 'original'))
+						.map((rendition) => (
+							<Text key={rendition.assetId} size='sm' c='dimmed'>
+								{rendition.kind === 'original' ? 'Original' : 'Opus'}: {renditionDetails(rendition)}
+							</Text>
+						))}
+				</Stack>
 			)}
 			{editing && library && (
 				<EditForm

@@ -240,8 +240,9 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
     let data = Bytes::from(tokio::fs::read(&output).await?);
     let asset = Asset::store_new(&backend, "audio/mp4", data, &ctx.pool).await?;
     let bitrate = i64::from(kbps) * 1000;
+    // Opus always decodes at 48kHz
     sqlx::query!(
-        "UPDATE assets SET codec = 'opus', container = 'mp4', bitrate = $1 WHERE id = $2",
+        "UPDATE assets SET codec = 'opus', container = 'mp4', bitrate = $1, sample_rate = 48000 WHERE id = $2",
         bitrate,
         asset.id
     )

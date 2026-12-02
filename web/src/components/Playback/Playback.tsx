@@ -35,6 +35,9 @@ import { AlbumCover } from './AlbumCover';
 import { pickRendition } from '../../utils/maps';
 import { Rendition } from '../../types/Rendition';
 import { SessionTrack } from './PlaybackManager';
+import { fileTypeFromMime, renditionDetails, renditionLabel } from '../../utils/rendition';
+import { useViewportSize } from '@mantine/hooks';
+import { MOBILE_WIDTH } from '../Layout';
 
 export type PlayerState = {
 	loopState: 'loop' | 'loop-song';
@@ -74,25 +77,6 @@ const formatSeconds = (seconds: number): string => {
 
 const clamp = (n: number, min: number, max: number): number =>
 	Math.min(Math.max(n, min), max);
-
-const fileTypeFromMime = (mimeType: string): string => {
-	const [_, fileType] = mimeType.split('/');
-	if (fileType === 'mpeg') return 'mp3';
-	if (fileType === 'x-m4a') return 'm4a';
-	return fileType;
-};
-
-/** "original - flac · 1429 kbps", the codec is left out when it's the format */
-const renditionLabel = (rendition: Rendition) => {
-	const format = fileTypeFromMime(rendition.mimeType);
-	const codec =
-		rendition.kind === 'original' && rendition.codec !== format
-			? rendition.codec
-			: null;
-	const bitrate =
-		rendition.bitrateKbps != null ? `${rendition.bitrateKbps} kbps` : null;
-	return `${rendition.kind} - ${[codec, format, bitrate].filter(Boolean).join(' · ')}`;
-};
 
 export const Playback = ({
 	track,
@@ -142,6 +126,7 @@ export const Playback = ({
 	const shownRendition =
 		playing?.trackId === track.id ? playing.rendition : selectedRendition;
 	const theme = useMantineTheme();
+	const { width } = useViewportSize();
 
 	const updatePositionState = () => {
 		if (MEDIA_SESSION && !isNaN(audioRef.current.duration)) {
@@ -493,6 +478,11 @@ export const Playback = ({
 							>
 								{track.title}
 							</Text>
+							{width > MOBILE_WIDTH && (
+								<Text size='xs' c='dimmed' ml='auto' style={{ whiteSpace: 'nowrap' }}>
+									{renditionDetails(shownRendition)}
+								</Text>
+							)}
 						</Group>
 						<Group align='center' justify='center' gap='xs'>
 							<Text w={48} ta='right' c='dimmed' size='sm'>
