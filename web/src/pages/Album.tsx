@@ -1,12 +1,15 @@
-import { Anchor, Center, Group, Loader, Stack, Text, Title } from '@mantine/core';
+import { Anchor, Button, Center, Group, Loader, Stack, Text, Title } from '@mantine/core';
 import { Link, useParams } from 'react-router';
 import { useLibrary } from '../utils/maps';
 import { AlbumCover } from '../components/Playback/AlbumCover';
 import { TrackList } from '../components/Library/TrackList';
+import { openEditAlbumModal } from '../components/Library/EditAlbumModal';
+import { useAuth } from '../utils/useAuth';
 
 export const Album = () => {
 	const { id } = useParams();
 	const { library, error } = useLibrary();
+	const { user } = useAuth({ allowAnon: true });
 
 	if (error) {
 		return error.toString();
@@ -55,6 +58,11 @@ export const Album = () => {
 					<Text c='dimmed'>
 						{[album.year, `${tracks.length} songs`].filter(Boolean).join(' · ')}
 					</Text>
+					{user?.admin && (
+						<Button variant='default' size='xs' w='fit-content' onClick={() => openEditAlbumModal(album)}>
+							Edit
+						</Button>
+					)}
 				</Stack>
 			</Group>
 			<TrackList tracks={tracks} numbered />

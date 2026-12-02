@@ -1,8 +1,20 @@
-import { Group, Loader, MultiSelect, Stack, Text } from '@mantine/core';
+import {
+	Autocomplete,
+	Button,
+	Group,
+	Loader,
+	MultiSelect,
+	NumberInput,
+	Stack,
+	TagsInput,
+	Text,
+	TextInput,
+} from '@mantine/core';
 import { useState } from 'react';
 import { apiSend } from '../../api';
 import { TrackPatch } from '../../types/TrackPatch';
 import { useLibrary } from '../../utils/maps';
+import { useAuth } from '../../utils/useAuth';
 import { plainTag, Tag } from '../Tag';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useNavigate } from 'react-router';
@@ -15,25 +27,32 @@ type Props = {
 	album?: LibraryAlbum;
 };
 
-export const SongDetailModal = ({ track, album }: Props) => {
+export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 	const { library, mutate } = useLibrary();
+	const { user } = useAuth({ allowAnon: true });
 	const navigate = useNavigate();
 	const goTo = (path: string) => () => {
 		closeAllModals();
 		navigate(path);
 	};
-	// The prop is a snapshot, edits show up in the library
+	// The props are snapshots, edits show up in the library
 	const live = library?.tracks.get(track.id) ?? track;
+	const album = live.albumId != null ? (library?.albums.get(live.albumId) ?? albumProp) : undefined;
 	const [saving, setSaving] = useState(false);
+	const [editing, setEditing] = useState(false);
+	const [error, setError] = useState('');
 
-	const setTags = async (ids: string[]) => {
-		const body: TrackPatch = { tagIds: ids.map(Number) };
+	const patch = async (body: TrackPatch) => {
 		setSaving(true);
+		setError('');
 		try {
 			await apiSend(`/tracks/${track.id}`, 'PATCH', body);
 			await mutate();
+			return true;
 		} catch (e) {
 			console.error(e);
+			setError(String(e));
+			return false;
 		} finally {
 			setSaving(false);
 		}
@@ -41,28 +60,55 @@ export const SongDetailModal = ({ track, album }: Props) => {
 
 	return (
 		<Stack align='center'>
-			{album && <AlbumCover track={track} album={album} size={700} width={'100%'} height={'fit-content'} maxWidth={260} maxHeight={260} />}
-			<Text size='xl' fw={600}>{track.title}</Text>
-			<Group gap='xs' w='100%' style={{ alignSelf: 'flex-start' }}>
-				{library ? (
-					<>
-						{album && <Tag tag={plainTag(album.title)} onClick={goTo(`/albums/${album.id}`)} />}
-						{track.artistIds.map((id) => {
-							const artist = library.artists.get(id);
-							return artist ? (
-								<Tag key={`artist-${id}`} tag={plainTag(artist.name)} onClick={goTo(`/artists/${id}`)} />
-							) : null;
-						})}
-						{live.tagIds.map((id) => {
-							const tag = library.tags.get(id);
-							return tag ? <Tag key={`tag-${id}`} tag={tag} /> : null;
-						})}
-					</>
-				) : (
-					<Loader size='md' />
-				)}
-			</Group>
-			{library && library.tagsArray.length > 0 && (
+			{(album || live.coverAssetId != null) && (
+				<AlbumCover
+					track={live}
+					album={album}
+					size={700}
+					width={'100%'}
+					height={'fit-content'}
+					maxWidth={260}
+					maxHeight={260}
+				/>
+			)}
+			{!editing && (
+				<Text size='xl' fw={600}>
+					{live.title}
+				</Text>
+			)}
+			{!editing && (
+				<Group gap='xs' w='100%' style={{ alignSelf: 'flex-start' }}>
+					{library ? (
+						<>
+							{album && <Tag tag={plainTag(album.title)} onClick={goTo(`/albums/${album.id}`)} />}
+							{live.artistIds.map((id) => {
+								const artist = library.artists.get(id);
+								return artist ? (
+									<Tag key={`artist-${id}`} tag={plainTag(artist.name)} onClick={goTo(`/artists/${id}`)} />
+								) : null;
+							})}
+							{live.tagIds.map((id) => {
+								const tag = library.tags.get(id);
+								return tag ? <Tag key={`tag-${id}`} tag={tag} onClick={goTo(`/tags/${id}`)} /> : null;
+							})}
+						</>
+					) : (
+						<Loader size='md' />
+					)}
+				</Group>
+			)}
+			{editing && library && (
+				<EditForm
+					track={live}
+					album={album}
+					saving={saving}
+					onCancel={() => setEditing(false)}
+					onSave={async (body) => {
+						if (await patch(body)) setEditing(false);
+					}}
+				/>
+			)}
+			{user?.admin && library && library.tagsArray.length > 0 && (
 				<MultiSelect
 					w='100%'
 					label='Tags'
@@ -71,9 +117,82 @@ export const SongDetailModal = ({ track, album }: Props) => {
 					disabled={saving}
 					data={library.tagsArray.map((tag) => ({ value: String(tag.id), label: tag.name }))}
 					value={live.tagIds.map(String)}
-					onChange={setTags}
+					onChange={(ids) => patch({ tagIds: ids.map(Number) })}
 				/>
 			)}
+			{error && <Text c='red'>{error}</Text>}
+			{user?.admin && !editing && (
+				<Button variant='default' onClick={() => setEditing(true)}>
+					Edit
+				</Button>
+			)}
+		</Stack>
+	);
+};
+
+const EditForm = ({
+	track,
+	album,
+	saving,
+	onCancel,
+	onSave,
+}: {
+	track: LibraryTrack;
+	album?: LibraryAlbum;
+	saving: boolean;
+	onCancel: () => void;
+	onSave: (body: TrackPatch) => void;
+}) => {
+	const { library } = useLibrary();
+	const [title, setTitle] = useState(track.title);
+	const [trackNo, setTrackNo] = useState<number | null>(track.trackNo);
+	const [discNo, setDiscNo] = useState<number | null>(track.discNo);
+	const [albumTitle, setAlbumTitle] = useState(album?.title ?? '');
+	const [artists, setArtists] = useState(
+		track.artistIds.flatMap((id) => library?.artists.get(id)?.name ?? []),
+	);
+	const num = (v: string | number) => (typeof v === 'number' ? v : null);
+
+	return (
+		<Stack w='100%' gap='xs'>
+			<TextInput label='Title' value={title} onChange={(e) => setTitle(e.target.value)} />
+			<Group grow>
+				<NumberInput label='Track' min={1} hideControls value={trackNo ?? ''} onChange={(v) => setTrackNo(num(v))} />
+				<NumberInput label='Disc' min={1} hideControls value={discNo ?? ''} onChange={(v) => setDiscNo(num(v))} />
+			</Group>
+			<Autocomplete
+				label='Album'
+				placeholder='None'
+				data={[...new Set([...(library?.albums.values() ?? [])].map((a) => a.title))]}
+				value={albumTitle}
+				onChange={setAlbumTitle}
+			/>
+			<TagsInput
+				label='Artists'
+				data={[...(library?.artists.values() ?? [])].map((a) => a.name)}
+				value={artists}
+				onChange={setArtists}
+			/>
+			<Group justify='center'>
+				<Button variant='default' disabled={saving} onClick={onCancel}>
+					Cancel
+				</Button>
+				<Button
+					loading={saving}
+					disabled={!title.trim()}
+					onClick={() =>
+						onSave({
+							title: title.trim(),
+							trackNo,
+							discNo,
+							album: albumTitle.trim() || null,
+							artists,
+						})
+					}
+				>
+					Save
+				</Button>
+			</Group>
 		</Stack>
 	);
 };

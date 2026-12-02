@@ -10,6 +10,8 @@ import { Login } from './pages/Login.tsx';
 import { Albums } from './pages/Albums.tsx';
 import { Album } from './pages/Album.tsx';
 import { Artist } from './pages/Artist.tsx';
+import { Artists } from './pages/Artists.tsx';
+import { TagPage } from './pages/TagPage.tsx';
 
 preload('/check-auth', apiFetcher);
 preload('/library', apiFetcher);
@@ -22,7 +24,9 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
 					<Route index element={<Home />} />
 					<Route path='albums' element={<Albums />} />
 					<Route path='albums/:id' element={<Album />} />
+					<Route path='artists' element={<Artists />} />
 					<Route path='artists/:id' element={<Artist />} />
+					<Route path='tags/:id' element={<TagPage />} />
 					<Route path='settings' element={<Settings />} />
 					<Route path='login' element={<Login />} />
 				</Route>

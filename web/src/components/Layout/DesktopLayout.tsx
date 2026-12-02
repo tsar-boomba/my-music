@@ -44,6 +44,10 @@ export const DesktopLayout = ({
 									link: '/albums',
 								},
 								{
+									label: 'Artists',
+									link: '/artists',
+								},
+								{
 									label: 'Settings',
 									link: '/settings',
 								},

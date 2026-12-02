@@ -1,3 +1,4 @@
+import { usePreferOriginal } from '../../utils/usePreferOriginal';
 import { useLibrary } from '../../utils/maps';
 import { RefObject, useEffect, useRef, useState } from 'react';
 import { assetUrl, streamUrl } from '../../api';
@@ -112,7 +113,8 @@ export const Playback = ({
 		playNext,
 		playPrev,
 	});
-	const selectedRendition = pickRendition(track.renditions) ?? null;
+	const [preferOriginal] = usePreferOriginal();
+	const selectedRendition = pickRendition(track.renditions, preferOriginal) ?? null;
 	// Locked when the track starts, a new transcode waits for the next play
 	const [playing, setPlaying] = useState<{ trackId: number; rendition: Rendition } | null>(null);
 	const shownRendition = playing?.trackId === track.id ? playing.rendition : selectedRendition;

@@ -60,7 +60,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/uploads/{id}/files/{file_id}/cover", get(uploads::get_cover))
         .route("/tracks/{id}", delete(crud::delete_track).patch(edit::patch_track))
         .route("/tracks/{id}/stream", get(stream_track))
-        .route("/albums/{id}", patch(edit::patch_album))
+        .route("/albums/{id}", patch(edit::patch_album).delete(edit::delete_album))
         .route("/albums/populate-covers", get(audio::try_populate_album_covers))
         .route("/tags", post(edit::create_tag))
         .route("/tags/{id}", patch(edit::patch_tag).delete(edit::delete_tag))
