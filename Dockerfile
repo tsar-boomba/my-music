@@ -39,6 +39,7 @@ RUN cargo chef cook --release -p my-music --recipe-path recipe.json
 # Build application
 COPY migrations migrations
 COPY src src
+COPY player player
 COPY Cargo.toml Cargo.toml
 COPY Cargo.lock Cargo.lock
 COPY sqlx.toml sqlx.toml

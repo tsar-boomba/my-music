@@ -1,0 +1,357 @@
+//! A song streamed over http into a store of downloaded byte ranges.
+//! Readers share the store, so seeking or starting over reuses what's
+//! downloaded, and only missing bytes are fetched, ahead of the reader
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use moq_radio::symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom};
+use reqwest::{
+    Client, Response, StatusCode, Url,
+    header::{CONTENT_RANGE, RANGE},
+};
+use tokio::{sync::Notify, task::JoinHandle};
+
+/// Most downloaded past the reader. A whole lossy song, minutes of flac
+pub const AHEAD: u64 = 10 * 1024 * 1024;
+/// For songs up next, enough to start right away
+pub const PRELOAD_AHEAD: u64 = 4 * 1024 * 1024;
+/// Most kept per song, what's furthest behind goes first
+const KEEP: u64 = 32 * 1024 * 1024;
+/// Always kept, it's read again whenever the song is opened
+const HEAD: u64 = 1024 * 1024;
+
+/// One song's downloaded bytes
+pub struct Store {
+    client: Client,
+    /// After redirects, e.g. a presigned S3 url, so later requests skip the server
+    url: Url,
+    pub len: u64,
+    ahead: AtomicU64,
+    state: Mutex<State>,
+    /// Bytes arrived, or a download ended
+    arrived: Arc<Notify>,
+    /// The reader moved, or wants more ahead
+    taken: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct State {
+    /// By offset, never overlapping
+    chunks: BTreeMap<u64, bytes::Bytes>,
+    size: u64,
+    /// Where the latest read was
+    reader: u64,
+    download: Option<Download>,
+    downloads: u64,
+    error: Option<String>,
+}
+
+struct Download {
+    id: u64,
+    /// The next byte it'll get
+    at: u64,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl State {
+    /// The end of the downloaded run of bytes `pos` is in
+    fn downloaded_to(&self, pos: u64) -> u64 {
+        let mut end = match self.chunks.range(..=pos).next_back() {
+            Some((&start, chunk)) if pos < start + chunk.len() as u64 => start + chunk.len() as u64,
+            _ => return pos,
+        };
+        while let Some(chunk) = self.chunks.get(&end) {
+            end += chunk.len() as u64;
+        }
+        end
+    }
+
+    /// Drops what's furthest behind `pos` past `KEEP`, except the head
+    fn evict(&mut self, pos: u64) {
+        while self.size > KEEP {
+            let Some((&start, chunk)) = self.chunks.range(HEAD..).next() else {
+                return;
+            };
+            if start + chunk.len() as u64 > pos {
+                return;
+            }
+            self.size -= chunk.len() as u64;
+            self.chunks.remove(&start);
+        }
+    }
+}
+
+impl Store {
+    /// Starts downloading from the beginning, which also says how long it is.
+    /// Stays up to `ahead` bytes ahead of reading
+    pub async fn open(client: Client, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
+        let res = request(&client, &url, 0).await?;
+        let total = res
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit('/').next())
+            .and_then(|v| v.parse::<u64>().ok());
+        let len = total
+            .or(res.content_length())
+            .ok_or("the server didn't say how long the song is")?;
+        let store = Arc::new(Self {
+            client,
+            url: res.url().clone(),
+            len,
+            ahead: AtomicU64::new(ahead),
+            state: Mutex::default(),
+            arrived: Arc::default(),
+            taken: Arc::default(),
+        });
+        let mut state = store.state.lock().unwrap();
+        state.download = Some(store.spawn_download(&mut state, 0, Some(res)));
+        drop(state);
+        Ok(store)
+    }
+
+    /// A reader from the start
+    pub fn reader(self: &Arc<Self>) -> Reader {
+        Reader {
+            store: self.clone(),
+            pos: 0,
+        }
+    }
+
+    /// e.g. more once a preloaded song plays
+    pub fn set_ahead(&self, ahead: u64) {
+        self.ahead.store(ahead, Ordering::Relaxed);
+        self.taken.notify_one();
+    }
+
+    /// Downloaded past the reader, up to here
+    pub fn downloaded_to(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        state.downloaded_to(state.reader)
+    }
+
+    /// Makes sure the bytes after `pos`'s downloaded run are coming
+    fn keep_downloading(self: &Arc<Self>, state: &mut State, pos: u64) {
+        let end = state.downloaded_to(pos);
+        if end >= self.len || end - pos >= self.ahead.load(Ordering::Relaxed) {
+            return;
+        }
+        if state.download.as_ref().is_some_and(|d| d.at == end) {
+            return;
+        }
+        // Replacing one elsewhere aborts it
+        state.download = Some(self.spawn_download(state, end, None));
+    }
+
+    fn spawn_download(
+        self: &Arc<Self>,
+        state: &mut State,
+        from: u64,
+        res: Option<Response>,
+    ) -> Download {
+        state.downloads += 1;
+        let id = state.downloads;
+        tracing::debug!("downloading {} from byte {from}", self.url);
+        let task = tokio::spawn(download(
+            Arc::downgrade(self),
+            id,
+            self.client.clone(),
+            self.url.clone(),
+            self.taken.clone(),
+            from,
+            res,
+        ));
+        Download { id, at: from, task }
+    }
+}
+
+async fn request(client: &Client, url: &Url, from: u64) -> Result<Response, String> {
+    let res = client
+        .get(url.clone())
+        .header(RANGE, format!("bytes={from}-"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("{} from {url}", res.status()));
+    }
+    Ok(res)
+}
+
+/// Fills the store from `from` until it reaches bytes it already has or the
+/// end, waiting while it's far enough ahead of the reader
+async fn download(
+    store: Weak<Store>,
+    id: u64,
+    client: Client,
+    url: Url,
+    taken: Arc<Notify>,
+    from: u64,
+    res: Option<Response>,
+) {
+    let fail = |err: String| {
+        if let Some(store) = store.upgrade() {
+            let mut state = store.state.lock().unwrap();
+            if state.download.as_ref().is_some_and(|d| d.id == id) {
+                state.error = Some(err);
+                // Dropping ourselves would abort this task mid-cleanup
+                std::mem::forget(state.download.take());
+            }
+            drop(state);
+            store.arrived.notify_one();
+        }
+    };
+    let mut res = match res {
+        Some(res) => res,
+        None => match request(&client, &url, from).await {
+            Ok(res) if res.status() == StatusCode::PARTIAL_CONTENT => res,
+            Ok(res) => return fail(format!("{} for a range", res.status())),
+            Err(err) => return fail(err),
+        },
+    };
+    let mut at = from;
+    loop {
+        // Wait for room before taking more off the network
+        loop {
+            let room = taken.notified();
+            let Some(store) = store.upgrade() else {
+                return;
+            };
+            let reader = store.state.lock().unwrap().reader;
+            if at < reader + store.ahead.load(Ordering::Relaxed) {
+                break;
+            }
+            drop(store);
+            room.await;
+        }
+        let chunk = match res.chunk().await {
+            Ok(chunk) => chunk,
+            Err(err) => return fail(err.to_string()),
+        };
+        let Some(store) = store.upgrade() else {
+            return;
+        };
+        let mut state = store.state.lock().unwrap();
+        // Replaced, and about to be aborted
+        if !state.download.as_ref().is_some_and(|d| d.id == id) {
+            return;
+        }
+        // Stop at the end, or where downloaded bytes start
+        let next = state.chunks.range(at..).next().map(|(&start, _)| start);
+        let mut finished = chunk.is_none();
+        if let Some(mut bytes) = chunk {
+            if let Some(next) = next
+                && at + bytes.len() as u64 >= next
+            {
+                bytes.truncate((next - at) as usize);
+                finished = true;
+            }
+            if !bytes.is_empty() {
+                state.size += bytes.len() as u64;
+                state.chunks.insert(at, bytes.clone());
+                at += bytes.len() as u64;
+            }
+        }
+        if finished {
+            std::mem::forget(state.download.take());
+        } else if let Some(download) = &mut state.download {
+            download.at = at;
+        }
+        drop(state);
+        store.arrived.notify_one();
+        if finished {
+            return;
+        }
+    }
+}
+
+/// Reads a song from its store, with its own position
+pub struct Reader {
+    store: Arc<Store>,
+    pos: u64,
+}
+
+impl ErrorType for Reader {
+    type Error = sio::Error;
+}
+
+#[async_trait::async_trait]
+impl sio::Read for Reader {
+    async fn read(&mut self, out: &mut [u8]) -> Result<usize, sio::Error> {
+        if out.is_empty() || self.pos >= self.store.len {
+            return Ok(0);
+        }
+        let store = self.store.clone();
+        loop {
+            let arrived = store.arrived.notified();
+            {
+                let mut state = store.state.lock().unwrap();
+                state.reader = self.pos;
+                let have = state
+                    .chunks
+                    .range(..=self.pos)
+                    .next_back()
+                    .filter(|(start, chunk)| self.pos < **start + chunk.len() as u64)
+                    .map(|(&start, chunk)| chunk.slice((self.pos - start) as usize..));
+                if let Some(have) = have {
+                    let n = out.len().min(have.len());
+                    out[..n].copy_from_slice(&have[..n]);
+                    self.pos += n as u64;
+                    state.reader = self.pos;
+                    store.keep_downloading(&mut state, self.pos);
+                    state.evict(self.pos);
+                    drop(state);
+                    store.taken.notify_one();
+                    return Ok(n);
+                }
+                if let Some(err) = state.error.take() {
+                    // The next read tries again
+                    return Err(sio::Error::other(err));
+                }
+                store.keep_downloading(&mut state, self.pos);
+            }
+            store.taken.notify_one();
+            arrived.await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl sio::Seek for Reader {
+    /// Just moves, reading fetches what's missing
+    async fn seek(&mut self, spec: SeekFrom) -> Result<u64, sio::Error> {
+        let len = self.store.len;
+        let target = match spec {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        }
+        .filter(|&target| target <= len)
+        .ok_or_else(|| sio::Error::new(sio::ErrorKind::InvalidInput, "seek out of range"))?;
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaSource for Reader {
+    async fn is_seekable(&self) -> bool {
+        true
+    }
+
+    async fn byte_len(&self) -> Option<u64> {
+        Some(self.store.len)
+    }
+}

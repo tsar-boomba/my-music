@@ -1,0 +1,655 @@
+//! Owns the queue and the playing song. Commands come in, snapshots and
+//! events go out, songs advance on their own
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use moq_radio::{
+    decoder::Decoder,
+    demuxer::Demuxer,
+    resample::{Frame, Resampler, stereo},
+    symphonia::core::audio::Audio,
+    symphonia::core::{
+        packet::PacketRef,
+        units::{Duration as Dur, Timestamp},
+    },
+};
+use reqwest::{Client, Url};
+use tokio::{
+    sync::OnceCell,
+    sync::{broadcast, mpsc, watch},
+    task::JoinHandle,
+};
+
+use crate::{
+    output::Output,
+    queue::Queue,
+    source::{AHEAD, PRELOAD_AHEAD, Store},
+    types::{LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, SourceKind},
+};
+
+const TICK: Duration = Duration::from_millis(250);
+/// Heard this long, or half a shorter song, counts as a play
+const LISTEN_SECS: f64 = 30.0;
+/// Preloading waits this long for the playing song to download first
+const PRELOAD_AFTER: Duration = Duration::from_secs(5);
+
+/// A song's downloads, opened by whichever of its preload or decoder gets there first
+type Cell = Arc<OnceCell<Arc<Store>>>;
+
+/// A downloaded or downloading song: the one playing and the ones either side
+struct Song {
+    url: Url,
+    store: Cell,
+    _preload: Option<Task>,
+}
+
+async fn open(store: &Cell, client: Client, url: Url, ahead: u64) -> Result<Arc<Store>, String> {
+    store
+        .get_or_try_init(|| Store::open(client, url, ahead))
+        .await
+        .cloned()
+}
+
+/// From a song's decode task, tagged with its generation
+enum Decoded {
+    Duration(f64),
+    Downloading(Arc<Store>),
+    Failed(String),
+}
+
+struct Task(JoinHandle<()>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Current {
+    index: usize,
+    kind: SourceKind,
+    generation: u64,
+    /// Seconds into the song the output was flushed at
+    start: f64,
+    duration: Option<f64>,
+    store: Option<Arc<Store>>,
+    _decode: Task,
+}
+
+#[derive(Default)]
+struct Listened {
+    last: f64,
+    heard: f64,
+    sent: bool,
+}
+
+pub(crate) struct Engine {
+    client: Client,
+    base: Url,
+    commands: mpsc::UnboundedReceiver<PlayerCommand>,
+    snapshots: watch::Sender<PlayerSnapshot>,
+    events: broadcast::Sender<PlayerEvent>,
+    decoded_tx: mpsc::UnboundedSender<(u64, Decoded)>,
+    decoded_rx: mpsc::UnboundedReceiver<(u64, Decoded)>,
+    /// Opened for the first song
+    output: Option<Arc<Output>>,
+    queue: Queue,
+    /// Settings and status, the rest is filled in by `publish`
+    state: PlayerSnapshot,
+    current: Option<Current>,
+    listened: Listened,
+    /// When the current play started
+    started: Instant,
+    songs: Vec<Song>,
+    /// The play preloads were picked for
+    preloaded_for: Option<u32>,
+}
+
+enum Wake {
+    Command(PlayerCommand),
+    Decoded(u64, Decoded),
+    Finished,
+    Tick,
+    Closed,
+}
+
+impl Engine {
+    pub fn new(
+        client: Client,
+        base: Url,
+        commands: mpsc::UnboundedReceiver<PlayerCommand>,
+        snapshots: watch::Sender<PlayerSnapshot>,
+        events: broadcast::Sender<PlayerEvent>,
+    ) -> Self {
+        let (decoded_tx, decoded_rx) = mpsc::unbounded_channel();
+        Self {
+            client,
+            base,
+            commands,
+            snapshots,
+            events,
+            decoded_tx,
+            decoded_rx,
+            output: None,
+            queue: Queue::default(),
+            state: PlayerSnapshot::default(),
+            current: None,
+            listened: Listened::default(),
+            started: Instant::now(),
+            songs: Vec::new(),
+            preloaded_for: None,
+        }
+    }
+
+    pub async fn run(mut self) {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let output = self.output.clone();
+            let wake = tokio::select! {
+                command = self.commands.recv() => command.map_or(Wake::Closed, Wake::Command),
+                Some((generation, decoded)) = self.decoded_rx.recv() => Wake::Decoded(generation, decoded),
+                _ = async {
+                    match &output {
+                        Some(output) => output.wait_finished().await,
+                        None => std::future::pending().await,
+                    }
+                } => Wake::Finished,
+                _ = tick.tick() => Wake::Tick,
+            };
+            match wake {
+                Wake::Command(command) => self.handle(command),
+                Wake::Decoded(generation, decoded) => self.on_decoded(generation, decoded),
+                Wake::Finished => self.on_finished(),
+                Wake::Tick => {}
+                Wake::Closed => break,
+            }
+            self.track_listening();
+            self.preload();
+            self.publish();
+        }
+    }
+
+    fn handle(&mut self, command: PlayerCommand) {
+        tracing::debug!(?command, "player command");
+        match command {
+            PlayerCommand::Load {
+                queue,
+                index,
+                position,
+                autoplay,
+            } => {
+                self.queue = Queue::new(queue);
+                self.preloaded_for = None;
+                if self.queue.is_empty() {
+                    self.stop();
+                } else {
+                    self.start(index, position, autoplay);
+                }
+            }
+            PlayerCommand::Play => self.set_playing(true),
+            PlayerCommand::Pause => self.set_playing(false),
+            PlayerCommand::Toggle => {
+                let playing = matches!(
+                    self.state.status,
+                    PlayerStatus::Playing | PlayerStatus::Loading
+                );
+                self.set_playing(!playing);
+            }
+            PlayerCommand::Next => self.step(1),
+            PlayerCommand::Prev => self.step(-1),
+            PlayerCommand::Seek { seconds } => {
+                if let Some(current) = &self.current {
+                    let end = current.duration.unwrap_or(f64::MAX);
+                    if seconds >= end - 0.25 {
+                        // Formats can't seek to the very end, it's the same as finishing
+                        return self.song_ended();
+                    }
+                    let kind = current.kind;
+                    let playing = self.state.status != PlayerStatus::Paused;
+                    self.play_from(kind, seconds.clamp(0.0, end), playing);
+                    self.listened.last = self.position();
+                }
+            }
+            PlayerCommand::SetVolume { volume } => {
+                self.state.volume = volume.clamp(0.0, 1.0);
+                self.apply_volume();
+            }
+            PlayerCommand::SetMuted { muted } => {
+                self.state.muted = muted;
+                self.apply_volume();
+            }
+            PlayerCommand::SetLoop { mode } => self.state.loop_mode = mode,
+            PlayerCommand::SetShuffle { shuffle } => {
+                self.state.shuffle = shuffle;
+                self.preloaded_for = None;
+            }
+            PlayerCommand::SetPreferOriginal { prefer } => {
+                self.state.prefer_original = prefer;
+                self.preloaded_for = None;
+            }
+            PlayerCommand::SetSource { kind } => {
+                if self.current.as_ref().is_some_and(|c| c.kind != kind) {
+                    let playing = self.state.status != PlayerStatus::Paused;
+                    self.play_from(kind, self.position(), playing);
+                }
+            }
+        }
+    }
+
+    /// Nothing loaded, like a fresh player
+    fn stop(&mut self) {
+        self.current = None;
+        if let Some(output) = &self.output {
+            output.flush();
+            output.set_paused(true);
+        }
+        self.state.index = None;
+        self.state.source = None;
+        self.state.status = PlayerStatus::Idle;
+    }
+
+    fn step(&mut self, by: isize) {
+        let index = self.state.index.unwrap_or(0);
+        if let Some(next) = self.queue.step(index, self.state.shuffle, by) {
+            self.start(next, 0.0, true);
+        }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        if self.current.is_none() {
+            // Nothing loaded yet, start the queue
+            if playing && !self.queue.is_empty() {
+                self.start(self.state.index.unwrap_or(0), 0.0, true);
+            }
+            return;
+        }
+        if let Some(output) = &self.output {
+            output.set_paused(!playing);
+        }
+        self.state.status = if playing {
+            PlayerStatus::Playing
+        } else {
+            PlayerStatus::Paused
+        };
+    }
+
+    /// A new play of the song at `index`
+    fn start(&mut self, index: usize, position: f64, play: bool) {
+        let Some(item) = self.queue.get(index) else {
+            return;
+        };
+        let Some((kind, _)) = item.sources.pick(self.state.prefer_original) else {
+            self.error(format!("{} has no files to play", item.title));
+            return;
+        };
+        self.state.index = Some(index);
+        self.state.play_id = self.state.play_id.wrapping_add(1);
+        self.started = Instant::now();
+        self.current = None;
+        self.listened = Listened {
+            last: position,
+            ..Default::default()
+        };
+        self.play_from(kind, position, play);
+    }
+
+    /// (Re)starts the current song's audio from `position`, for a start, seek or new file
+    fn play_from(&mut self, kind: SourceKind, position: f64, play: bool) {
+        let Some(index) = self.state.index else {
+            return;
+        };
+        let Some(url) = self
+            .queue
+            .get(index)
+            .and_then(|item| item.sources.get(kind))
+        else {
+            return;
+        };
+        let url = match self.base.join(url) {
+            Ok(url) => url,
+            Err(err) => return self.error(format!("bad stream url {url}: {err}")),
+        };
+        let output = match self.output() {
+            Ok(output) => output,
+            Err(err) => return self.error(err),
+        };
+        let generation = output.flush();
+        output.set_paused(!play);
+        let store = match self.songs.iter().find(|s| s.url == url) {
+            Some(song) => song.store.clone(),
+            None => {
+                let store = Cell::default();
+                self.songs.push(Song {
+                    url: url.clone(),
+                    store: store.clone(),
+                    _preload: None,
+                });
+                store
+            }
+        };
+        let task = tokio::spawn(decode(
+            self.client.clone(),
+            store,
+            url,
+            position,
+            output,
+            generation,
+            self.decoded_tx.clone(),
+        ));
+        let duration = self
+            .current
+            .as_ref()
+            .filter(|c| c.index == index)
+            .and_then(|c| c.duration);
+        self.current = Some(Current {
+            index,
+            kind,
+            generation,
+            start: position,
+            duration,
+            store: None,
+            _decode: Task(task),
+        });
+        self.state.source = Some(kind);
+        self.state.status = if play {
+            PlayerStatus::Playing
+        } else {
+            PlayerStatus::Paused
+        };
+    }
+
+    fn output(&mut self) -> Result<Arc<Output>, String> {
+        if let Some(output) = &self.output {
+            return Ok(output.clone());
+        }
+        let output = Arc::new(Output::new()?);
+        tracing::info!("audio output at {} Hz", output.rate);
+        self.output = Some(output.clone());
+        self.apply_volume();
+        Ok(output)
+    }
+
+    fn apply_volume(&self) {
+        if let Some(output) = &self.output {
+            output.set_volume(if self.state.muted {
+                0.0
+            } else {
+                self.state.volume
+            });
+        }
+    }
+
+    fn on_decoded(&mut self, generation: u64, decoded: Decoded) {
+        let Some(current) = self.current.as_mut().filter(|c| c.generation == generation) else {
+            return;
+        };
+        match decoded {
+            Decoded::Duration(duration) => current.duration = Some(duration),
+            Decoded::Downloading(store) => current.store = Some(store),
+            Decoded::Failed(err) => {
+                self.set_playing(false);
+                self.error(format!("couldn't play this song: {err}"));
+            }
+        }
+    }
+
+    fn on_finished(&mut self) {
+        let done = match (&self.current, &self.output) {
+            (Some(current), Some(output)) => output.finished(current.generation),
+            _ => false,
+        };
+        if done {
+            self.song_ended();
+        }
+    }
+
+    fn song_ended(&mut self) {
+        match self.state.loop_mode {
+            LoopMode::Song => self.start(self.state.index.unwrap_or(0), 0.0, true),
+            LoopMode::Queue => self.step(1),
+        }
+    }
+
+    fn position(&self) -> f64 {
+        let Some(current) = &self.current else {
+            return 0.0;
+        };
+        let played = self.output.as_ref().map_or(0.0, |o| o.played());
+        (current.start + played).min(current.duration.unwrap_or(f64::MAX))
+    }
+
+    /// Seconds ready past the position: downloaded, or at least decoded
+    fn buffered(&self) -> f64 {
+        let decoded = self.output.as_ref().map_or(0.0, |o| o.buffered());
+        let Some(current) = &self.current else {
+            return decoded;
+        };
+        let downloaded = match (&current.store, current.duration) {
+            (Some(store), Some(duration)) if store.len > 0 => {
+                // Bytes to seconds as if the bitrate were steady
+                duration * store.downloaded_to() as f64 / store.len as f64 - self.position()
+            }
+            _ => 0.0,
+        };
+        let left = current.duration.map_or(f64::MAX, |d| d - self.position());
+        decoded.max(downloaded).clamp(0.0, left.max(0.0))
+    }
+
+    /// Starts downloading the songs before and after this one, once it's had
+    /// a head start
+    fn preload(&mut self) {
+        let Some(current) = &self.current else {
+            return;
+        };
+        if self.preloaded_for == Some(self.state.play_id) {
+            return;
+        }
+        let downloaded = current
+            .store
+            .as_ref()
+            .is_some_and(|s| s.downloaded_to() >= s.len);
+        if !downloaded && self.started.elapsed() < PRELOAD_AFTER {
+            return;
+        }
+        self.preloaded_for = Some(self.state.play_id);
+
+        let index = current.index;
+        let playing = self
+            .queue
+            .get(index)
+            .and_then(|item| item.sources.get(current.kind))
+            .and_then(|url| self.base.join(url).ok());
+        let mut wanted: Vec<Url> = playing.clone().into_iter().collect();
+        for by in [1, -1] {
+            let url = self
+                .queue
+                .step(index, self.state.shuffle, by)
+                .filter(|&i| i != index)
+                .and_then(|i| self.queue.get(i))
+                .and_then(|item| item.sources.pick(self.state.prefer_original))
+                .and_then(|(_, url)| self.base.join(url).ok());
+            if let Some(url) = url
+                && !wanted.contains(&url)
+            {
+                wanted.push(url);
+            }
+        }
+        self.songs.retain(|s| wanted.contains(&s.url));
+        for url in wanted {
+            if Some(&url) == playing.as_ref() {
+                continue;
+            }
+            match self.songs.iter().find(|s| s.url == url) {
+                // e.g. the song just left, keeps what's downloaded
+                Some(song) => {
+                    if let Some(store) = song.store.get() {
+                        store.set_ahead(PRELOAD_AHEAD);
+                    }
+                }
+                None => {
+                    tracing::debug!("preloading {url}");
+                    let store = Cell::default();
+                    let task = tokio::spawn({
+                        let (store, client, url) =
+                            (store.clone(), self.client.clone(), url.clone());
+                        async move {
+                            if let Err(err) = open(&store, client, url.clone(), PRELOAD_AHEAD).await
+                            {
+                                tracing::debug!("preloading {url} failed: {err}");
+                            }
+                        }
+                    });
+                    self.songs.push(Song {
+                        url,
+                        store,
+                        _preload: Some(Task(task)),
+                    });
+                }
+            }
+        }
+    }
+
+    fn track_listening(&mut self) {
+        if self.state.status != PlayerStatus::Playing || self.listened.sent {
+            return;
+        }
+        let position = self.position();
+        let delta = position - self.listened.last;
+        self.listened.last = position;
+        if delta > 0.0 && delta < 2.0 {
+            self.listened.heard += delta;
+        }
+        let duration = self.current.as_ref().and_then(|c| c.duration);
+        let needed = LISTEN_SECS.min(duration.map_or(f64::MAX, |d| d / 2.0));
+        if self.listened.heard >= needed
+            && let Some(item) = self.state.index.and_then(|i| self.queue.get(i))
+        {
+            self.listened.sent = true;
+            self.events
+                .send(PlayerEvent::Listened {
+                    track_id: item.track_id,
+                })
+                .ok();
+        }
+    }
+
+    fn publish(&self) {
+        let output = self.output.as_deref();
+        let mut snapshot = self.state.clone();
+        snapshot.position = self.position();
+        snapshot.duration = self.current.as_ref().and_then(|c| c.duration);
+        snapshot.buffered = self.buffered();
+        if snapshot.status == PlayerStatus::Playing && output.is_some_and(Output::buffering) {
+            snapshot.status = PlayerStatus::Loading;
+        }
+        self.snapshots.send_if_modified(|old| {
+            let changed = *old != snapshot;
+            *old = snapshot;
+            changed
+        });
+    }
+
+    fn error(&self, message: String) {
+        tracing::warn!("player: {message}");
+        self.events.send(PlayerEvent::Error { message }).ok();
+    }
+}
+
+/// Streams, decodes and queues one song from `start` seconds
+async fn decode(
+    client: Client,
+    store: Cell,
+    url: Url,
+    start: f64,
+    output: Arc<Output>,
+    generation: u64,
+    tx: mpsc::UnboundedSender<(u64, Decoded)>,
+) {
+    if let Err(err) = decode_inner(client, store, &url, start, &output, generation, &tx).await {
+        tracing::warn!("decoding {url} failed: {err}");
+        tx.send((generation, Decoded::Failed(err))).ok();
+    }
+}
+
+async fn decode_inner(
+    client: Client,
+    store: Cell,
+    url: &Url,
+    start: f64,
+    output: &Output,
+    generation: u64,
+    tx: &mpsc::UnboundedSender<(u64, Decoded)>,
+) -> Result<(), String> {
+    let store = open(&store, client, url.clone(), AHEAD).await?;
+    store.set_ahead(AHEAD);
+    tx.send((generation, Decoded::Downloading(store.clone())))
+        .ok();
+    let source = store.reader();
+    let mut demuxer = Demuxer::from_media_source(Box::new(source))
+        .await
+        .map_err(|e| e.to_string())?;
+    let metadata = demuxer.metadata().await.map_err(|e| e.to_string())?;
+    tx.send((
+        generation,
+        Decoded::Duration(metadata.total_micros() as f64 / 1e6),
+    ))
+    .ok();
+
+    // Packets that end before this only prime the decoder
+    let resume = if start > 0.0 {
+        demuxer
+            .seek((start * 1e6) as u64)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+
+    let mut decoder: Option<Decoder> = None;
+    let mut resampler: Option<Resampler> = None;
+    let mut frames: Vec<Frame> = Vec::new();
+    while let Some(packet) = demuxer.next_packet().await.map_err(|e| e.to_string())? {
+        let decoder = match &mut decoder {
+            Some(decoder) => decoder,
+            None => decoder.insert(
+                Decoder::from_audio_codec_params(packet.params()).map_err(|e| e.to_string())?,
+            ),
+        };
+        let audio =
+            match decoder.decode_ref(PacketRef::new(0, Timestamp::ZERO, Dur::ZERO, &packet.data)) {
+                Ok(audio) => audio,
+                Err(err) => {
+                    tracing::debug!("skipping a packet that didn't decode: {err}");
+                    continue;
+                }
+            };
+        if packet.start_micros() + packet.duration_micros() <= resume {
+            continue;
+        }
+
+        frames.clear();
+        let rate = audio.spec().rate();
+        if rate == output.rate {
+            let (left, right) = stereo(&audio).map_err(|e| e.to_string())?;
+            frames.extend(left.iter().zip(right).map(|(&l, &r)| [l, r]));
+        } else {
+            let resampler = match &mut resampler {
+                Some(resampler) if resampler.input_rate == rate => resampler,
+                slot => slot.insert(Resampler::new(rate, output.rate).map_err(|e| e.to_string())?),
+            };
+            resampler
+                .process(&audio, &mut frames)
+                .map_err(|e| e.to_string())?;
+        }
+        if !output.push(generation, &frames).await {
+            // Skipped or seeked past us
+            return Ok(());
+        }
+    }
+    output.end(generation);
+    Ok(())
+}

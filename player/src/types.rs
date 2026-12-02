@@ -1,0 +1,221 @@
+//! What the ui sends and gets back, the same for the web and native players.
+//! Exported to TypeScript with the app's commands
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+/// A song in the queue, with what the OS shows for it
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItem {
+    pub track_id: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    #[specta(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<String>,
+    pub sources: Sources,
+}
+
+/// Stream urls, relative ones are against the server
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
+pub struct Sources {
+    #[specta(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[specta(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opus: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceKind {
+    Original,
+    Opus,
+}
+
+impl Sources {
+    /// Like the web's pickRendition
+    pub fn pick(&self, prefer_original: bool) -> Option<(SourceKind, &str)> {
+        let original = self
+            .original
+            .as_deref()
+            .map(|url| (SourceKind::Original, url));
+        let opus = self.opus.as_deref().map(|url| (SourceKind::Opus, url));
+        if prefer_original {
+            original.or(opus)
+        } else {
+            opus.or(original)
+        }
+    }
+
+    pub fn get(&self, kind: SourceKind) -> Option<&str> {
+        match kind {
+            SourceKind::Original => self.original.as_deref(),
+            SourceKind::Opus => self.opus.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum PlayerStatus {
+    #[default]
+    Idle,
+    /// Wants to play, waiting on audio
+    Loading,
+    Playing,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LoopMode {
+    #[default]
+    Queue,
+    Song,
+}
+
+/// Everything the ui shows, sent whenever it changes
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerSnapshot {
+    /// Into the loaded queue
+    pub index: Option<usize>,
+    pub status: PlayerStatus,
+    /// Seconds
+    pub position: f64,
+    /// Seconds, once it's known
+    pub duration: Option<f64>,
+    /// Seconds ready past the position
+    pub buffered: f64,
+    pub volume: f32,
+    pub muted: bool,
+    pub loop_mode: LoopMode,
+    pub shuffle: bool,
+    pub prefer_original: bool,
+    /// Which file is playing
+    pub source: Option<SourceKind>,
+    /// Changes every time a song starts, even the same one again
+    pub play_id: u32,
+}
+
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            index: None,
+            status: PlayerStatus::Idle,
+            position: 0.0,
+            duration: None,
+            buffered: 0.0,
+            volume: 1.0,
+            muted: false,
+            loop_mode: LoopMode::Queue,
+            shuffle: false,
+            prefer_original: false,
+            source: None,
+            play_id: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PlayerCommand {
+    /// Replaces the queue and starts `index`. An empty queue stops
+    Load {
+        queue: Vec<QueueItem>,
+        index: usize,
+        /// Seconds into the song
+        position: f64,
+        autoplay: bool,
+    },
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Prev,
+    Seek {
+        seconds: f64,
+    },
+    SetVolume {
+        volume: f32,
+    },
+    SetMuted {
+        muted: bool,
+    },
+    SetLoop {
+        mode: LoopMode,
+    },
+    SetShuffle {
+        shuffle: bool,
+    },
+    /// Swaps the playing file, keeping the position
+    SetSource {
+        kind: SourceKind,
+    },
+    /// For songs that start after this
+    SetPreferOriginal {
+        prefer: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PlayerEvent {
+    /// Heard for 30s or half the song, seeks don't count. Once per play
+    Listened {
+        track_id: i64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_match_the_web() {
+        let json = r#"{"type":"load","queue":[],"index":0,"position":1.5,"autoplay":true}"#;
+        let command: PlayerCommand = serde_json::from_str(json).unwrap();
+        assert!(matches!(command, PlayerCommand::Load { index: 0, .. }));
+        let json = r#"{"type":"setLoop","mode":"song"}"#;
+        assert_eq!(
+            serde_json::from_str::<PlayerCommand>(json).unwrap(),
+            PlayerCommand::SetLoop {
+                mode: LoopMode::Song
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&PlayerEvent::Listened { track_id: 3 }).unwrap(),
+            r#"{"type":"listened","trackId":3}"#
+        );
+    }
+
+    #[test]
+    fn picks_like_the_web() {
+        let sources = Sources {
+            original: Some("o".into()),
+            opus: Some("p".into()),
+        };
+        assert_eq!(sources.pick(false), Some((SourceKind::Opus, "p")));
+        assert_eq!(sources.pick(true), Some((SourceKind::Original, "o")));
+        let only_original = Sources {
+            original: Some("o".into()),
+            opus: None,
+        };
+        assert_eq!(only_original.pick(false), Some((SourceKind::Original, "o")));
+    }
+}
