@@ -1,9 +1,9 @@
-pub mod add_song;
 mod auth;
 mod crud;
 mod edit;
 pub mod audio;
 mod jobs;
+mod uploads;
 
 use std::{
     ops::{Bound, RangeBounds},
@@ -16,7 +16,8 @@ use axum::{
     body::Body,
     extract,
     response::Response,
-    routing::{delete, get, patch, post},
+    extract::DefaultBodyLimit,
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use serde::Deserialize;
@@ -34,6 +35,8 @@ use crate::{
     ApiError,
 };
 
+pub use uploads::spawn_cleanup as spawn_upload_cleanup;
+
 #[derive(Debug, Clone)]
 pub struct State {
     config: Arc<Config>,
@@ -46,7 +49,15 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/login", post(auth::login))
         .route("/check-auth", get(auth::check_auth))
         .route("/library", get(crud::get_library))
-        .route("/add-songs", get(add_song::handler))
+        .route("/uploads", post(uploads::create))
+        .route("/uploads/{id}", get(uploads::get).delete(uploads::delete))
+        .route("/uploads/{id}/commit", post(uploads::commit))
+        .route(
+            "/uploads/{id}/files/{file_id}",
+            // Streamed to disk, no need for a limit
+            put(uploads::put_file).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/uploads/{id}/files/{file_id}/cover", get(uploads::get_cover))
         .route("/tracks/{id}", delete(crud::delete_track).patch(edit::patch_track))
         .route("/tracks/{id}/stream", get(stream_track))
         .route("/albums/{id}", patch(edit::patch_album))

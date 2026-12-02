@@ -59,7 +59,7 @@ async fn server(config: Config) -> color_eyre::Result<()> {
             )?)
             .expose_headers([SET_COOKIE])
             .allow_headers(AllowHeaders::mirror_request())
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
     };
 
     let sqlite_options = SqliteConnectOptions::new()
@@ -74,6 +74,7 @@ async fn server(config: Config) -> color_eyre::Result<()> {
     let base_path = config.domain.path().trim_end_matches("/");
 
     jobs::start(sqlite.clone(), config.clone()).await?;
+    api::spawn_upload_cleanup(config.clone(), sqlite.clone());
 
     let api_router = api_router(config.clone(), sqlite)?;
 

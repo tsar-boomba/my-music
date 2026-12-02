@@ -52,6 +52,7 @@ export const MobileLayout = ({
 		() =>
 			openModal({
 				title: 'Add Songs',
+				size: 'xl',
 				children: <AddSongModal />,
 			}),
 		[],

@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use axum::{Json, body::Bytes, extract};
 use axum_extra::extract::CookieJar;
-use serde::Deserialize;
 use sqlx::{Pool, Sqlite};
 use symphonia::core::{
     formats::{FormatOptions, probe::Hint},
@@ -22,11 +21,15 @@ use super::{
 
 pub const ALLOWED_COVER_IMAGE_MIME_TYPES: [&str; 3] = ["image/jpeg", "image/jpg", "image/png"];
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ParsedMetadata {
     pub title: Option<Arc<str>>,
     pub album: Option<Arc<str>>,
+    pub album_artists: Vec<String>,
     pub artists: Vec<Arc<str>>,
+    pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub year: Option<i64>,
     pub album_cover: Option<AlbumCover>,
 }
 
@@ -34,49 +37,6 @@ pub struct ParsedMetadata {
 pub struct AlbumCover {
     pub data: Bytes,
     pub mime_type: Arc<str>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum InitSongInfo {
-    Yt(YtInitSongInfo),
-    Uploaded(UploadedInitSongInfo),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct YtInitSongInfo {
-    pub url: Arc<str>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UploadedInitSongInfo {
-    pub name: Arc<str>,
-    #[allow(unused)]
-    pub size: usize,
-    #[serde(rename = "type")]
-    pub mime_type: Arc<str>,
-}
-
-impl InitSongInfo {
-    pub fn name(&self) -> Option<&str> {
-        match self {
-            InitSongInfo::Yt(_) => None,
-            InitSongInfo::Uploaded(uploaded_init_song_info) => {
-                Some(&*uploaded_init_song_info.name)
-            }
-        }
-    }
-
-    pub fn mime_type(&self) -> Option<&str> {
-        match self {
-            InitSongInfo::Yt(_) => None,
-            InitSongInfo::Uploaded(uploaded_init_song_info) => {
-                Some(&*uploaded_init_song_info.mime_type)
-            }
-        }
-    }
 }
 
 /// Returns the albums that had their cover populated
@@ -111,15 +71,7 @@ pub async fn try_populate_album_covers(
             continue;
         };
         let data = operator.read(&asset.path).await?;
-        let Ok(meta) = get_metadata(
-            data.to_bytes(),
-            &InitSongInfo::Uploaded(UploadedInitSongInfo {
-                name: Arc::from(""),
-                size: 0,
-                mime_type: Arc::from(asset.mime_type.as_str()),
-            }),
-        )
-        .await
+        let Ok(meta) = get_metadata(data.to_bytes(), None, Some(&asset.mime_type)).await
         else {
             continue;
         };
@@ -157,13 +109,15 @@ pub async fn store_album_cover(
     Ok(true)
 }
 
+/// `name` is the title when the file has none
 pub async fn get_metadata(
     song: Bytes,
-    info: &InitSongInfo,
+    name: Option<&str>,
+    mime_type: Option<&str>,
 ) -> Result<ParsedMetadata, ApiError> {
     let src = MediaSourceStream::new(Box::new(Cursor::new(song)), Default::default());
     let mut hint = Hint::new();
-    if let Some(mime_type) = info.mime_type() {
+    if let Some(mime_type) = mime_type {
         hint.mime_type(mime_type);
     }
 
@@ -177,16 +131,14 @@ pub async fn get_metadata(
         .probe(&hint, src, fmt_opts, meta_opts)
         .await?;
 
-    let mut meta = ParsedMetadata {
-        title: info.name().map(Arc::from),
-        album: None,
-        artists: vec![],
-        album_cover: None,
-    };
+    let mut meta = ParsedMetadata::default();
 
     tracing::debug!("tracks: {:?}", format.tracks());
     if let Some(metadata_rev) = format.metadata().current() {
         populate_from_meta(&mut meta, &metadata_rev.media);
+    }
+    if meta.title.is_none() {
+        meta.title = name.map(Arc::from);
     }
 
     Ok(meta)
@@ -212,6 +164,34 @@ pub fn populate_from_meta(meta: &mut ParsedMetadata, parsed_meta: &MetadataConta
                 mime_type: Arc::from(media_type),
             })
         });
+
+    if let Some(album_artist) =
+        get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::AlbumArtist(_)))
+    {
+        meta.album_artists = artist::split_names(album_artist);
+    }
+    let number = |is: fn(&StandardTag) -> Option<u64>| {
+        parsed_meta
+            .tags
+            .iter()
+            .find_map(|t| t.std.as_ref().and_then(is))
+            .and_then(|n| i64::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    meta.track_no = number(|t| match t {
+        StandardTag::TrackNumber(n) => Some(*n),
+        _ => None,
+    });
+    meta.disc_no = number(|t| match t {
+        StandardTag::DiscNumber(n) => Some(*n),
+        _ => None,
+    });
+    // Years and dates like "2024-05-01" or "20240501"
+    meta.year = parsed_meta.tags.iter().find_map(|t| match t.std.as_ref()? {
+        StandardTag::ReleaseYear(y) | StandardTag::RecordingYear(y) => Some(i64::from(*y)),
+        StandardTag::ReleaseDate(d) | StandardTag::RecordingDate(d) => d.get(..4)?.parse().ok(),
+        _ => None,
+    });
 
     meta.artists = parse_artists(&parsed_meta.tags, meta.title.as_deref())
         .into_iter()

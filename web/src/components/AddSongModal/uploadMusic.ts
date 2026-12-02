@@ -1,44 +1,13 @@
 import { FileWithPath } from '@mantine/dropzone';
-import { Dispatch, RefObject, SetStateAction } from 'react';
-import WebsocketAsPromised from 'websocket-as-promised';
-import { HOST } from '../../api';
+import { apiSend, apiUrl } from '../../api';
+import { NewUpload } from '../../types/NewUpload';
+import { UploadSession } from '../../types/UploadSession';
+import { UploadFile } from '../../types/UploadFile';
+import { CommitTrack } from '../../types/CommitTrack';
 
-const scheme = location.protocol === 'http:' ? 'ws://' : 'wss://';
+const PARALLEL_UPLOADS = 3;
 
-export type ParsedMetadata = {
-	title: string | null;
-	album: string | null;
-	artists: string[];
-};
-
-export type FinalMetadata = {
-	title: string;
-	album: string;
-	artists: string[];
-};
-
-type YtInitSongInfo = {
-	url: string;
-};
-
-type UploadedInitSongInfo = {
-	name: string;
-	size: number;
-	type: string;
-};
-
-type AddSongRes = {
-	createdAlbum: boolean | null;
-	addedAlbum: boolean | null;
-	createdArtists: boolean | null;
-	addedArtists: boolean | null;
-};
-
-const isStringArray = (arr: any[]): arr is string[] => {
-	return typeof arr[0] === 'string';
-}
-
-const cleanYouTubeUrl = (urlString: string): string => {
+export const cleanYouTubeUrl = (urlString: string): string => {
 	try {
 		const normalized = /^https?:\/\//i.test(urlString) ? urlString : `https://${urlString}`;
 		const url = new URL(normalized);
@@ -56,105 +25,76 @@ const cleanYouTubeUrl = (urlString: string): string => {
 	}
 };
 
-export const handleUpload = async (
-	files: FileWithPath[] | string[],
-	setUploading: Dispatch<SetStateAction<number>>,
-	setMetadata: Dispatch<SetStateAction<ParsedMetadata | null>>,
-	setError: Dispatch<SetStateAction<string>>,
-	finalMetaRef: RefObject<{
-		resolve?: (meta: FinalMetadata) => void;
-		promise: Promise<FinalMetadata>;
-	}>,
-): Promise<boolean> => {
-	if (files.length === 0) return false;
-
-	// Build the payload BEFORE opening the socket.
-	let initPayload: string;
-	if (isStringArray(files)) {
-		const infos = files
-			.map((url) => ({ yt: { url: cleanYouTubeUrl(url) } satisfies YtInitSongInfo }))
-			.filter((info) => info.yt.url);
-
-		if (infos.length === 0) {
-			setError('No valid YouTube URLs');
-			return false; // nothing opened yet, so nothing to clean up
-		}
-		initPayload = JSON.stringify(infos);
-	} else {
-		initPayload = JSON.stringify(
-			files.map(({ name, size, type }) => ({ uploaded: { name, size, type } satisfies UploadedInitSongInfo })),
-		);
-	}
-
-	// Upload each song
-	const ws = new WebsocketAsPromised(`${scheme}${HOST}/api/add-songs`, {});
-	await ws.open();
-
-	try {
-		ws.send(initPayload);
-		for (let i = 0; i < files.length; i++) {
-			setUploading(i);
-			if (!isStringArray(files)) {
-				ws.send(await files[i].arrayBuffer());
-			}
-			const meta: ParsedMetadata | { error: string } = JSON.parse(
-				await waitForResponse(ws),
-			);
-			if ('error' in meta) {
-				setError(meta.error);
-				throw meta.error;
-			}
-
-			console.log(meta);
-
-			setMetadata(meta);
-			while (true) {
-				finalMetaRef.current.promise = new Promise((resolve) => {
-					finalMetaRef.current.resolve = resolve;
-				});
-				const finalMeta = await finalMetaRef.current.promise;
-				console.log('sent final meta', finalMeta);
-				ws.send(JSON.stringify(finalMeta));
-
-				const finalRes: AddSongRes | { error: string } = JSON.parse(
-					await waitForResponse(ws),
-				);
-
-				// Something wrong with out final meta
-				if ('error' in finalRes) {
-					setError(finalRes.error);
-					setMetadata(meta);
-					continue;
-				}
-
-				// TODO: add notifications when there's some error here
-				console.log(finalRes);
-
-				break;
-			}
-		}
-	} finally {
-		await ws.close();
-		return true;
-	}
+// Only in secure contexts, the server checks after upload anyway
+const sha256 = async (file: File): Promise<string | undefined> => {
+	if (!crypto.subtle) return undefined;
+	const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+	return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 };
 
-const waitForResponse = (ws: WebsocketAsPromised): Promise<any> =>
-	Promise.any([
-		new Promise((resolve) =>
-			ws.onClose.addOnceListener(() => resolve({})),
+/** Stages files and yt urls, calling onUpdate as files finish */
+export const handleUpload = async (
+	files: FileWithPath[],
+	ytUrls: string[],
+	onUpdate: (session: UploadSession) => void,
+): Promise<UploadSession> => {
+	const body: NewUpload = {
+		files: await Promise.all(
+			files.map(async (file) => ({
+				name: file.name,
+				size: file.size,
+				mimeType: file.type,
+				sha256: await sha256(file),
+			})),
 		),
-		new Promise((resolve) =>
-			ws.onMessage.addOnceListener((message) => resolve(message)),
-		),
-	]).then((messageOrCloseEvent) => {
-		ws.onClose.removeAllListeners();
-		ws.onMessage.removeAllListeners();
+		ytUrls,
+	};
+	let session = await apiSend<UploadSession>('/uploads', 'POST', body);
+	onUpdate(session);
 
-		if (typeof messageOrCloseEvent === 'object') {
-			// Closed D:
-			return JSON.stringify({ error: 'WS closed unexpectedly' });
+	const setFile = (file: UploadFile) => {
+		session = { ...session, files: session.files.map((f) => (f.id === file.id ? file : f)) };
+		onUpdate(session);
+	};
+
+	// Files are created in the order sent, yt ones after
+	const queue = session.files
+		.slice(0, files.length)
+		.map((file, i) => ({ file, data: files[i] }))
+		.filter(({ file }) => file.status === 'waiting');
+	const worker = async () => {
+		for (let next = queue.shift(); next; next = queue.shift()) {
+			setFile({ ...next.file, status: 'uploading' });
+			try {
+				const res = await fetch(apiUrl(`/uploads/${session.id}/files/${next.file.id}`), {
+					method: 'PUT',
+					credentials: 'include',
+					body: next.data,
+				});
+				setFile(res.ok ? await res.json() : { ...next.file, status: 'error', error: await res.text() });
+			} catch (e) {
+				setFile({ ...next.file, status: 'error', error: String(e) });
+			}
 		}
+	};
+	await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker));
 
-		return messageOrCloseEvent;
-	});
+	// yt downloads finish on the server
+	while (session.files.some((f) => f.status === 'downloading')) {
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+		session = await apiSend<UploadSession>(`/uploads/${session.id}`, 'GET');
+		onUpdate(session);
+	}
+	return session;
+};
+
+export const commitUpload = (sessionId: number, tracks: CommitTrack[]) =>
+	apiSend<number[]>(`/uploads/${sessionId}/commit`, 'POST', { tracks });
+
+export const discardUpload = (sessionId: number) => apiSend(`/uploads/${sessionId}`, 'DELETE');
+
+export const splitNames = (names: string) =>
+	names
+		.split(',')
+		.map((name) => name.trim())
+		.filter(Boolean);

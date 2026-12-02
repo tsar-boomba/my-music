@@ -1,0 +1,782 @@
+//! Upload sessions: files stream to staging, get reviewed, then commit as tracks
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use axum::{
+    Json,
+    body::{Body, Bytes},
+    extract,
+    response::{IntoResponse, Response},
+};
+use axum_extra::extract::CookieJar;
+use futures::TryStreamExt;
+use http::header::CONTENT_TYPE;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Pool, Sqlite};
+use tokio::{io::AsyncWriteExt, sync::Semaphore};
+
+use crate::{
+    ApiError,
+    config::Config,
+    db::{self, Album, Artist, Asset, StorageBackend, Track, track},
+    jobs::{self, Job, media},
+};
+
+use super::{
+    State,
+    audio::{AlbumCover, get_metadata, store_album_cover},
+    auth::authenticate_admin,
+};
+
+const ALLOWED_MIME_TYPES: [&str; 6] = [
+    "audio/flac",
+    "audio/mp3",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/x-m4a",
+];
+const DEFAULT_BACKEND: &str = "init";
+const SESSION_TTL: &str = "-24 hours";
+
+/// yt-dlp gets rate limited, one at a time
+static YT_DOWNLOADS: Semaphore = Semaphore::const_new(1);
+
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/NewUpload.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct NewUpload {
+    #[serde(default)]
+    files: Vec<NewUploadFile>,
+    #[serde(default)]
+    yt_urls: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/NewUploadFile.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct NewUploadFile {
+    name: String,
+    size: i64,
+    mime_type: String,
+    /// Hex, lets duplicates skip the upload
+    #[ts(optional)]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/UploadSession.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct UploadSession {
+    id: i64,
+    files: Vec<UploadFile>,
+}
+
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/UploadFile.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct UploadFile {
+    id: i64,
+    name: String,
+    /// waiting | downloading | ready | duplicate | error
+    status: String,
+    error: Option<String>,
+    duplicate_of_track_id: Option<i64>,
+    meta: Option<UploadMeta>,
+}
+
+/// Tags read from the file
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/UploadMeta.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct UploadMeta {
+    title: String,
+    album: Option<String>,
+    album_artists: Vec<String>,
+    artists: Vec<String>,
+    track_no: Option<i64>,
+    disc_no: Option<i64>,
+    year: Option<i64>,
+    has_cover: bool,
+    #[ts(skip)]
+    #[serde(default)]
+    cover_mime: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/CommitUpload.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitUpload {
+    tracks: Vec<CommitTrack>,
+}
+
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/CommitTrack.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitTrack {
+    file_id: i64,
+    title: String,
+    album: Option<String>,
+    album_artists: Vec<String>,
+    artists: Vec<String>,
+    track_no: Option<i64>,
+    disc_no: Option<i64>,
+    year: Option<i64>,
+    tag_ids: Vec<i64>,
+}
+
+fn staging_path(config: &Config, file_id: i64) -> PathBuf {
+    config.staging_dir().join(file_id.to_string())
+}
+
+fn cover_path(config: &Config, file_id: i64) -> PathBuf {
+    config.staging_dir().join(format!("{file_id}.cover"))
+}
+
+fn sql(table: &'static str) -> impl Fn(sqlx::Error) -> db::Error {
+    move |e| db::Error::Select(table, e)
+}
+
+pub async fn create(
+    extract::State(state): extract::State<State>,
+    cookies: CookieJar,
+    Json(new): Json<NewUpload>,
+) -> Result<Json<UploadSession>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    if new.files.is_empty() && new.yt_urls.is_empty() {
+        return Err(ApiError::BadRequest("nothing to upload".into()));
+    }
+    tokio::fs::create_dir_all(state.config.staging_dir()).await?;
+
+    let session_id = sqlx::query!("INSERT INTO upload_sessions DEFAULT VALUES")
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Insert("upload_sessions", e))?
+        .last_insert_rowid();
+
+    for file in new.files {
+        let duplicate = match &file.sha256 {
+            Some(sha256) => duplicate_of(sha256, &state.sqlite).await?,
+            None => None,
+        };
+        let (status, error) = if duplicate.is_some() {
+            ("duplicate", None)
+        } else if !ALLOWED_MIME_TYPES.contains(&file.mime_type.as_str()) {
+            (
+                "error",
+                Some(format!("unsupported type {}", file.mime_type)),
+            )
+        } else {
+            ("waiting", None)
+        };
+        sqlx::query!(
+            r#"
+            INSERT INTO upload_files (session_id, name, size, mime_type, sha256, status, error, duplicate_of_track_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+            session_id,
+            file.name,
+            file.size,
+            file.mime_type,
+            file.sha256,
+            status,
+            error,
+            duplicate
+        )
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Insert("upload_files", e))?;
+    }
+
+    for url in new.yt_urls {
+        let file_id = sqlx::query!(
+            "INSERT INTO upload_files (session_id, name, yt_url, status) VALUES ($1, $2, $2, 'downloading')",
+            session_id,
+            url
+        )
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Insert("upload_files", e))?
+        .last_insert_rowid();
+
+        let state = state.clone();
+        tokio::spawn(async move {
+            let res = yt_download(&state, file_id, &url).await;
+            finish_file(&state, file_id, res).await;
+        });
+    }
+
+    Ok(Json(load_session(session_id, &state.sqlite).await?))
+}
+
+pub async fn get(
+    extract::State(state): extract::State<State>,
+    extract::Path(session_id): extract::Path<i64>,
+    cookies: CookieJar,
+) -> Result<Json<UploadSession>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    Ok(Json(load_session(session_id, &state.sqlite).await?))
+}
+
+/// Raw bytes for one waiting file, streamed to disk
+pub async fn put_file(
+    extract::State(state): extract::State<State>,
+    extract::Path((session_id, file_id)): extract::Path<(i64, i64)>,
+    cookies: CookieJar,
+    body: Body,
+) -> Result<Json<UploadFile>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let Some(file) = sqlx::query!(
+        "SELECT name, mime_type, sha256, status FROM upload_files WHERE id = $1 AND session_id = $2",
+        file_id,
+        session_id
+    )
+    .fetch_optional(&state.sqlite)
+    .await
+    .map_err(sql("upload_files"))?
+    else {
+        return Err(ApiError::NotFound);
+    };
+    // Error is allowed so a failed file can be retried
+    if file.status != "waiting" && file.status != "error" {
+        return Err(ApiError::BadRequest(format!("file is {}", file.status)));
+    }
+
+    let res = async {
+        let path = staging_path(&state.config, file_id);
+        let mut out = tokio::fs::File::create(&path).await?;
+        let mut hasher = Sha256::new();
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.try_next().await? {
+            hasher.update(&chunk);
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+
+        let sha256 = format!("{:x}", hasher.finalize());
+        if file.sha256.as_deref().is_some_and(|s| s != sha256) {
+            return Err(ApiError::BadRequest("hash doesn't match, try again".into()));
+        }
+        if let Some(track_id) = duplicate_of(&sha256, &state.sqlite).await? {
+            return Ok(FileOutcome::Duplicate(track_id));
+        }
+        let mime = file.mime_type.as_deref().unwrap_or_default();
+        Ok(FileOutcome::Ready(
+            parse_staged(&state, file_id, &file.name, mime).await?,
+        ))
+    }
+    .await;
+
+    finish_file(&state, file_id, res).await;
+    load_file(file_id, &state.sqlite)
+        .await?
+        .map(Json)
+        .ok_or(ApiError::NotFound)
+}
+
+pub async fn get_cover(
+    extract::State(state): extract::State<State>,
+    extract::Path((session_id, file_id)): extract::Path<(i64, i64)>,
+    cookies: CookieJar,
+) -> Result<Response, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let meta = sqlx::query_scalar!(
+        "SELECT meta FROM upload_files WHERE id = $1 AND session_id = $2",
+        file_id,
+        session_id
+    )
+    .fetch_optional(&state.sqlite)
+    .await
+    .map_err(sql("upload_files"))?
+    .flatten();
+    let meta: Option<UploadMeta> = meta.as_deref().map(serde_json::from_str).transpose()?;
+    let Some(mime) = meta.and_then(|m| m.cover_mime) else {
+        return Err(ApiError::NotFound);
+    };
+    let data = tokio::fs::read(cover_path(&state.config, file_id)).await?;
+    Ok(([(CONTENT_TYPE, mime)], data).into_response())
+}
+
+pub async fn delete(
+    extract::State(state): extract::State<State>,
+    extract::Path(session_id): extract::Path<i64>,
+    cookies: CookieJar,
+) -> Result<(), ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    delete_session(&state.config, session_id, &state.sqlite).await
+}
+
+/// Creates everything in one transaction, then drops the session
+pub async fn commit(
+    extract::State(state): extract::State<State>,
+    extract::Path(session_id): extract::Path<i64>,
+    cookies: CookieJar,
+    Json(commit): Json<CommitUpload>,
+) -> Result<Json<Vec<i64>>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let backend = StorageBackend::get_by_name(DEFAULT_BACKEND, &state.sqlite)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    // Check everything before storing anything
+    let mut staged = Vec::with_capacity(commit.tracks.len());
+    for track in &commit.tracks {
+        let Some(file) = sqlx::query!(
+            "SELECT mime_type, meta FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
+            track.file_id,
+            session_id
+        )
+        .fetch_optional(&state.sqlite)
+        .await
+        .map_err(sql("upload_files"))?
+        else {
+            return Err(ApiError::BadRequest(format!(
+                "file {} isn't ready",
+                track.file_id
+            )));
+        };
+        if track.title.trim().is_empty() {
+            return Err(ApiError::BadRequest("titles can't be empty".into()));
+        }
+        let meta: UploadMeta = serde_json::from_str(file.meta.as_deref().unwrap_or("{}"))?;
+        staged.push((track, file.mime_type.unwrap_or_default(), meta));
+    }
+
+    // Storage first, it's the likeliest to fail
+    let mut assets = Vec::with_capacity(staged.len());
+    for (track, mime, _) in &staged {
+        let data = tokio::fs::read(staging_path(&state.config, track.file_id)).await?;
+        match Asset::store_new(&backend, mime, Bytes::from(data), &state.sqlite).await {
+            Ok(asset) => assets.push(asset),
+            Err(err) => {
+                forget_assets(&assets, &state.sqlite).await;
+                return Err(err.into());
+            }
+        }
+    }
+
+    let res = insert_tracks(&staged, &assets, &state.sqlite).await;
+    let (track_ids, album_ids) = match res {
+        Ok(ids) => ids,
+        Err(err) => {
+            forget_assets(&assets, &state.sqlite).await;
+            return Err(err);
+        }
+    };
+
+    // Covers are best effort, from the first track that has one
+    for (album_id, (track, _, meta)) in album_ids.iter().zip(&staged) {
+        let (Some(album_id), Some(mime)) = (album_id, &meta.cover_mime) else {
+            continue;
+        };
+        let Ok(data) = tokio::fs::read(cover_path(&state.config, track.file_id)).await else {
+            continue;
+        };
+        let cover = AlbumCover {
+            data: Bytes::from(data),
+            mime_type: Arc::from(mime.as_str()),
+        };
+        if let Err(err) = store_album_cover(&backend, *album_id, cover, &state.sqlite).await {
+            tracing::error!("error storing album cover: {err:?}");
+        }
+    }
+
+    delete_session(&state.config, session_id, &state.sqlite).await?;
+    Ok(Json(track_ids))
+}
+
+/// Returns track ids and each track's album id
+async fn insert_tracks(
+    staged: &[(&CommitTrack, String, UploadMeta)],
+    assets: &[Asset],
+    pool: &Pool<Sqlite>,
+) -> Result<(Vec<i64>, Vec<Option<i64>>), ApiError> {
+    let mut tx = db::begin_write(pool)
+        .await
+        .map_err(|e| db::Error::Transaction("tracks", e))?;
+    let mut track_ids = Vec::with_capacity(staged.len());
+    let mut album_ids = Vec::with_capacity(staged.len());
+
+    for ((track, _, meta), asset) in staged.iter().zip(assets) {
+        let title = track.title.trim();
+        let album = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let album_id = match album {
+            Some(album) => Some(Album::find_or_create(album, &mut tx).await?.0),
+            None => None,
+        };
+
+        if let Some(album_id) = album_id {
+            // Only fill in, an existing album keeps what it has
+            let has_artists =
+                sqlx::query_scalar!("SELECT 1 FROM album_artists WHERE album_id = $1", album_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(sql("album_artists"))?
+                    .is_some();
+            if !has_artists {
+                for (position, name) in track.album_artists.iter().enumerate() {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let (artist_id, _) = Artist::find_or_create(name, &mut tx).await?;
+                    let position = position as i64;
+                    sqlx::query!(
+                        "INSERT OR IGNORE INTO album_artists (album_id, artist_id, position) VALUES ($1, $2, $3)",
+                        album_id,
+                        artist_id,
+                        position
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| db::Error::Insert("album_artists", e))?;
+                }
+            }
+            sqlx::query!(
+                "UPDATE albums SET year = COALESCE(year, $1) WHERE id = $2",
+                track.year,
+                album_id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Update("albums", e))?;
+        }
+
+        let track_id = Track::insert(title, album_id, &mut tx).await?;
+        sqlx::query!(
+            "UPDATE tracks SET track_no = $1, disc_no = $2 WHERE id = $3",
+            track.track_no,
+            track.disc_no,
+            track_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Update("tracks", e))?;
+        Track::add_rendition(track_id, asset.id, track::ORIGINAL, None, &mut tx).await?;
+
+        let mut artist_ids = Vec::new();
+        for name in &track.artists {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let (id, _) = Artist::find_or_create(name, &mut tx).await?;
+            if !artist_ids.contains(&id) {
+                artist_ids.push(id);
+            }
+        }
+        Track::add_artists(track_id, &artist_ids, &mut tx).await?;
+
+        for tag_id in &track.tag_ids {
+            sqlx::query!(
+                "INSERT OR IGNORE INTO track_tags (track_id, tag_id) SELECT $1, id FROM tags WHERE id = $2",
+                track_id,
+                tag_id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Insert("track_tags", e))?;
+        }
+
+        Job::Probe { asset_id: asset.id }.enqueue(&mut *tx).await?;
+        // Files only change when the review did
+        let edited = title != meta.title
+            || album != meta.album.as_deref()
+            || track.artists != meta.artists
+            || track.album_artists != meta.album_artists
+            || track.track_no != meta.track_no
+            || track.disc_no != meta.disc_no
+            || track.year != meta.year
+            || !track.tag_ids.is_empty();
+        if edited {
+            Job::WriteTags { track_id }.enqueue(&mut *tx).await?;
+        }
+
+        track_ids.push(track_id);
+        album_ids.push(album_id);
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| db::Error::Transaction("tracks", e))?;
+    Ok((track_ids, album_ids))
+}
+
+/// Undoes stored assets after a failed commit
+async fn forget_assets(assets: &[Asset], pool: &Pool<Sqlite>) {
+    for asset in assets {
+        sqlx::query!("DELETE FROM assets WHERE id = $1", asset.id)
+            .execute(pool)
+            .await
+            .ok();
+        jobs::delete_blob_later(&asset.storage_backend_name, &asset.path, pool)
+            .await
+            .ok();
+    }
+}
+
+enum FileOutcome {
+    Ready(UploadMeta),
+    Duplicate(i64),
+}
+
+async fn finish_file(state: &State, file_id: i64, res: Result<FileOutcome, ApiError>) {
+    let res = match res {
+        Ok(FileOutcome::Ready(meta)) => {
+            let meta = serde_json::to_string(&meta).unwrap();
+            sqlx::query!(
+                "UPDATE upload_files SET status = 'ready', error = NULL, meta = $1 WHERE id = $2",
+                meta,
+                file_id
+            )
+            .execute(&state.sqlite)
+            .await
+        }
+        Ok(FileOutcome::Duplicate(track_id)) => {
+            tokio::fs::remove_file(staging_path(&state.config, file_id))
+                .await
+                .ok();
+            sqlx::query!(
+                "UPDATE upload_files SET status = 'duplicate', duplicate_of_track_id = $1 WHERE id = $2",
+                track_id,
+                file_id
+            )
+            .execute(&state.sqlite)
+            .await
+        }
+        Err(err) => {
+            tracing::warn!("upload file {file_id} failed: {err}");
+            let error = match err {
+                ApiError::BadRequest(msg) => msg,
+                err => err.to_string(),
+            };
+            sqlx::query!(
+                "UPDATE upload_files SET status = 'error', error = $1 WHERE id = $2",
+                error,
+                file_id
+            )
+            .execute(&state.sqlite)
+            .await
+        }
+    };
+    if let Err(err) = res {
+        tracing::error!("error updating upload file {file_id}: {err:?}");
+    }
+}
+
+/// Reads tags from a staged file, keeping its cover next to it
+async fn parse_staged(
+    state: &State,
+    file_id: i64,
+    name: &str,
+    mime: &str,
+) -> Result<UploadMeta, ApiError> {
+    let data = tokio::fs::read(staging_path(&state.config, file_id)).await?;
+    // File name without extension when there's no title
+    let fallback = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let parsed = get_metadata(Bytes::from(data), Some(fallback), Some(mime))
+        .await
+        .map_err(|_| ApiError::BadRequest("can't read this file".into()))?;
+
+    let cover_mime = match &parsed.album_cover {
+        Some(cover) => {
+            tokio::fs::write(cover_path(&state.config, file_id), &cover.data).await?;
+            Some(cover.mime_type.to_string())
+        }
+        None => None,
+    };
+    Ok(UploadMeta {
+        title: parsed.title.as_deref().unwrap_or(fallback).to_string(),
+        album: parsed.album.map(|a| a.to_string()),
+        album_artists: parsed.album_artists,
+        artists: parsed.artists.iter().map(|a| a.to_string()).collect(),
+        track_no: parsed.track_no,
+        disc_no: parsed.disc_no,
+        year: parsed.year,
+        has_cover: cover_mime.is_some(),
+        cover_mime,
+    })
+}
+
+/// Downloads into staging, remuxed to mp4 since there's no ogg in the library
+async fn yt_download(state: &State, file_id: i64, url: &str) -> Result<FileOutcome, ApiError> {
+    let _permit = YT_DOWNLOADS.acquire().await.unwrap();
+    let staging = state.config.staging_dir();
+    let opus = staging.join(format!("{file_id}.yt.opus"));
+
+    let mut command = tokio::process::Command::new("yt-dlp");
+    command.args([
+        "-x",
+        "--audio-format",
+        "opus",
+        "--audio-quality",
+        "0",
+        "--embed-metadata",
+        "--embed-thumbnail",
+        "--sleep-requests",
+        "0.75",
+        "--no-playlist",
+        "-o",
+    ]);
+    command.arg(&opus);
+    let cookies = &*state.config.yt_dlp_cookies_path;
+    if tokio::fs::try_exists(cookies).await? {
+        command.args(["--cookies", cookies]);
+    }
+    let output = command.arg(url).kill_on_drop(true).output().await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::error!("yt-dlp failed for {url}: {stderr}");
+        let last = stderr.lines().last().unwrap_or("yt-dlp failed").to_string();
+        return Err(ApiError::BadRequest(last));
+    }
+
+    let path = staging_path(&state.config, file_id);
+    let remuxed = media::remux_opus_to_mp4(&opus, &path).await;
+    tokio::fs::remove_file(&opus).await.ok();
+    remuxed.map_err(|err| ApiError::BadRequest(format!("remux failed: {err}")))?;
+
+    let sha256 = media::sha256_file(&path)
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let size = tokio::fs::metadata(&path).await?.len() as i64;
+    sqlx::query!(
+        "UPDATE upload_files SET mime_type = 'audio/mp4', sha256 = $1, size = $2 WHERE id = $3",
+        sha256,
+        size,
+        file_id
+    )
+    .execute(&state.sqlite)
+    .await
+    .map_err(|e| db::Error::Update("upload_files", e))?;
+    if let Some(track_id) = duplicate_of(&sha256, &state.sqlite).await? {
+        return Ok(FileOutcome::Duplicate(track_id));
+    }
+
+    let meta = parse_staged(state, file_id, url, "audio/mp4").await?;
+    // Use the video title over the url
+    sqlx::query!(
+        "UPDATE upload_files SET name = $1 WHERE id = $2",
+        meta.title,
+        file_id
+    )
+    .execute(&state.sqlite)
+    .await
+    .map_err(|e| db::Error::Update("upload_files", e))?;
+    Ok(FileOutcome::Ready(meta))
+}
+
+/// The track already holding a file with this hash
+async fn duplicate_of(sha256: &str, pool: &Pool<Sqlite>) -> Result<Option<i64>, ApiError> {
+    Ok(sqlx::query_scalar!(
+        r#"
+        SELECT r.track_id FROM assets a JOIN renditions r ON r.asset_id = a.id
+        WHERE a.upload_sha256 = $1 AND r.kind = 'original' LIMIT 1
+        "#,
+        sha256
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(sql("assets"))?)
+}
+
+async fn load_file(file_id: i64, pool: &Pool<Sqlite>) -> Result<Option<UploadFile>, ApiError> {
+    let Some(row) = sqlx::query!(
+        "SELECT id, name, status, error, duplicate_of_track_id, meta FROM upload_files WHERE id = $1",
+        file_id
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(sql("upload_files"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(UploadFile {
+        id: row.id,
+        name: row.name,
+        status: row.status,
+        error: row.error,
+        duplicate_of_track_id: row.duplicate_of_track_id,
+        meta: row.meta.as_deref().map(serde_json::from_str).transpose()?,
+    }))
+}
+
+async fn load_session(session_id: i64, pool: &Pool<Sqlite>) -> Result<UploadSession, ApiError> {
+    let ids = sqlx::query_scalar!(
+        "SELECT id FROM upload_files WHERE session_id = $1 ORDER BY id",
+        session_id
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(sql("upload_files"))?;
+    if ids.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    let mut files = Vec::with_capacity(ids.len());
+    for id in ids {
+        files.extend(load_file(id, pool).await?);
+    }
+    Ok(UploadSession {
+        id: session_id,
+        files,
+    })
+}
+
+async fn delete_session(
+    config: &Config,
+    session_id: i64,
+    pool: &Pool<Sqlite>,
+) -> Result<(), ApiError> {
+    let ids = sqlx::query_scalar!(
+        "SELECT id FROM upload_files WHERE session_id = $1",
+        session_id
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(sql("upload_files"))?;
+    for id in ids {
+        tokio::fs::remove_file(staging_path(config, id)).await.ok();
+        tokio::fs::remove_file(cover_path(config, id)).await.ok();
+    }
+    sqlx::query!("DELETE FROM upload_sessions WHERE id = $1", session_id)
+        .execute(pool)
+        .await
+        .map_err(|e| db::Error::Delete("upload_sessions", e))?;
+    Ok(())
+}
+
+/// Drops sessions untouched for a day, hourly
+pub fn spawn_cleanup(config: Arc<Config>, pool: Pool<Sqlite>) {
+    tokio::spawn(async move {
+        loop {
+            let expired = sqlx::query_scalar!(
+                r#"
+                SELECT s.id AS "id!" FROM upload_sessions s
+                WHERE MAX(s.updated_at, COALESCE((SELECT MAX(f.updated_at) FROM upload_files f WHERE f.session_id = s.id), s.updated_at))
+                    < datetime('now', $1)
+                "#,
+                SESSION_TTL
+            )
+            .fetch_all(&pool)
+            .await;
+            match expired {
+                Ok(ids) => {
+                    for id in ids {
+                        if let Err(err) = delete_session(&config, id, &pool).await {
+                            tracing::error!("error expiring upload session {id}: {err:?}");
+                        } else {
+                            tracing::info!("expired upload session {id}");
+                        }
+                    }
+                }
+                Err(err) => tracing::error!("error finding expired uploads: {err:?}"),
+            }
+            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+        }
+    });
+}

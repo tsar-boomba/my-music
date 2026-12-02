@@ -95,9 +95,7 @@ pub async fn patch_track(
     Json(patch): Json<TrackPatch>,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    let mut tx = state
-        .sqlite
-        .begin()
+    let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("tracks", e))?;
 
@@ -208,9 +206,7 @@ pub async fn patch_album(
     Json(patch): Json<AlbumPatch>,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    let mut tx = state
-        .sqlite
-        .begin()
+    let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
 
@@ -350,9 +346,7 @@ pub async fn patch_tag(
     Json(input): Json<TagInput>,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    let mut tx = state
-        .sqlite
-        .begin()
+    let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("tags", e))?;
 
@@ -420,9 +414,7 @@ pub async fn delete_tag(
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    let mut tx = state
-        .sqlite
-        .begin()
+    let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("tags", e))?;
 

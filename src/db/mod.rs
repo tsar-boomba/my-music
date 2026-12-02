@@ -20,6 +20,14 @@ pub use tag::Tag;
 pub use user::User;
 
 type DB = Sqlite;
+
+/// Takes the write lock up front. A deferred transaction that reads first
+/// fails with SQLITE_BUSY_SNAPSHOT if someone else writes before it does
+pub async fn begin_write(
+    pool: &sqlx::Pool<Sqlite>,
+) -> Result<sqlx::Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
 pub type Conn = sqlx::SqliteConnection;
 
 #[derive(Debug, Error)]

@@ -140,8 +140,7 @@ impl Track {
 
     /// Deletes the track and its asset rows, files in `media/` get deleted later
     pub async fn delete_w_assets(id: i64, executor: &Pool<super::DB>) -> Result<(), Error> {
-        let mut transaction = executor
-            .begin()
+        let mut transaction = super::begin_write(executor)
             .await
             .map_err(|e| Error::Transaction("tracks", e))?;
 

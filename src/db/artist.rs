@@ -30,10 +30,10 @@ impl Artist {
             .map_err(|e| Error::Select("artists", e))
     }
 
-    /// Returns the id of the artist with this exact name, creating it if needed
+    /// Returns the id of the artist with this name ignoring case, creating it if needed
     pub async fn find_or_create(name: &str, conn: &mut super::Conn) -> Result<(i64, bool), Error> {
         if let Some(id) = sqlx::query_scalar!(
-            "SELECT id FROM artists WHERE name = $1 ORDER BY id LIMIT 1",
+            "SELECT id FROM artists WHERE name = $1 COLLATE NOCASE ORDER BY id LIMIT 1",
             name
         )
         .fetch_optional(&mut *conn)

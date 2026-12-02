@@ -1,10 +1,12 @@
 import {
 	Button,
 	Center,
+	Checkbox,
 	Group,
+	Image,
 	List,
 	Loader,
-	LoadingOverlay,
+	NumberInput,
 	Stack,
 	Stepper,
 	Text,
@@ -17,33 +19,69 @@ import {
 	FileWithPath,
 } from '@mantine/dropzone';
 import { useAuth } from '../../utils/useAuth';
-import { Dispatch, SetStateAction, useRef, useState } from 'react';
-import { FinalMetadata, handleUpload, ParsedMetadata } from './uploadMusic';
+import { Dispatch, SetStateAction, useState } from 'react';
+import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames } from './uploadMusic';
 import { mutate } from 'swr';
 import { closeAllModals } from '@mantine/modals';
+import { apiUrl } from '../../api';
+import { UploadSession } from '../../types/UploadSession';
+import { UploadFile } from '../../types/UploadFile';
 
 const ACCEPTED_MIME_TYPES = ['audio/*'];
+
+/** Editable copy of a staged file's tags, names are comma separated */
+type Draft = {
+	fileId: number;
+	/** Album as read from the file, groups tracks while editing */
+	group: string;
+	include: boolean;
+	title: string;
+	artists: string;
+	trackNo: number | null;
+	discNo: number | null;
+	album: string;
+	albumArtists: string;
+	year: number | null;
+	hasCover: boolean;
+};
+
+const toDraft = (file: UploadFile): Draft => {
+	const meta = file.meta!;
+	return {
+		fileId: file.id,
+		group: meta.album ?? '',
+		include: true,
+		title: meta.title,
+		artists: meta.artists.join(', '),
+		trackNo: meta.trackNo,
+		discNo: meta.discNo,
+		album: meta.album ?? '',
+		albumArtists: meta.albumArtists.join(', '),
+		year: meta.year,
+		hasCover: meta.hasCover,
+	};
+};
+
+const statusText = (file: UploadFile) => {
+	switch (file.status) {
+		case 'duplicate':
+			return 'already in library';
+		case 'error':
+			return `error: ${file.error}`;
+		default:
+			return file.status;
+	}
+};
 
 export const AddSongModal = () => {
 	const { user } = useAuth({ admin: true });
 	const [files, setFiles] = useState<FileWithPath[]>([]);
 	const [ytUrl, setYtUrl] = useState<string>('');
-	const [metadata, setMetadata] = useState<ParsedMetadata | null>(null);
-	const [uploading, setUploading] = useState(-1);
+	const [session, setSession] = useState<UploadSession | null>(null);
+	const [drafts, setDrafts] = useState<Draft[]>([]);
+	const [loading, setLoading] = useState(false);
 	const [active, setActive] = useState(0);
 	const [error, setError] = useState('');
-	const finalMetaRef = useRef<{
-		resolve?: (finalMeta: FinalMetadata) => void;
-		promise: Promise<FinalMetadata>;
-	}>({
-		resolve: undefined,
-		promise: Promise.resolve() as any,
-	});
-
-	const nextStep = () =>
-		setActive((current) => (current < 2 ? current + 1 : current));
-	const prevStep = () =>
-		setActive((current) => (current > 0 ? current - 1 : current));
 
 	if (!user) {
 		return (
@@ -53,115 +91,192 @@ export const AddSongModal = () => {
 		);
 	}
 
+	const upload = async () => {
+		const ytUrls = ytUrl ? [cleanYouTubeUrl(ytUrl)].filter(Boolean) : [];
+		if (ytUrl && !ytUrls.length) {
+			setError('Invalid YouTube URL');
+			return;
+		}
+		setError('');
+		setLoading(true);
+		try {
+			const done = await handleUpload(files, ytUrls, setSession);
+			const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
+			if (!ready.length) {
+				setError('Nothing to add');
+				await discardUpload(done.id);
+				return;
+			}
+			setDrafts(ready.map(toDraft));
+			setActive(1);
+		} catch (e) {
+			console.error(e);
+			setError(String(e));
+		} finally {
+			setLoading(false);
+		}
+	};
+
+	const submit = async () => {
+		if (!session) return;
+		const included = drafts.filter((d) => d.include);
+		if (included.some((d) => !d.title.trim())) {
+			setError('Every track needs a title');
+			return;
+		}
+		setError('');
+		setLoading(true);
+		try {
+			await commitUpload(
+				session.id,
+				included.map((d) => ({
+					fileId: d.fileId,
+					title: d.title,
+					album: d.album.trim() || null,
+					albumArtists: splitNames(d.albumArtists),
+					artists: splitNames(d.artists),
+					trackNo: d.trackNo,
+					discNo: d.discNo,
+					year: d.year,
+					tagIds: [],
+				})),
+			);
+			mutate('/library');
+			mutate('/assets');
+			closeAllModals();
+		} catch (e) {
+			console.error(e);
+			setError(String(e));
+		} finally {
+			setLoading(false);
+		}
+	};
+
+	const cancel = async () => {
+		if (session) await discardUpload(session.id).catch(console.error);
+		setSession(null);
+		setDrafts([]);
+		setActive(0);
+	};
+
+	const editDraft = (fileId: number, change: Partial<Draft>) =>
+		setDrafts((prev) => prev.map((d) => (d.fileId === fileId ? { ...d, ...change } : d)));
+	const editGroup = (group: string, change: Partial<Draft>) =>
+		setDrafts((prev) => prev.map((d) => (d.group === group ? { ...d, ...change } : d)));
+
+	const groups = [...new Set(drafts.map((d) => d.group))];
+	const skipped = session?.files.filter((f) => f.status === 'duplicate' || f.status === 'error') ?? [];
+
 	return (
 		<Stepper active={active} onStepClick={() => { }}>
 			<Stepper.Step label='Upload Files'>
 				<Stack align='center'>
-					<Dropzone disabled={!!ytUrl} loading={uploading !== -1} setFiles={setFiles} />
+					<Dropzone loading={loading} setFiles={setFiles} />
 					{!!files.length && (
 						<List>
-							{files.map(({ name }, i) => (
-								<List.Item key={name + i}>{name}</List.Item>
-							))}
+							{files.map(({ name }, i) => {
+								const file = session?.files[i];
+								return (
+									<List.Item key={name + i}>
+										{name}
+										{file && <Text span c='dimmed'> - {statusText(file)}</Text>}
+									</List.Item>
+								);
+							})}
 						</List>
 					)}
-					<Text>OR</Text>
-					<TextInput w='100%' label='YouTube URL' disabled={files.length > 0} value={ytUrl} onChange={(e) => setYtUrl(e.target.value)} />
+					<TextInput
+						w='100%'
+						label='YouTube URL'
+						value={ytUrl}
+						disabled={loading}
+						onChange={(e) => setYtUrl(e.target.value)}
+					/>
 					{error && <Text c='red'>{error}</Text>}
-					<Button
-						disabled={!files.length && !ytUrl}
-						loading={uploading !== -1}
-						onClick={() => {
-							nextStep();
-							handleUpload(
-								ytUrl ? [ytUrl] : files,
-								setUploading,
-								setMetadata,
-								setError,
-								finalMetaRef,
-							)
-								.then((done) => {
-									if (!done) {
-										setUploading(-1);
-										setMetadata(null);
-										prevStep();
-										return;
-									}
-
-									console.log('upload done');
-									mutate('/library');
-									mutate('/assets');
-									closeAllModals();
-									nextStep();
-								})
-								.catch((err) => {
-									console.error(err);
-									setUploading(-1);
-									setMetadata(null);
-									prevStep();
-								});
-						}}
-					>
+					<Button disabled={!files.length && !ytUrl} loading={loading} onClick={upload}>
 						Begin Upload
 					</Button>
 				</Stack>
 			</Stepper.Step>
 			<Stepper.Step label='Edit Metadata'>
-				<Stack align='stretch' pos='relative'>
-					<LoadingOverlay
-						visible={!metadata && !error}
-						zIndex={1000}
-						overlayProps={{ radius: 'sm' }}
-					/>
-					<TextInput
-						label='Title'
-						value={metadata?.title ?? ''}
-						onChange={(e) =>
-							setMetadata((prev) => ({ ...prev!, title: e.target.value }))
-						}
-					/>
-					<TextInput
-						label='Artist'
-						value={metadata?.artists[0] ?? ''}
-						onChange={(e) =>
-							setMetadata((prev) => ({ ...prev!, artists: [e.target.value] }))
-						}
-					/>
-					<TextInput
-						label='Album'
-						value={metadata?.album ?? ''}
-						onChange={(e) =>
-							setMetadata((prev) => ({ ...prev!, album: e.target.value }))
-						}
-					/>
+				<Stack align='stretch'>
+					{groups.map((group) => {
+						const tracks = drafts.filter((d) => d.group === group);
+						const first = tracks[0];
+						const cover = tracks.find((d) => d.hasCover);
+						return (
+							<Stack key={group} gap='xs'>
+								<Group align='end' wrap='nowrap'>
+									{cover && session && (
+										<Image
+											w={56}
+											h={56}
+											radius='sm'
+											src={apiUrl(`/uploads/${session.id}/files/${cover.fileId}/cover`)}
+										/>
+									)}
+									<TextInput
+										flex={1}
+										label='Album'
+										value={first.album}
+										onChange={(e) => editGroup(group, { album: e.target.value })}
+									/>
+									<TextInput
+										flex={1}
+										label='Album Artists'
+										value={first.albumArtists}
+										onChange={(e) => editGroup(group, { albumArtists: e.target.value })}
+									/>
+								</Group>
+								{tracks.map((d) => (
+									<Group key={d.fileId} wrap='nowrap' gap='xs'>
+										<Checkbox
+											checked={d.include}
+											onChange={(e) => editDraft(d.fileId, { include: e.target.checked })}
+										/>
+										<NumberInput
+											w={60}
+											placeholder='#'
+											min={1}
+											hideControls
+											value={d.trackNo ?? ''}
+											onChange={(v) => editDraft(d.fileId, { trackNo: typeof v === 'number' ? v : null })}
+										/>
+										<TextInput
+											flex={2}
+											placeholder='Title'
+											value={d.title}
+											onChange={(e) => editDraft(d.fileId, { title: e.target.value })}
+										/>
+										<TextInput
+											flex={1}
+											placeholder='Artists'
+											value={d.artists}
+											onChange={(e) => editDraft(d.fileId, { artists: e.target.value })}
+										/>
+									</Group>
+								))}
+							</Stack>
+						);
+					})}
+					{!!skipped.length && (
+						<List size='sm' c='dimmed'>
+							{skipped.map((f) => (
+								<List.Item key={f.id}>
+									{f.name} - {statusText(f)}
+								</List.Item>
+							))}
+						</List>
+					)}
 					{error && <Text c='red'>{error}</Text>}
-					<Button
-						style={{ alignSelf: 'center' }}
-						onClick={() => {
-							console.log('submitting', metadata);
-							if (
-								!metadata ||
-								!metadata.title ||
-								!metadata.album ||
-								!metadata.artists.length
-							)
-								return;
-
-							if (!finalMetaRef.current.resolve) {
-								console.error('no resolve for final meta!?');
-								return;
-							}
-
-							setError('');
-							finalMetaRef.current.resolve({
-								title: metadata.title,
-								album: metadata.album,
-								artists: metadata.artists,
-							});
-						}}
-					>
-						Submit
-					</Button>
+					<Group justify='center'>
+						<Button variant='default' disabled={loading} onClick={cancel}>
+							Cancel
+						</Button>
+						<Button loading={loading} onClick={submit}>
+							Add {drafts.filter((d) => d.include).length} Songs
+						</Button>
+					</Group>
 				</Stack>
 			</Stepper.Step>
 			<Stepper.Completed>Completed!</Stepper.Completed>
@@ -177,12 +292,8 @@ export function Dropzone({
 }) {
 	return (
 		<MantineDropzone
-			onDrop={(files) => {
-				console.log(files);
-				setFiles(files);
-			}}
+			onDrop={(files) => setFiles((prev) => [...prev, ...files])}
 			onReject={(files) => console.log('rejected files', files)}
-			maxSize={128 * 1024 ** 2}
 			accept={ACCEPTED_MIME_TYPES}
 			{...props}
 		>
@@ -207,7 +318,7 @@ export function Dropzone({
 						Drag music here or click to select files
 					</Text>
 					<Text size='sm' c='dimmed' inline mt={7}>
-						Attach as many files as you like, each file should not exceed 128mb
+						Attach as many files as you like, whole albums too
 					</Text>
 				</div>
 			</Group>

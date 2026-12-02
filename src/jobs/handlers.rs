@@ -132,7 +132,7 @@ async fn probe(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
         return Ok(format!("probed {}, not a track original", asset.path));
     };
 
-    let mut tx = ctx.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&ctx.pool).await?;
     sqlx::query!(
         r#"
         UPDATE tracks SET
@@ -246,7 +246,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
     .execute(&ctx.pool)
     .await?;
 
-    let mut tx = ctx.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&ctx.pool).await?;
     let track_exists = sqlx::query_scalar!("SELECT 1 FROM tracks WHERE id = $1", track_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -335,7 +335,7 @@ async fn replace_data(ctx: &Ctx, asset: &Asset, file: &Path) -> Result<String> {
     let operator = asset.operator(&ctx.pool).await?;
     operator.write(&path, data).await?;
 
-    let mut tx = ctx.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&ctx.pool).await?;
     let swapped = sqlx::query!(
         "UPDATE assets SET rev = $1, path = $2, size = $3 WHERE id = $4 AND rev = $5",
         rev,

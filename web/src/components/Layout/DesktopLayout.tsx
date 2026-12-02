@@ -23,6 +23,7 @@ export const DesktopLayout = ({
 		() =>
 			openModal({
 				title: 'Add Songs',
+				size: 'xl',
 				children: <AddSongModal />,
 			}),
 		[],

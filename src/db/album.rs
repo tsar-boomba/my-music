@@ -41,10 +41,10 @@ impl Album {
             .map_err(|e| Error::Select("albums", e))
     }
 
-    /// Returns the id of the album with this exact title, creating it if needed
+    /// Returns the id of the album with this title ignoring case, creating it if needed
     pub async fn find_or_create(title: &str, conn: &mut super::Conn) -> Result<(i64, bool), Error> {
         if let Some(id) = sqlx::query_scalar!(
-            "SELECT id FROM albums WHERE title = $1 ORDER BY id LIMIT 1",
+            "SELECT id FROM albums WHERE title = $1 COLLATE NOCASE ORDER BY id LIMIT 1",
             title
         )
         .fetch_optional(&mut *conn)

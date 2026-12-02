@@ -93,6 +93,10 @@ impl Config {
     pub fn work_dir(&self) -> PathBuf {
         self.data_dir.join("work")
     }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.data_dir.join("staging")
+    }
 }
 
 fn default_opus_bitrate_kbps() -> u32 {
