@@ -182,6 +182,13 @@ pub async fn remux_opus_to_mp4(input: &Path, output: &Path) -> Result<()> {
 }
 
 /// Encodes anything ffmpeg can decode to Opus in MP4, keeping the cover
+/// Yields the CPU to serving and the radio
+fn low_priority(program: &str) -> Command {
+    let mut command = Command::new("nice");
+    command.args(["-n", "10", program]);
+    command
+}
+
 pub async fn encode_opus_mp4(
     input: &Path,
     output: &Path,
@@ -191,7 +198,7 @@ pub async fn encode_opus_mp4(
     let opus = work_dir.join("encoded.opus");
 
     // ffmpeg decodes to flac on stdout so opusenc takes any input
-    let mut decoder = Command::new("ffmpeg")
+    let mut decoder = low_priority("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(input)
         .args(["-map", "0:a", "-f", "flac", "-"])
@@ -206,7 +213,7 @@ pub async fn encode_opus_mp4(
         .ok_or_else(|| eyre!("no ffmpeg stdout"))?
         .try_into()?;
 
-    let encoder = Command::new("opusenc")
+    let encoder = low_priority("opusenc")
         .args([
             "--quiet",
             "--bitrate",

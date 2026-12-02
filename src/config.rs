@@ -19,7 +19,7 @@ pub struct Config {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
 
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub multi_thread_runtime: bool,
 
     #[serde(default)]

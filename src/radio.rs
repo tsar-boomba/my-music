@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -16,19 +16,29 @@ use moq_radio::{
     station::{StationConfig, slug},
     symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom},
 };
+use opendal::Operator;
+use rustc_hash::FxHashMap;
 use sqlx::{Pool, Sqlite};
+use tokio::task::JoinHandle;
 
 use crate::{
     config::Config,
-    db::{Asset, Track, track::pick_rendition},
+    db::{Asset, StorageBackend, Track, track::pick_rendition},
 };
 
 /// How often to look for new or removed tags and playlists
 const REFRESH: Duration = Duration::from_secs(60);
 /// Wait before restarting after the publisher stops on its own
 const RESTART_BACKOFF: Duration = Duration::from_secs(10);
-/// Bytes fetched per storage read, about 40s of opus
+/// Bytes fetched per storage read, about 40s of opus. The next one is fetched while this
+/// one plays
 const READ_CHUNK: u64 = 1024 * 1024;
+/// Its own threads, so busy uploads and jobs can't make it late
+const RADIO_THREADS: usize = 2;
+
+/// Separate from the app's so their connections run on the radio's threads
+static OPERATORS: LazyLock<tokio::sync::Mutex<FxHashMap<String, Operator>>> =
+    LazyLock::new(Default::default);
 
 /// Station path for a playlist, `None` without radio or a usable name
 pub fn playlist_path(config: &Config, username: &str, name: &str) -> Option<String> {
@@ -42,12 +52,41 @@ pub fn playlist_path(config: &Config, username: &str, name: &str) -> Option<Stri
 }
 
 pub fn spawn(config: Arc<Config>, pool: Pool<Sqlite>) {
-    let Some(radio) = &config.radio else {
+    let Some(relay) = config.radio.as_ref().map(|r| r.relay.clone()) else {
         return;
     };
-    let origin = moq_tokio::origin::spawn();
-    tokio::spawn(session(origin.clone(), radio.relay.clone()));
-    tokio::spawn(publish(origin, config, pool));
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(RADIO_THREADS)
+        .thread_name("radio")
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::error!("couldn't start radio: {err:?}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            let origin = moq_tokio::origin::spawn();
+            tokio::spawn(session(origin.clone(), relay));
+            publish(origin, config, pool).await;
+        })
+    });
+}
+
+async fn operator(name: &str, pool: &Pool<Sqlite>) -> moq_radio::eyre::Result<Operator> {
+    let mut operators = OPERATORS.lock().await;
+    if let Some(operator) = operators.get(name) {
+        return Ok(operator.clone());
+    }
+    let backend = StorageBackend::get_by_name(name, pool)
+        .await?
+        .ok_or_else(|| moq_radio::eyre::eyre!("storage backend {name} is gone"))?;
+    let operator = backend.config.operator()?;
+    operators.insert(name.to_string(), operator.clone());
+    Ok(operator)
 }
 
 /// Keeps a connection to the relay up
@@ -303,13 +342,14 @@ impl Song for LibrarySong {
         let asset = Asset::get_by_id(rendition.asset_id, &self.pool)
             .await?
             .ok_or_else(|| moq_radio::eyre::eyre!("asset {} is gone", rendition.asset_id))?;
-        let operator = asset.operator(&self.pool).await?;
+        let operator = operator(&asset.storage_backend_name, &self.pool).await?;
         let len = operator.stat(&asset.path).await?.content_length();
         Ok(Box::new(StorageSource {
             reader: operator.reader(&asset.path).await?,
             len,
             next: 0,
             buf: Bytes::new(),
+            ahead: None,
         }))
     }
 }
@@ -321,6 +361,27 @@ struct StorageSource {
     /// Where the next chunk starts
     next: u64,
     buf: Bytes,
+    ahead: Option<JoinHandle<opendal::Result<opendal::Buffer>>>,
+}
+
+impl StorageSource {
+    fn fetch_next(&mut self) -> Option<JoinHandle<opendal::Result<opendal::Buffer>>> {
+        if self.next >= self.len {
+            return None;
+        }
+        let range = self.next..(self.next + READ_CHUNK).min(self.len);
+        self.next = range.end;
+        let reader = self.reader.clone();
+        Some(tokio::spawn(async move { reader.read(range).await }))
+    }
+}
+
+impl Drop for StorageSource {
+    fn drop(&mut self) {
+        if let Some(ahead) = &self.ahead {
+            ahead.abort();
+        }
+    }
 }
 
 impl ErrorType for StorageSource {
@@ -330,15 +391,19 @@ impl ErrorType for StorageSource {
 #[async_trait]
 impl sio::Read for StorageSource {
     async fn read(&mut self, out: &mut [u8]) -> Result<usize, sio::Error> {
-        if self.buf.is_empty() && self.next < self.len {
-            let end = (self.next + READ_CHUNK).min(self.len);
-            self.buf = self
-                .reader
-                .read(self.next..end)
-                .await
-                .map_err(|e| sio::Error::other(e.to_string()))?
-                .to_bytes();
-            self.next = end;
+        if self.buf.is_empty() {
+            let pending = match self.ahead.take() {
+                Some(pending) => Some(pending),
+                None => self.fetch_next(),
+            };
+            if let Some(pending) = pending {
+                self.buf = pending
+                    .await
+                    .map_err(|e| sio::Error::other(e.to_string()))?
+                    .map_err(|e| sio::Error::other(e.to_string()))?
+                    .to_bytes();
+                self.ahead = self.fetch_next();
+            }
         }
         let n = out.len().min(self.buf.len());
         out[..n].copy_from_slice(&self.buf.split_to(n));
@@ -382,6 +447,7 @@ mod tests {
             len: data.len() as u64,
             next: 0,
             buf: Bytes::new(),
+            ahead: None,
         };
 
         // Odd sized reads cross chunk edges
