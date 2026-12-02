@@ -125,15 +125,14 @@ export const PlaybackManager = ({
 	}
 
 	const playerState = playerStateRef.current;
-	const nextIndex = (shuffle: boolean) => {
+	// Steps from where the current song sits in the order, shuffled or not
+	const stepIndex = (shuffle: boolean, by: 1 | -1) => {
 		const source = shuffle ? shuffledIndices : normalIndices;
-		return source[(playing + 1) % source.length];
+		const position = Math.max(source.indexOf(playing), 0);
+		return source[(position + by + source.length) % source.length];
 	};
-
-	const prevIndex = (shuffle: boolean) => {
-		const source = shuffle ? shuffledIndices : normalIndices;
-		return source[playing - 1 < 0 ? source.length - 1 : playing - 1];
-	};
+	const nextIndex = (shuffle: boolean) => stepIndex(shuffle, 1);
+	const prevIndex = (shuffle: boolean) => stepIndex(shuffle, -1);
 
 	return (
 		<div>
