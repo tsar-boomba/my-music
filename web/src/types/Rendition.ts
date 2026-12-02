@@ -3,4 +3,4 @@
 /**
  * A file for a track, either the original or a transcode
  */
-export type Rendition = { assetId: number, kind: string, mimeType: string, bitrateKbps: number | null, };
+export type Rendition = { assetId: number, kind: string, mimeType: string, codec: string | null, bitrateKbps: number | null, };

@@ -1,0 +1,335 @@
+//! Persistent job queue in SQLite, worked by two lanes: transcodes and everything else
+
+mod handlers;
+pub mod media;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use color_eyre::eyre::Result;
+use serde::{Deserialize, Serialize};
+use sqlx::{Executor, Pool, Sqlite};
+use tokio::sync::{Notify, Semaphore};
+
+use crate::{config::Config, db};
+
+const MAX_ATTEMPTS: i64 = 5;
+const GENERAL_CONCURRENCY: usize = 2;
+const IDLE_POLL: Duration = Duration::from_secs(30);
+
+static GENERAL_READY: Notify = Notify::const_new();
+static TRANSCODE_READY: Notify = Notify::const_new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Job {
+    /// Copy a legacy file into `media/`
+    MigrateCopy { asset_id: i64 },
+    /// Fill in codec info, hash and track numbers
+    Probe { asset_id: i64 },
+    /// Make the opus rendition for a track
+    Transcode { track_id: i64 },
+}
+
+impl Job {
+    fn kind(&self) -> &'static str {
+        match self {
+            Job::MigrateCopy { .. } => "migrate_copy",
+            Job::Probe { .. } => "probe",
+            Job::Transcode { .. } => "transcode",
+        }
+    }
+
+    fn dedupe_key(&self) -> String {
+        match self {
+            Job::MigrateCopy { asset_id } | Job::Probe { asset_id } => {
+                format!("{}:asset:{asset_id}", self.kind())
+            }
+            Job::Transcode { track_id } => format!("{}:track:{track_id}", self.kind()),
+        }
+    }
+
+    fn is_transcode(&self) -> bool {
+        matches!(self, Job::Transcode { .. })
+    }
+
+    /// Queues the job unless an identical one is already pending
+    pub async fn enqueue(
+        &self,
+        executor: impl Executor<'_, Database = Sqlite>,
+    ) -> Result<(), db::Error> {
+        let kind = self.kind();
+        let dedupe_key = self.dedupe_key();
+        let payload = serde_json::to_string(self).unwrap();
+        sqlx::query!(
+            "INSERT OR IGNORE INTO jobs (kind, dedupe_key, payload) VALUES ($1, $2, $3)",
+            kind,
+            dedupe_key,
+            payload
+        )
+        .execute(executor)
+        .await
+        .map_err(|e| db::Error::Insert("jobs", e))?;
+
+        if self.is_transcode() {
+            TRANSCODE_READY.notify_one();
+        } else {
+            GENERAL_READY.notify_one();
+        }
+        Ok(())
+    }
+}
+
+struct Claimed {
+    id: i64,
+    job: Job,
+    attempts: i64,
+}
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub pool: Pool<Sqlite>,
+    pub config: Arc<Config>,
+}
+
+impl Ctx {
+    fn work_dir(&self, job_id: i64) -> PathBuf {
+        self.config.work_dir().join(format!("job-{job_id}"))
+    }
+}
+
+/// Recovers from a crash, queues backfill and starts the workers
+pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
+    let ctx = Ctx { pool, config };
+
+    // Leftovers from a previous run
+    tokio::fs::remove_dir_all(ctx.config.work_dir()).await.ok();
+    sqlx::query!("UPDATE OR IGNORE jobs SET status = 'pending' WHERE status = 'running'")
+        .execute(&ctx.pool)
+        .await?;
+    // Ones that clashed with an identical pending job
+    sqlx::query!("DELETE FROM jobs WHERE status = 'running'")
+        .execute(&ctx.pool)
+        .await?;
+    sqlx::query!(
+        "DELETE FROM jobs WHERE status = 'done' AND updated_at < datetime('now', '-7 days')"
+    )
+    .execute(&ctx.pool)
+    .await?;
+
+    backfill(&ctx).await?;
+
+    tokio::spawn(run_lane(ctx.clone(), false, GENERAL_CONCURRENCY));
+    tokio::spawn(run_lane(
+        ctx.clone(),
+        true,
+        ctx.config.transcode.max_concurrent,
+    ));
+    Ok(())
+}
+
+/// Queues whatever work the library is missing, safe to run any time
+pub async fn backfill(ctx: &Ctx) -> Result<()> {
+    let legacy = sqlx::query_scalar!("SELECT id FROM assets WHERE path NOT LIKE 'media/%'")
+        .fetch_all(&ctx.pool)
+        .await?;
+    for asset_id in &legacy {
+        Job::MigrateCopy {
+            asset_id: *asset_id,
+        }
+        .enqueue(&ctx.pool)
+        .await?;
+    }
+
+    let unprobed = sqlx::query_scalar!(
+        r#"
+        SELECT a.id FROM assets a JOIN renditions r ON r.asset_id = a.id
+        WHERE r.kind = 'original' AND a.codec IS NULL AND a.path LIKE 'media/%'
+        "#
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    for asset_id in &unprobed {
+        Job::Probe {
+            asset_id: *asset_id,
+        }
+        .enqueue(&ctx.pool)
+        .await?;
+    }
+
+    let kbps = i64::from(ctx.config.transcode.opus_bitrate_kbps);
+    let needs_opus = sqlx::query!(
+        r#"
+        SELECT r.track_id, a.codec AS "codec!"
+        FROM renditions r JOIN assets a ON a.id = r.asset_id
+        WHERE r.kind = 'original' AND a.codec IS NOT NULL
+        AND NOT EXISTS (
+            SELECT 1 FROM renditions o
+            WHERE o.track_id = r.track_id AND o.kind = 'opus' AND o.bitrate_kbps = $1
+        )
+        "#,
+        kbps
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    let mut transcodes = 0;
+    for r in needs_opus.iter().filter(|r| media::is_lossless(&r.codec)) {
+        Job::Transcode {
+            track_id: r.track_id,
+        }
+        .enqueue(&ctx.pool)
+        .await?;
+        transcodes += 1;
+    }
+
+    tracing::info!(
+        "backfill queued {} copies, {} probes, {transcodes} transcodes",
+        legacy.len(),
+        unprobed.len()
+    );
+    Ok(())
+}
+
+pub async fn retry_failed(pool: &Pool<Sqlite>) -> Result<(), db::Error> {
+    sqlx::query!(
+        "UPDATE OR IGNORE jobs SET status = 'pending', attempts = 0, run_after = CURRENT_TIMESTAMP WHERE status = 'failed'"
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| db::Error::Update("jobs", e))?;
+    GENERAL_READY.notify_one();
+    TRANSCODE_READY.notify_one();
+    Ok(())
+}
+
+async fn run_lane(ctx: Ctx, transcode: bool, concurrency: usize) {
+    let permits = Arc::new(Semaphore::new(concurrency));
+    let ready = if transcode {
+        &TRANSCODE_READY
+    } else {
+        &GENERAL_READY
+    };
+
+    loop {
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        match claim(&ctx.pool, transcode).await {
+            Ok(Some(claimed)) => {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    run_job(&ctx, claimed).await;
+                    drop(permit);
+                });
+            }
+            Ok(None) => {
+                drop(permit);
+                tokio::select! {
+                    _ = ready.notified() => {}
+                    _ = tokio::time::sleep(IDLE_POLL) => {}
+                }
+            }
+            Err(err) => {
+                drop(permit);
+                tracing::error!("error claiming job: {err:?}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+async fn claim(pool: &Pool<Sqlite>, transcode: bool) -> Result<Option<Claimed>> {
+    let Some(row) = sqlx::query!(
+        r#"
+        UPDATE jobs SET status = 'running', attempts = attempts + 1
+        WHERE id = (
+            SELECT id FROM jobs
+            WHERE status = 'pending' AND run_after <= CURRENT_TIMESTAMP
+            AND (kind = 'transcode') = $1
+            ORDER BY id LIMIT 1
+        )
+        RETURNING id AS "id!", payload AS "payload!", attempts AS "attempts!"
+        "#,
+        transcode
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(Claimed {
+        id: row.id,
+        job: serde_json::from_str(&row.payload)?,
+        attempts: row.attempts,
+    }))
+}
+
+async fn run_job(ctx: &Ctx, Claimed { id, job, attempts }: Claimed) {
+    let work_dir = ctx.work_dir(id);
+    let kind = job.kind();
+    tracing::debug!("running job {id} {kind} (attempt {attempts}): {job:?}");
+    let started = std::time::Instant::now();
+
+    let res = match tokio::fs::create_dir_all(&work_dir).await {
+        Ok(()) => handlers::run(ctx, &job, &work_dir).await,
+        Err(err) => Err(err.into()),
+    };
+    tokio::fs::remove_dir_all(&work_dir).await.ok();
+
+    let elapsed = started.elapsed();
+    let res = match res {
+        Ok(outcome) => {
+            tracing::info!("job {id} {kind} done in {elapsed:.1?}: {outcome}");
+            Ok(())
+        }
+        Err(err) => Err(err.wrap_err(format!("job {id} {kind} failed after {elapsed:.1?}"))),
+    };
+
+    if let Err(err) = finish(&ctx.pool, id, attempts, res).await {
+        tracing::error!("error finishing job {id}: {err:?}");
+    }
+}
+
+async fn finish(pool: &Pool<Sqlite>, id: i64, attempts: i64, res: Result<()>) -> Result<()> {
+    let err = match res {
+        Ok(()) => {
+            sqlx::query!(
+                "UPDATE jobs SET status = 'done', error = NULL WHERE id = $1",
+                id
+            )
+            .execute(pool)
+            .await?;
+            return Ok(());
+        }
+        Err(err) => format!("{err:?}"),
+    };
+
+    if attempts >= MAX_ATTEMPTS {
+        tracing::error!("job {id} failed for good: {err}");
+        sqlx::query!(
+            "UPDATE jobs SET status = 'failed', error = $1 WHERE id = $2",
+            err,
+            id
+        )
+        .execute(pool)
+        .await?;
+        return Ok(());
+    }
+
+    tracing::warn!("job {id} failed, retrying: {err}");
+    // 1m, 4m, 16m, 64m
+    let delay = format!("+{} seconds", 60 * 4i64.pow(attempts as u32 - 1));
+    let retried = sqlx::query!(
+        "UPDATE OR IGNORE jobs SET status = 'pending', error = $1, run_after = datetime('now', $2) WHERE id = $3",
+        err,
+        delay,
+        id
+    )
+    .execute(pool)
+    .await?;
+    // An identical job got queued meanwhile, let it do the work
+    if retried.rows_affected() == 0 {
+        sqlx::query!("DELETE FROM jobs WHERE id = $1", id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}

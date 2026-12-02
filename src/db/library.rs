@@ -65,7 +65,7 @@ impl Library {
         let mut renditions = FxHashMap::<i64, Vec<Rendition>>::default();
         for r in sqlx::query!(
             r#"
-            SELECT r.track_id, r.asset_id, r.kind, a.mime_type, r.bitrate_kbps
+            SELECT r.track_id, r.asset_id, r.kind, a.mime_type, a.codec, r.bitrate_kbps
             FROM renditions r JOIN assets a ON a.id = r.asset_id
             "#
         )
@@ -77,6 +77,7 @@ impl Library {
                 asset_id: r.asset_id,
                 kind: r.kind,
                 mime_type: r.mime_type,
+                codec: r.codec,
                 bitrate_kbps: r.bitrate_kbps,
             });
         }

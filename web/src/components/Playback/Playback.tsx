@@ -378,7 +378,7 @@ export const Playback = ({
 								variant='light'
 								styles={{ label: { overflow: 'visible' } }}
 							>
-								{fileTypeFromMime(selectedRendition.mimeType)}
+								{selectedRendition.codec ?? fileTypeFromMime(selectedRendition.mimeType)}
 							</Badge>
 							<Text
 								size='lg'

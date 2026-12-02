@@ -20,6 +20,7 @@ mod api;
 mod config;
 mod db;
 mod error;
+mod jobs;
 mod static_files;
 
 fn main() -> color_eyre::Result<()> {
@@ -71,6 +72,8 @@ async fn server(config: Config) -> color_eyre::Result<()> {
     User::try_insert_new(&config.init_username, &config.init_password, true, &sqlite).await?;
 
     let base_path = config.domain.path().trim_end_matches("/");
+
+    jobs::start(sqlite.clone(), config.clone()).await?;
 
     let api_router = api_router(config.clone(), sqlite)?;
 

@@ -2,6 +2,7 @@ pub mod add_song;
 mod auth;
 mod crud;
 pub mod audio;
+mod jobs;
 
 use std::{
     ops::{Bound, RangeBounds},
@@ -50,6 +51,9 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/albums/populate-covers", get(audio::try_populate_album_covers))
         .route("/assets", get(crud::get_assets))
         .route("/assets/{id}", get(get_asset))
+        .route("/jobs", get(jobs::status))
+        .route("/jobs/backfill", post(jobs::backfill))
+        .route("/jobs/retry-failed", post(jobs::retry_failed))
         .route("/users", get(crud::get_users).post(crud::create_user))
         .with_state(state);
 

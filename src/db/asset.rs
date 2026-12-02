@@ -7,6 +7,7 @@ use axum::body::Bytes;
 use opendal::Operator;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sqlx::{Pool, prelude::*};
 use tokio::sync::RwLock;
 
@@ -74,12 +75,14 @@ impl Asset {
     ) -> Result<Self, Error> {
         let operator = backend.operator().await?;
         let size = data.len() as i64;
+        let sha256 = format!("{:x}", Sha256::digest(&data));
         // Insert first to get the id the path is built from
         let id = sqlx::query!(
-            "INSERT INTO assets (storage_backend_name, path, mime_type, size) VALUES ($1, '', $2, $3)",
+            "INSERT INTO assets (storage_backend_name, path, mime_type, size, upload_sha256) VALUES ($1, '', $2, $3, $4)",
             backend.name,
             mime_type,
-            size
+            size,
+            sha256
         )
         .execute(executor)
         .await

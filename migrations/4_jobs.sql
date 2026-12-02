@@ -1,0 +1,19 @@
+CREATE TABLE jobs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+	kind TEXT NOT NULL,
+	dedupe_key TEXT,
+	status TEXT NOT NULL DEFAULT 'pending',
+	payload TEXT NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	error TEXT,
+	run_after DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX jobs_pending_dedupe ON jobs(dedupe_key) WHERE status = 'pending';
+CREATE INDEX jobs_ready ON jobs(status, run_after);
+
+CREATE TRIGGER update_jobs AFTER UPDATE ON jobs FOR EACH ROW
+BEGIN
+	UPDATE jobs SET updated_at = CURRENT_TIMESTAMP WHERE id = OLD.id;
+END;

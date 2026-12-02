@@ -29,6 +29,7 @@ pub struct Rendition {
     pub asset_id: i64,
     pub kind: String,
     pub mime_type: String,
+    pub codec: Option<String>,
     pub bitrate_kbps: Option<i64>,
 }
 
@@ -65,13 +66,15 @@ impl Track {
         track_id: i64,
         asset_id: i64,
         kind: &str,
+        bitrate_kbps: Option<i64>,
         conn: &mut super::Conn,
     ) -> Result<(), Error> {
         sqlx::query!(
-            "INSERT INTO renditions (track_id, asset_id, kind) VALUES ($1, $2, $3)",
+            "INSERT INTO renditions (track_id, asset_id, kind, bitrate_kbps) VALUES ($1, $2, $3, $4)",
             track_id,
             asset_id,
-            kind
+            kind,
+            bitrate_kbps
         )
         .execute(conn)
         .await
@@ -106,7 +109,7 @@ impl Track {
         sqlx::query_as!(
             Rendition,
             r#"
-            SELECT r.asset_id, r.kind, a.mime_type, r.bitrate_kbps
+            SELECT r.asset_id, r.kind, a.mime_type, a.codec, r.bitrate_kbps
             FROM renditions r JOIN assets a ON a.id = r.asset_id
             WHERE r.track_id = $1
             "#,

@@ -50,6 +50,7 @@ WORKDIR /
 # Install only required dependencies, avoid recommends, and clean cache
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    opus-tools \
     python3 \
     python3-mutagen \
     ca-certificates \

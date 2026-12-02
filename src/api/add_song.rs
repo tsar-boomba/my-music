@@ -12,6 +12,7 @@ use crate::{
     ApiError,
     api::audio::{InitSongInfo, YtInitSongInfo, get_metadata, store_album_cover},
     db::{self, Album, Artist, Asset, StorageBackend, Track, User, track},
+    jobs::{Job, media},
 };
 
 use super::{
@@ -222,7 +223,7 @@ async fn add_song(
     };
 
     let track_id = Track::insert(&final_meta.title, album_id, &mut tx).await?;
-    Track::add_rendition(track_id, asset.id, track::ORIGINAL, &mut tx).await?;
+    Track::add_rendition(track_id, asset.id, track::ORIGINAL, None, &mut tx).await?;
 
     if !final_meta.artists.is_empty() {
         let mut artist_ids = Vec::with_capacity(final_meta.artists.len());
@@ -240,6 +241,8 @@ async fn add_song(
     tx.commit()
         .await
         .map_err(|e| db::Error::Transaction("tracks", e))?;
+
+    Job::Probe { asset_id: asset.id }.enqueue(&state.sqlite).await?;
 
     if let (Some(album_id), Some(album_cover)) = (album_id, album_cover)
         && let Err(err) = store_album_cover(&backend, album_id, album_cover, &state.sqlite).await
@@ -268,6 +271,7 @@ fn default_storage_backend_name() -> Arc<str> {
 async fn yt_dlp_song(info: &YtInitSongInfo, cookies_path: &str) -> Result<(Bytes, Arc<str>), ApiError> {
     tracing::debug!("using yt-dlp for {info:?}");
     tokio::fs::remove_file("/tmp/tmp.opus").await.ok();
+    tokio::fs::remove_file("/tmp/tmp.m4a").await.ok();
     let has_cookies_file = tokio::fs::try_exists(cookies_path).await?;
     let mut command = tokio::process::Command::new("yt-dlp");
     command.args([
@@ -302,7 +306,11 @@ async fn yt_dlp_song(info: &YtInitSongInfo, cookies_path: &str) -> Result<(Bytes
         return Err(ApiError::InvalidWSMessage);
     }
 
-    let data = tokio::fs::read("/tmp/tmp.opus").await?;
+    // No ogg in the library
+    media::remux_opus_to_mp4("/tmp/tmp.opus".as_ref(), "/tmp/tmp.m4a".as_ref())
+        .await
+        .map_err(|err| std::io::Error::other(format!("{err:?}")))?;
+    let data = tokio::fs::read("/tmp/tmp.m4a").await?;
 
-    Ok((Bytes::from(data), Arc::from("audio/ogg")))
+    Ok((Bytes::from(data), Arc::from("audio/mp4")))
 }

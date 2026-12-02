@@ -48,12 +48,55 @@ pub struct Config {
 
     #[serde(default = "default_yt_dlp_cookies_path")]
     pub yt_dlp_cookies_path: Arc<str>,
+
+    #[serde(default)]
+    pub transcode: TranscodeConfig,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TranscodeConfig {
+    /// 6-510, 192 should be transparent to pretty much anyone
+    #[serde(default = "default_opus_bitrate_kbps")]
+    pub opus_bitrate_kbps: u32,
+
+    /// Max transcodes running at once
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+}
+
+impl Default for TranscodeConfig {
+    fn default() -> Self {
+        Self {
+            opus_bitrate_kbps: default_opus_bitrate_kbps(),
+            max_concurrent: default_max_concurrent(),
+        }
+    }
 }
 
 impl Config {
     pub fn from_json(json: &str) -> color_eyre::Result<Self> {
-        Ok(serde_json::from_str(json)?)
+        let config: Self = serde_json::from_str(json)?;
+        let kbps = config.transcode.opus_bitrate_kbps;
+        if !(6..=510).contains(&kbps) {
+            color_eyre::eyre::bail!("transcode.opus_bitrate_kbps must be 6-510, got {kbps}");
+        }
+        if config.transcode.max_concurrent == 0 {
+            color_eyre::eyre::bail!("transcode.max_concurrent must be at least 1");
+        }
+        Ok(config)
     }
+
+    pub fn work_dir(&self) -> PathBuf {
+        self.data_dir.join("work")
+    }
+}
+
+fn default_opus_bitrate_kbps() -> u32 {
+    192
+}
+
+fn default_max_concurrent() -> usize {
+    2
 }
 
 fn dev_domain() -> Uri {
