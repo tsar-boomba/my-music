@@ -4,6 +4,7 @@ mod edit;
 pub mod audio;
 mod jobs;
 mod playlists;
+mod settings;
 mod uploads;
 
 use std::{
@@ -70,6 +71,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/tags/{id}", patch(edit::patch_tag).delete(edit::delete_tag))
         .route("/assets", get(crud::get_assets))
         .route("/assets/{id}", get(get_asset))
+        .route("/settings", get(settings::get).put(settings::put))
         .route("/jobs", get(jobs::status))
         .route("/jobs/backfill", post(jobs::backfill))
         .route("/jobs/retry-failed", post(jobs::retry_failed))

@@ -20,10 +20,11 @@ use opendal::Operator;
 use rustc_hash::FxHashMap;
 use sqlx::{Pool, Sqlite};
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    config::Config,
     db::{Asset, StorageBackend, Track, track::pick_rendition},
+    settings::{self, RadioSettings},
 };
 
 /// How often to look for new or removed tags and playlists
@@ -40,9 +41,16 @@ const RADIO_THREADS: usize = 2;
 static OPERATORS: LazyLock<tokio::sync::Mutex<FxHashMap<String, Operator>>> =
     LazyLock::new(Default::default);
 
-/// Station path for a playlist, `None` without radio or a usable name
-pub fn playlist_path(config: &Config, username: &str, name: &str) -> Option<String> {
-    let radio = config.radio.as_ref()?;
+/// Station path for a playlist, `None` with radio off or no usable name
+pub fn playlist_path(username: &str, name: &str) -> Option<String> {
+    let settings = settings::get();
+    if !settings.radio.enabled {
+        return None;
+    }
+    station_path(&settings.radio, username, name)
+}
+
+fn station_path(radio: &RadioSettings, username: &str, name: &str) -> Option<String> {
     Some(format!(
         "{}/playlists/{}/{}",
         radio.path,
@@ -51,10 +59,7 @@ pub fn playlist_path(config: &Config, username: &str, name: &str) -> Option<Stri
     ))
 }
 
-pub fn spawn(config: Arc<Config>, pool: Pool<Sqlite>) {
-    let Some(relay) = config.radio.as_ref().map(|r| r.relay.clone()) else {
-        return;
-    };
+pub fn spawn(pool: Pool<Sqlite>) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(RADIO_THREADS)
         .thread_name("radio")
@@ -67,13 +72,43 @@ pub fn spawn(config: Arc<Config>, pool: Pool<Sqlite>) {
             return;
         }
     };
-    std::thread::spawn(move || {
-        runtime.block_on(async move {
-            let origin = moq_tokio::origin::spawn();
-            tokio::spawn(session(origin.clone(), relay));
-            publish(origin, config, pool).await;
-        })
-    });
+    std::thread::spawn(move || runtime.block_on(supervise(pool)));
+}
+
+/// Runs the radio while it's on, starting over when its settings change
+async fn supervise(pool: Pool<Sqlite>) {
+    let mut changes = settings::subscribe();
+    loop {
+        let radio = changes.borrow_and_update().radio.clone();
+        // Dropping these stops the stations and the relay connection
+        let _running = match (radio.enabled, radio.relay.parse::<url::Url>()) {
+            (false, _) => None,
+            (true, Err(err)) => {
+                tracing::error!("radio relay {:?} isn't a url: {err}", radio.relay);
+                None
+            }
+            (true, Ok(relay)) => {
+                let origin = moq_tokio::origin::spawn();
+                Some((
+                    AbortOnDropHandle::new(tokio::spawn(session(origin.clone(), relay))),
+                    AbortOnDropHandle::new(tokio::spawn(publish(
+                        origin,
+                        radio.clone(),
+                        pool.clone(),
+                    ))),
+                ))
+            }
+        };
+        loop {
+            if changes.changed().await.is_err() {
+                return;
+            }
+            if changes.borrow_and_update().radio != radio {
+                tracing::info!("radio settings changed, restarting");
+                break;
+            }
+        }
+    }
 }
 
 async fn operator(name: &str, pool: &Pool<Sqlite>) -> moq_radio::eyre::Result<Operator> {
@@ -109,9 +144,9 @@ async fn session(origin: moq_net::origin::Producer, relay: url::Url) {
 }
 
 /// Runs the publisher, restarting it when the stations change
-async fn publish(origin: moq_net::origin::Producer, config: Arc<Config>, pool: Pool<Sqlite>) {
+async fn publish(origin: moq_net::origin::Producer, radio: RadioSettings, pool: Pool<Sqlite>) {
     loop {
-        let sources = match load_sources(&config, &pool).await {
+        let sources = match load_sources(&radio, &pool).await {
             Ok(sources) => sources,
             Err(err) => {
                 tracing::error!("couldn't load radio stations: {err:?}");
@@ -135,7 +170,7 @@ async fn publish(origin: moq_net::origin::Producer, config: Arc<Config>, pool: P
                 voice: None,
             },
         );
-        let mut running = tokio::spawn(publisher.run());
+        let mut running = AbortOnDropHandle::new(tokio::spawn(publisher.run()));
 
         loop {
             tokio::select! {
@@ -145,7 +180,7 @@ async fn publish(origin: moq_net::origin::Producer, config: Arc<Config>, pool: P
                     break;
                 }
                 _ = tokio::time::sleep(REFRESH) => {
-                    match load_sources(&config, &pool).await {
+                    match load_sources(&radio, &pool).await {
                         Ok(now) if now != sources => {
                             tracing::info!("radio stations changed, restarting");
                             running.abort();
@@ -175,8 +210,7 @@ struct Source {
 }
 
 /// The top station first, then tags and radio playlists that have songs
-async fn load_sources(config: &Config, pool: &Pool<Sqlite>) -> sqlx::Result<Vec<Source>> {
-    let radio = config.radio.as_ref().unwrap();
+async fn load_sources(radio: &RadioSettings, pool: &Pool<Sqlite>) -> sqlx::Result<Vec<Source>> {
     let mut sources = vec![Source {
         path: radio.path.clone(),
         name: radio.name.clone(),
@@ -212,7 +246,7 @@ async fn load_sources(config: &Config, pool: &Pool<Sqlite>) -> sqlx::Result<Vec<
     .fetch_all(pool)
     .await?;
     for playlist in playlists {
-        if let Some(path) = playlist_path(config, &playlist.username, &playlist.name) {
+        if let Some(path) = station_path(radio, &playlist.username, &playlist.name) {
             push(
                 path,
                 playlist.name,

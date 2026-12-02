@@ -5,12 +5,19 @@ mod file_tags;
 mod handlers;
 pub mod media;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use color_eyre::eyre::Result;
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, Pool, Sqlite};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 use crate::{config::Config, db};
 
@@ -152,12 +159,8 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
 
     backfill(&ctx).await?;
 
-    tokio::spawn(run_lane(ctx.clone(), false, GENERAL_CONCURRENCY));
-    tokio::spawn(run_lane(
-        ctx.clone(),
-        true,
-        ctx.config.transcode.max_concurrent,
-    ));
+    tokio::spawn(run_lane(ctx.clone(), false));
+    tokio::spawn(run_lane(ctx.clone(), true));
     Ok(())
 }
 
@@ -208,7 +211,7 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
         .await?;
     }
 
-    let kbps = i64::from(ctx.config.transcode.opus_bitrate_kbps);
+    let kbps = i64::from(crate::settings::get().transcode.opus_bitrate_kbps);
     let needs_opus = sqlx::query!(
         r#"
         SELECT r.track_id, a.codec AS "codec!"
@@ -272,33 +275,47 @@ pub async fn retry_failed(pool: &Pool<Sqlite>) -> Result<(), db::Error> {
     Ok(())
 }
 
-async fn run_lane(ctx: Ctx, transcode: bool, concurrency: usize) {
-    let permits = Arc::new(Semaphore::new(concurrency));
+async fn run_lane(ctx: Ctx, transcode: bool) {
     let ready = if transcode {
         &TRANSCODE_READY
     } else {
         &GENERAL_READY
     };
+    let running = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(Notify::new());
 
     loop {
-        let permit = permits.clone().acquire_owned().await.unwrap();
+        // Checked every time so a new transcode limit applies right away
+        let limit = if transcode {
+            crate::settings::get().transcode.max_concurrent
+        } else {
+            GENERAL_CONCURRENCY
+        };
+        if running.load(Ordering::Acquire) >= limit {
+            tokio::select! {
+                _ = finished.notified() => {}
+                _ = tokio::time::sleep(IDLE_POLL) => {}
+            }
+            continue;
+        }
         match claim(&ctx.pool, transcode).await {
             Ok(Some(claimed)) => {
                 let ctx = ctx.clone();
+                let (running, finished) = (running.clone(), finished.clone());
+                running.fetch_add(1, Ordering::AcqRel);
                 tokio::spawn(async move {
                     run_job(&ctx, claimed).await;
-                    drop(permit);
+                    running.fetch_sub(1, Ordering::AcqRel);
+                    finished.notify_one();
                 });
             }
             Ok(None) => {
-                drop(permit);
                 tokio::select! {
                     _ = ready.notified() => {}
                     _ = tokio::time::sleep(IDLE_POLL) => {}
                 }
             }
             Err(err) => {
-                drop(permit);
                 tracing::error!("error claiming job: {err:?}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }

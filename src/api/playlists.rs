@@ -347,7 +347,7 @@ async fn load(username: &str, id: Option<i64>, state: &State) -> Result<Vec<Play
     Ok(rows
         .into_iter()
         .map(|r| Playlist {
-            radio_path: crate::radio::playlist_path(&state.config, username, &r.name),
+            radio_path: crate::radio::playlist_path(username, &r.name),
             track_ids: tracks.remove(&r.id).unwrap_or_default(),
             id: r.id,
             name: r.name,

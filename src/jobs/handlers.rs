@@ -199,7 +199,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
     let Some(original) = Track::original_asset(track_id, &ctx.pool).await? else {
         return Ok(format!("skipped, track {track_id} has no original"));
     };
-    let kbps = ctx.config.transcode.opus_bitrate_kbps;
+    let kbps = crate::settings::get().transcode.opus_bitrate_kbps;
     let renditions = Track::renditions(track_id, &ctx.pool).await?;
     if renditions
         .iter()
@@ -299,7 +299,7 @@ async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String>
 
     let mut written = Vec::new();
     for rendition in Track::renditions(track_id, &ctx.pool).await? {
-        if rendition.kind == ORIGINAL && !ctx.config.write_tags_to_originals {
+        if rendition.kind == ORIGINAL && !crate::settings::get().write_tags_to_originals {
             continue;
         }
         let Some(asset) = Asset::get_by_id(rendition.asset_id, &ctx.pool).await? else {

@@ -49,14 +49,15 @@ pub struct Config {
     #[serde(default = "default_yt_dlp_cookies_path")]
     pub yt_dlp_cookies_path: Arc<str>,
 
+    /// Only seeds the settings on first start, they're changed in the ui after
     #[serde(default)]
     pub transcode: TranscodeConfig,
 
-    /// Rewrite tags in originals too, not just transcodes
+    /// Only seeds the settings on first start
     #[serde(default = "default_true")]
     pub write_tags_to_originals: bool,
 
-    /// Broadcast the library as moq-radio stations, off when unset
+    /// Only seeds the settings on first start
     #[serde(default = "default_radio_config")]
     pub radio: Option<RadioConfig>,
 }

@@ -6,6 +6,7 @@ import { useAuth } from '../utils/useAuth';
 import { Users } from '../components/Settings/Users';
 import { Jobs } from '../components/Settings/Jobs';
 import { Playback } from '../components/Settings/Playback';
+import { Server } from '../components/Settings/Server';
 
 export const Settings = () => {
 	const {} = useAuth({ admin: true });
@@ -21,6 +22,7 @@ export const Settings = () => {
 			<Tabs.Tab value='tags' onClick={() => setTab('tags')}>Tags</Tabs.Tab>
 			<Tabs.Tab value='jobs' onClick={() => setTab('jobs')}>Jobs</Tabs.Tab>
 			<Tabs.Tab value='playback' onClick={() => setTab('playback')}>Playback</Tabs.Tab>
+			<Tabs.Tab value='server' onClick={() => setTab('server')}>Server</Tabs.Tab>
 		</Tabs.List>
 
 		<Tabs.Panel value='users'>
@@ -41,6 +43,10 @@ export const Settings = () => {
 
 		<Tabs.Panel value='playback'>
 			<Playback />
+		</Tabs.Panel>
+
+		<Tabs.Panel value='server'>
+			{tab === 'server' && <Server />}
 		</Tabs.Panel>
 	</Tabs>;
 };
