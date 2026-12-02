@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import useSWR, { mutate } from 'swr';
 import { apiFetcher, apiSend } from '../../api';
 import { ServerSettings } from '../../types/ServerSettings';
+import { YouTube } from './YouTube';
 
 export const Server = () => {
 	const { data, error } = useSWR<ServerSettings>('/settings', apiFetcher);
@@ -107,6 +108,8 @@ export const Server = () => {
 					{saveError}
 				</Text>
 			)}
+
+			<YouTube />
 		</Stack>
 	);
 };

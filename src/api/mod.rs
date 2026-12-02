@@ -5,6 +5,7 @@ pub mod audio;
 mod jobs;
 mod playlists;
 mod settings;
+mod yt_dlp;
 mod uploads;
 
 use std::{
@@ -72,6 +73,9 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/assets", get(crud::get_assets))
         .route("/assets/{id}", get(get_asset))
         .route("/settings", get(settings::get).put(settings::put))
+        .route("/yt-dlp", get(yt_dlp::status))
+        .route("/yt-dlp/update", post(yt_dlp::update))
+        .route("/yt-dlp/cookies", put(yt_dlp::set_cookies).delete(yt_dlp::remove_cookies))
         .route("/jobs", get(jobs::status))
         .route("/jobs/backfill", post(jobs::backfill))
         .route("/jobs/retry-failed", post(jobs::retry_failed))

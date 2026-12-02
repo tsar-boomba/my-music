@@ -8,10 +8,12 @@ import {
 	Loader,
 	NumberInput,
 	Progress,
+	SegmentedControl,
 	Select,
 	Stack,
 	Stepper,
 	Text,
+	Textarea,
 	TextInput,
 } from '@mantine/core';
 import { TbUpload, TbX, TbMusic } from 'react-icons/tb';
@@ -22,7 +24,7 @@ import {
 } from '@mantine/dropzone';
 import { useAuth } from '../../utils/useAuth';
 import { Dispatch, SetStateAction, useState } from 'react';
-import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames, UploadProgress } from './uploadMusic';
+import { parseYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames, UploadProgress } from './uploadMusic';
 import { CommitProgress } from '../../types/CommitProgress';
 import { TagNamesInput } from '../TagInputs';
 import { mutate } from 'swr';
@@ -104,6 +106,13 @@ export const AddSongModal = () => {
 	const { user } = useAuth({ admin: true });
 	const [files, setFiles] = useState<FileWithPath[]>([]);
 	const [ytUrl, setYtUrl] = useState<string>('');
+	// Links with a video and a playlist that should be just the video
+	const [justVideo, setJustVideo] = useState<Set<string>>(new Set());
+	const links = ytUrl
+		.split('\n')
+		.map((line) => line.trim())
+		.filter(Boolean)
+		.map((text) => ({ text, ...parseYouTubeUrl(text) }));
 	const [session, setSession] = useState<UploadSession | null>(null);
 	const [drafts, setDrafts] = useState<Draft[]>([]);
 	/** Album group -> image file id, unset uses the songs' art */
@@ -126,11 +135,14 @@ export const AddSongModal = () => {
 	}
 
 	const upload = async () => {
-		const ytUrls = ytUrl ? [cleanYouTubeUrl(ytUrl)].filter(Boolean) : [];
-		if (ytUrl && !ytUrls.length) {
-			setError('Invalid YouTube URL');
+		const bad = links.find((link) => !link.video && !link.playlist);
+		if (bad) {
+			setError(`Not a YouTube link: ${bad.text}`);
 			return;
 		}
+		const ytUrls = links.map((link) =>
+			link.video && (!link.playlist || justVideo.has(link.text)) ? link.video : link.playlist!,
+		);
 		setError('');
 		setLoading(true);
 		try {
@@ -150,7 +162,7 @@ export const AddSongModal = () => {
 			setActive(1);
 		} catch (e) {
 			console.error(e);
-			setError(String(e));
+			setError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setLoading(false);
 			setUploadProgress(null);
@@ -196,7 +208,7 @@ export const AddSongModal = () => {
 			closeAllModals();
 		} catch (e) {
 			console.error(e);
-			setError(String(e));
+			setError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setLoading(false);
 			setCommitProgress(null);
@@ -240,13 +252,42 @@ export const AddSongModal = () => {
 							})}
 						</List>
 					)}
-					<TextInput
+					<Textarea
 						w='100%'
-						label='YouTube URL'
+						label='YouTube links'
+						description='One per line, videos or playlists. A playlist becomes an album'
+						autosize
+						minRows={1}
 						value={ytUrl}
 						disabled={loading}
 						onChange={(e) => setYtUrl(e.target.value)}
 					/>
+					{links
+						.filter((link) => link.video && link.playlist)
+						.map((link) => (
+							<Group key={link.text} w='100%' justify='space-between' wrap='nowrap'>
+								<Text size='sm' truncate>
+									{link.text}
+								</Text>
+								<SegmentedControl
+									size='xs'
+									disabled={loading}
+									data={[
+										{ value: 'playlist', label: 'Whole playlist' },
+										{ value: 'video', label: 'Just this video' },
+									]}
+									value={justVideo.has(link.text) ? 'video' : 'playlist'}
+									onChange={(v) =>
+										setJustVideo((prev) => {
+											const next = new Set(prev);
+											if (v === 'video') next.add(link.text);
+											else next.delete(link.text);
+											return next;
+										})
+									}
+								/>
+							</Group>
+						))}
 					{uploadProgress && (
 						<ProgressBar
 							label={
@@ -258,7 +299,7 @@ export const AddSongModal = () => {
 						/>
 					)}
 					{error && <Text c='red'>{error}</Text>}
-					<Button disabled={!files.length && !ytUrl} loading={loading} onClick={upload}>
+					<Button disabled={!files.length && !ytUrl.trim()} loading={loading} onClick={upload}>
 						Begin Upload
 					</Button>
 				</Stack>

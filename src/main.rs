@@ -23,6 +23,7 @@ mod error;
 mod jobs;
 mod radio;
 mod settings;
+mod yt_dlp;
 mod static_files;
 
 fn main() -> color_eyre::Result<()> {

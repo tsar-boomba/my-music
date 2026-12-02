@@ -1,6 +1,7 @@
 //! Upload sessions: files stream to staging, get reviewed, then commit as tracks
 
 use std::{
+    ffi::OsString,
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex as StdMutex,
@@ -29,6 +30,7 @@ use crate::{
     config::Config,
     db::{self, Album, Artist, Asset, StorageBackend, Track, asset::sha256_hex, track},
     jobs::{self, Job, media},
+    yt_dlp,
 };
 
 use super::{State, audio::get_metadata, auth::authenticate_admin};
@@ -46,7 +48,8 @@ const IMAGE_MIME_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
 const DEFAULT_BACKEND: &str = "init";
 const SESSION_TTL: &str = "-24 hours";
 
-/// yt-dlp gets rate limited, one at a time
+/// One at a time: YouTube's ~5s wait per video spaces them out like yt-dlp
+/// recommends, faster risks rate limits and the cookies' account
 static YT_DOWNLOADS: Semaphore = Semaphore::const_new(1);
 
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -169,6 +172,27 @@ pub async fn create(
     }
     tokio::fs::create_dir_all(state.config.staging_dir()).await?;
 
+    // Playlists are listed first so a bad link fails before anything starts
+    let mut downloads = Vec::new();
+    for raw in &new.yt_urls {
+        let url = yt_dlp::check_url(raw).map_err(ApiError::BadRequest)?;
+        let Some(list) = yt_dlp::playlist_url(&url) else {
+            downloads.push((url.to_string(), None));
+            continue;
+        };
+        let playlist = yt_dlp::playlist(&state.config, &list)
+            .await
+            .map_err(ApiError::BadRequest)?;
+        for (i, video) in playlist.videos.iter().enumerate() {
+            let album = Arc::new(FromPlaylist {
+                title: playlist.title.clone(),
+                artist: playlist.artist.clone(),
+                track_no: i as i64 + 1,
+            });
+            downloads.push((video.clone(), Some(album)));
+        }
+    }
+
     let session_id = sqlx::query!("INSERT INTO upload_sessions DEFAULT VALUES")
         .execute(&state.sqlite)
         .await
@@ -211,7 +235,7 @@ pub async fn create(
         .map_err(|e| db::Error::Insert("upload_files", e))?;
     }
 
-    for url in new.yt_urls {
+    for (url, album) in downloads {
         let file_id = sqlx::query!(
             "INSERT INTO upload_files (session_id, name, yt_url, status) VALUES ($1, $2, $2, 'downloading')",
             session_id,
@@ -224,7 +248,7 @@ pub async fn create(
 
         let state = state.clone();
         tokio::spawn(async move {
-            let res = yt_download(&state, file_id, &url).await;
+            let res = yt_download(&state, file_id, &url, album.as_deref()).await;
             finish_file(&state, file_id, res).await;
         });
     }
@@ -970,14 +994,25 @@ async fn parse_staged(
     })
 }
 
+/// A video downloaded as part of a playlist, which becomes its album
+struct FromPlaylist {
+    title: String,
+    artist: Option<String>,
+    track_no: i64,
+}
+
 /// Downloads into staging, remuxed to mp4 since there's no ogg in the library
-async fn yt_download(state: &State, file_id: i64, url: &str) -> Result<FileOutcome, ApiError> {
+async fn yt_download(
+    state: &State,
+    file_id: i64,
+    url: &str,
+    album: Option<&FromPlaylist>,
+) -> Result<FileOutcome, ApiError> {
     let _permit = YT_DOWNLOADS.acquire().await.unwrap();
     let staging = state.config.staging_dir();
     let opus = staging.join(format!("{file_id}.yt.opus"));
 
-    let mut command = tokio::process::Command::new("yt-dlp");
-    command.args([
+    let mut args: Vec<OsString> = [
         "-x",
         "--audio-format",
         "opus",
@@ -989,19 +1024,14 @@ async fn yt_download(state: &State, file_id: i64, url: &str) -> Result<FileOutco
         "0.75",
         "--no-playlist",
         "-o",
-    ]);
-    command.arg(&opus);
-    let cookies = &*state.config.yt_dlp_cookies_path;
-    if tokio::fs::try_exists(cookies).await? {
-        command.args(["--cookies", cookies]);
-    }
-    let output = command.arg(url).kill_on_drop(true).output().await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::error!("yt-dlp failed for {url}: {stderr}");
-        let last = stderr.lines().last().unwrap_or("yt-dlp failed").to_string();
-        return Err(ApiError::BadRequest(last));
-    }
+    ]
+    .map(OsString::from)
+    .into();
+    args.push(opus.clone().into());
+    args.push(url.into());
+    yt_dlp::run(&state.config, &args)
+        .await
+        .map_err(ApiError::BadRequest)?;
 
     let path = staging_path(&state.config, file_id);
     let remuxed = media::remux_opus_to_mp4(&opus, &path).await;
@@ -1025,7 +1055,16 @@ async fn yt_download(state: &State, file_id: i64, url: &str) -> Result<FileOutco
         return Ok(FileOutcome::Duplicate(track_id));
     }
 
-    let meta = parse_staged(state, file_id, url, "audio/mp4").await?;
+    let mut meta = parse_staged(state, file_id, url, "audio/mp4").await?;
+    if let Some(album) = album {
+        // The playlist is the album, in its order
+        meta.album = Some(album.title.clone());
+        meta.track_no = Some(album.track_no);
+        meta.disc_no = None;
+        if meta.album_artists.is_empty() {
+            meta.album_artists.extend(album.artist.clone());
+        }
+    }
     // Use the video title over the url
     sqlx::query!(
         "UPDATE upload_files SET name = $1 WHERE id = $2",

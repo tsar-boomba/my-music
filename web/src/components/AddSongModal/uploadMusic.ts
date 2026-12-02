@@ -10,21 +10,27 @@ import { CommitProgress } from '../../types/CommitProgress';
 const PARALLEL_UPLOADS = 4;
 const COMMIT_POLL_MS = 500;
 
-export const cleanYouTubeUrl = (urlString: string): string => {
+export type YouTubeLink = { video?: string; playlist?: string };
+
+/** The video and playlist a link points to, without the extras. Neither if it isn't YouTube */
+export const parseYouTubeUrl = (urlString: string): YouTubeLink => {
 	try {
 		const normalized = /^https?:\/\//i.test(urlString) ? urlString : `https://${urlString}`;
 		const url = new URL(normalized);
+		if (!/(^|\.)(youtube\.com|youtu\.be)$/.test(url.hostname)) return {};
+		const host = url.hostname === 'music.youtube.com' ? url.hostname : 'www.youtube.com';
+		if (url.pathname.startsWith('/browse/')) return { playlist: `https://${host}${url.pathname}` };
 
-		let videoId = url.searchParams.get('v');
-		if (!videoId && url.hostname.endsWith('youtu.be')) {
-			videoId = url.pathname.slice(1); // youtu.be/<id>
-		}
-		if (!videoId) return '';
-
-		return `https://www.youtube.com/watch?v=${videoId}`;
+		// Mixes (RD...) are endless radio queues, not playlists
+		const list = url.searchParams.get('list');
+		const playlist = list && !list.startsWith('RD') ? `https://${host}/playlist?list=${list}` : undefined;
+		const videoId =
+			url.searchParams.get('v') || (url.hostname.endsWith('youtu.be') ? url.pathname.slice(1) : null);
+		const video = videoId ? `https://www.youtube.com/watch?v=${videoId}` : undefined;
+		return { video, playlist };
 	} catch (error) {
 		console.error('yt url parse error:', error);
-		return '';
+		return {};
 	}
 };
 
