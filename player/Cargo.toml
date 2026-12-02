@@ -22,3 +22,14 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "io-std", "io-util"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# Now Playing and media keys
+[target.'cfg(target_vendor = "apple")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-media-player = { version = "0.3.2", features = ["block2"] }
+dispatch2 = "0.3.1"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-avf-audio = "0.3.2"

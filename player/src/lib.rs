@@ -2,6 +2,7 @@
 //! the web player, so the ui doesn't care which one it talks to
 
 mod engine;
+mod media;
 mod output;
 pub mod queue;
 mod source;
@@ -26,7 +27,15 @@ impl Player {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (events, _) = broadcast::channel(32);
-        let engine = engine::Engine::new(client, base, commands_rx, snapshots_tx, events.clone());
+        let media = media::controls(commands.downgrade());
+        let engine = engine::Engine::new(
+            client,
+            base,
+            commands_rx,
+            snapshots_tx,
+            events.clone(),
+            media,
+        );
         tokio::spawn(engine.run());
         Self {
             commands,

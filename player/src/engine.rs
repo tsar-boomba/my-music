@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
     demuxer::Demuxer,
@@ -24,6 +25,7 @@ use tokio::{
 };
 
 use crate::{
+    media::{MediaControls, NowPlaying},
     output::Output,
     queue::Queue,
     source::{AHEAD, PRELOAD_AHEAD, Store},
@@ -106,12 +108,35 @@ pub(crate) struct Engine {
     songs: Vec<Song>,
     /// The play preloads were picked for
     preloaded_for: Option<u32>,
+    media: Box<dyn MediaControls>,
+    /// What the OS was last told
+    shown: Option<Shown>,
+    artwork: Option<Artwork>,
+    artwork_tx: mpsc::UnboundedSender<(String, Bytes)>,
+    artwork_rx: mpsc::UnboundedReceiver<(String, Bytes)>,
+}
+
+struct Shown {
+    play_id: u32,
+    playing: bool,
+    duration: Option<f64>,
+    artwork: bool,
+    position: f64,
+    at: Instant,
+}
+
+/// The current song's cover, for the OS
+struct Artwork {
+    url: String,
+    bytes: Option<Bytes>,
+    _fetch: Task,
 }
 
 enum Wake {
     Command(PlayerCommand),
     Decoded(u64, Decoded),
     Finished,
+    Artwork(String, Bytes),
     Tick,
     Closed,
 }
@@ -123,8 +148,10 @@ impl Engine {
         commands: mpsc::UnboundedReceiver<PlayerCommand>,
         snapshots: watch::Sender<PlayerSnapshot>,
         events: broadcast::Sender<PlayerEvent>,
+        media: Box<dyn MediaControls>,
     ) -> Self {
         let (decoded_tx, decoded_rx) = mpsc::unbounded_channel();
+        let (artwork_tx, artwork_rx) = mpsc::unbounded_channel();
         Self {
             client,
             base,
@@ -141,6 +168,11 @@ impl Engine {
             started: Instant::now(),
             songs: Vec::new(),
             preloaded_for: None,
+            media,
+            shown: None,
+            artwork: None,
+            artwork_tx,
+            artwork_rx,
         }
     }
 
@@ -158,18 +190,25 @@ impl Engine {
                         None => std::future::pending().await,
                     }
                 } => Wake::Finished,
+                Some((url, bytes)) = self.artwork_rx.recv() => Wake::Artwork(url, bytes),
                 _ = tick.tick() => Wake::Tick,
             };
             match wake {
                 Wake::Command(command) => self.handle(command),
                 Wake::Decoded(generation, decoded) => self.on_decoded(generation, decoded),
                 Wake::Finished => self.on_finished(),
+                Wake::Artwork(url, bytes) => {
+                    if let Some(artwork) = self.artwork.as_mut().filter(|a| a.url == url) {
+                        artwork.bytes = Some(bytes);
+                    }
+                }
                 Wake::Tick => {}
                 Wake::Closed => break,
             }
             self.track_listening();
             self.preload();
             self.publish();
+            self.show();
         }
     }
 
@@ -551,6 +590,78 @@ impl Engine {
             *old = snapshot;
             changed
         });
+    }
+
+    /// Tells the OS what's playing when that changes, it keeps time itself
+    fn show(&mut self) {
+        let snapshot = self.snapshots.borrow().clone();
+        let Some(item) = snapshot.index.and_then(|i| self.queue.get(i)) else {
+            if self.shown.take().is_some() {
+                self.media.update(None);
+            }
+            return;
+        };
+        if self.artwork.as_ref().map(|a| &a.url) != item.artwork.as_ref() {
+            self.artwork = item.artwork.clone().and_then(|url| self.fetch_artwork(url));
+        }
+        let artwork = self.artwork.as_ref().and_then(|a| a.bytes.as_ref());
+        let playing = snapshot.status == PlayerStatus::Playing;
+        let same = self.shown.as_ref().is_some_and(|shown| {
+            let ran = if shown.playing {
+                shown.at.elapsed().as_secs_f64()
+            } else {
+                0.0
+            };
+            shown.play_id == snapshot.play_id
+                && shown.playing == playing
+                && shown.duration == snapshot.duration
+                && shown.artwork == artwork.is_some()
+                // Seeked
+                && (shown.position + ran - snapshot.position).abs() < 1.5
+        });
+        if same {
+            return;
+        }
+        self.media.update(Some(&NowPlaying {
+            item,
+            artwork,
+            duration: snapshot.duration,
+            position: snapshot.position,
+            playing,
+        }));
+        self.shown = Some(Shown {
+            play_id: snapshot.play_id,
+            playing,
+            duration: snapshot.duration,
+            artwork: artwork.is_some(),
+            position: snapshot.position,
+            at: Instant::now(),
+        });
+    }
+
+    fn fetch_artwork(&self, url: String) -> Option<Artwork> {
+        let full = self.base.join(&url).ok()?;
+        let (client, tx, key) = (self.client.clone(), self.artwork_tx.clone(), url.clone());
+        let fetch = tokio::spawn(async move {
+            let bytes = async {
+                client
+                    .get(full)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .bytes()
+                    .await
+            };
+            match bytes.await {
+                Ok(bytes) => drop(tx.send((key, bytes))),
+                Err(err) => tracing::debug!("artwork {key} failed: {err}"),
+            }
+        });
+        Some(Artwork {
+            url,
+            bytes: None,
+            _fetch: Task(fetch),
+        })
     }
 
     fn error(&self, message: String) {

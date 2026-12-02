@@ -22,6 +22,7 @@ struct Library {
 struct Track {
     id: i64,
     title: String,
+    cover_asset_id: Option<i64>,
     renditions: Vec<Rendition>,
 }
 
@@ -33,8 +34,25 @@ struct Rendition {
 const HELP: &str = "space/enter: play-pause  n: next  b: back  s <secs>: seek  v <0-1>: volume
 m: mute  l: loop song  r: shuffle  o: original  p: opus  q: quit";
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    // Media keys arrive on the main thread's run loop, like in an app
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || {
+            if let Err(err) = runtime.block_on(run()) {
+                eprintln!("{err}");
+            }
+            std::process::exit(0);
+        });
+        objc2_foundation::NSRunLoop::mainRunLoop().run();
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -84,7 +102,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             title: track.title.clone(),
             artist: String::new(),
             album: String::new(),
-            artwork: None,
+            artwork: track
+                .cover_asset_id
+                .map(|id| format!("/api/assets/{id}?size=700")),
             sources: Sources {
                 original: has(track, "original")
                     .then(|| format!("/api/tracks/{}/stream?prefer=original", track.id)),
