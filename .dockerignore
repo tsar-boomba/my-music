@@ -3,7 +3,8 @@ web/dist/
 web/.gitignore
 web/.prettierrc
 
-mobile
+app/gen/
+app/setup/
 
 target/
 my-music-data/
