@@ -127,13 +127,7 @@ async fn handle_ws(mut ws: WebSocket, state: State, _user: User) -> Result<(), A
         };
 
         // We parse metadata from song and send back to client
-        let parsed_meta = tokio::task::spawn_blocking({
-            let song_data = song_data.clone();
-            let song = song.clone();
-            move || get_metadata(song_data, &song)
-        })
-        .await
-        .unwrap()?;
+        let parsed_meta = get_metadata(song_data.clone(), &song).await?;
         tracing::debug!(
             "Parsed meta from song: {:?} from {:?} by {:?}. album_cover? {}",
             parsed_meta.title.as_deref().unwrap_or_default(),
