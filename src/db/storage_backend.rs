@@ -63,6 +63,11 @@ pub struct S3Config {
     pub region: Arc<str>,
 
     pub bucket: Arc<str>,
+
+    /// For S3 compatible services, AWS when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub endpoint: Option<Arc<str>>,
 }
 
 impl DBStorageBackend {
@@ -88,14 +93,17 @@ impl StorageBackendConfig {
                     "Creating S3 operator with access_key_id: {}",
                     s3_config.access_key_id
                 );
-                
 
-                opendal::services::S3::default()
+                let builder = opendal::services::S3::default()
                     .access_key_id(&s3_config.access_key_id)
                     .secret_access_key(&s3_config.secret_access_key)
                     .region(&s3_config.region)
                     .bucket(&s3_config.bucket)
-                    .disable_config_load()
+                    .disable_config_load();
+                match &s3_config.endpoint {
+                    Some(endpoint) => builder.endpoint(endpoint),
+                    None => builder,
+                }
             })
             .unwrap(),
         }

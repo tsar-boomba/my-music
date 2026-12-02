@@ -5,8 +5,10 @@ import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
 import { CommitTrack } from '../../types/CommitTrack';
 import { AlbumCoverChoice } from '../../types/AlbumCoverChoice';
+import { CommitProgress } from '../../types/CommitProgress';
 
-const PARALLEL_UPLOADS = 3;
+const PARALLEL_UPLOADS = 4;
+const COMMIT_POLL_MS = 500;
 
 export const cleanYouTubeUrl = (urlString: string): string => {
 	try {
@@ -33,21 +35,48 @@ const sha256 = async (file: File): Promise<string | undefined> => {
 	return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
 };
 
+export type UploadProgress = {
+	stage: 'hashing' | 'uploading';
+	loaded: number;
+	total: number;
+	/** Bytes sent per file id */
+	files: Record<number, number>;
+};
+
+/** fetch can't report upload progress */
+const putFile = (url: string, body: File, onProgress: (loaded: number) => void) =>
+	new Promise<{ ok: boolean; status: number; text: string }>((resolve, reject) => {
+		const xhr = new XMLHttpRequest();
+		xhr.open('PUT', url);
+		xhr.withCredentials = true;
+		xhr.upload.onprogress = (e) => onProgress(e.loaded);
+		xhr.onload = () =>
+			resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, text: xhr.responseText });
+		xhr.onerror = () => reject(new Error('network error'));
+		xhr.send(body);
+	});
+
 /** Stages files and yt urls, calling onUpdate as files finish */
 export const handleUpload = async (
 	files: FileWithPath[],
 	ytUrls: string[],
 	onUpdate: (session: UploadSession) => void,
+	onProgress: (progress: UploadProgress) => void = () => {},
 ): Promise<UploadSession> => {
+	// One at a time so a big album isn't all in memory at once
+	const total = files.reduce((sum, file) => sum + file.size, 0);
+	const hashes: (string | undefined)[] = [];
+	for (const file of files) {
+		hashes.push(await sha256(file));
+		onProgress({ stage: 'hashing', loaded: hashes.reduce((sum, _, i) => sum + files[i].size, 0), total, files: {} });
+	}
 	const body: NewUpload = {
-		files: await Promise.all(
-			files.map(async (file) => ({
-				name: file.name,
-				size: file.size,
-				mimeType: file.type,
-				sha256: await sha256(file),
-			})),
-		),
+		files: files.map((file, i) => ({
+			name: file.name,
+			size: file.size,
+			mimeType: file.type,
+			sha256: hashes[i],
+		})),
 		ytUrls,
 	};
 	let session = await apiSend<UploadSession>('/uploads', 'POST', body);
@@ -63,19 +92,31 @@ export const handleUpload = async (
 		.slice(0, files.length)
 		.map((file, i) => ({ file, data: files[i] }))
 		.filter(({ file }) => file.status === 'waiting');
+	const sent: Record<number, number> = {};
+	const uploadTotal = queue.reduce((sum, { data }) => sum + data.size, 0);
+	const report = () =>
+		onProgress({
+			stage: 'uploading',
+			loaded: Object.values(sent).reduce((sum, n) => sum + n, 0),
+			total: uploadTotal,
+			files: { ...sent },
+		});
+	report();
 	const worker = async () => {
 		for (let next = queue.shift(); next; next = queue.shift()) {
-			setFile({ ...next.file, status: 'uploading' });
+			const { file, data } = next;
+			setFile({ ...file, status: 'uploading' });
 			try {
-				const res = await fetch(apiUrl(`/uploads/${session.id}/files/${next.file.id}`), {
-					method: 'PUT',
-					credentials: 'include',
-					body: next.data,
+				const res = await putFile(apiUrl(`/uploads/${session.id}/files/${file.id}`), data, (loaded) => {
+					sent[file.id] = loaded;
+					report();
 				});
-				setFile(res.ok ? await res.json() : { ...next.file, status: 'error', error: await res.text() });
+				setFile(res.ok ? JSON.parse(res.text) : { ...file, status: 'error', error: res.text });
 			} catch (e) {
-				setFile({ ...next.file, status: 'error', error: String(e) });
+				setFile({ ...file, status: 'error', error: String(e) });
 			}
+			sent[file.id] = data.size;
+			report();
 		}
 	};
 	await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker));
@@ -89,8 +130,23 @@ export const handleUpload = async (
 	return session;
 };
 
-export const commitUpload = (sessionId: number, tracks: CommitTrack[], albumCovers: AlbumCoverChoice[]) =>
-	apiSend<number[]>(`/uploads/${sessionId}/commit`, 'POST', { tracks, albumCovers });
+/** Commit runs on the server, this polls it until it's done */
+export const commitUpload = async (
+	sessionId: number,
+	tracks: CommitTrack[],
+	albumCovers: AlbumCoverChoice[],
+	onProgress: (progress: CommitProgress) => void = () => {},
+): Promise<number[]> => {
+	let progress = await apiSend<CommitProgress>(`/uploads/${sessionId}/commit`, 'POST', { tracks, albumCovers });
+	onProgress(progress);
+	while (!progress.trackIds && !progress.error) {
+		await new Promise((resolve) => setTimeout(resolve, COMMIT_POLL_MS));
+		progress = await apiSend<CommitProgress>(`/uploads/${sessionId}/commit`, 'GET');
+		onProgress(progress);
+	}
+	if (progress.error) throw new Error(progress.error);
+	return progress.trackIds!;
+};
 
 export const discardUpload = (sessionId: number) => apiSend(`/uploads/${sessionId}`, 'DELETE');
 

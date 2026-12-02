@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -9,9 +10,14 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Pool, prelude::*};
-use tokio::sync::RwLock;
+use tokio::{io::AsyncReadExt, sync::RwLock};
 
 use super::{Error, StorageBackend};
+
+/// S3 multipart part size, it needs at least 5MiB
+const PART_SIZE: usize = 8 * 1024 * 1024;
+const PARTS_IN_FLIGHT: usize = 4;
+const READ_SIZE: usize = 1024 * 1024;
 
 /// A stored blob, audio or image
 #[derive(Debug, Clone, FromRow, Serialize, ts_rs::TS)]
@@ -106,6 +112,81 @@ impl Asset {
         Self::get_by_id(id, executor)
             .await?
             .ok_or_else(|| Error::InvalidRow("assets", format!("asset {id} vanished")))
+    }
+
+    /// Streams a local file into storage, in concurrent multipart chunks where the backend
+    /// has them
+    pub async fn store_file(
+        backend: &StorageBackend,
+        mime_type: &str,
+        file: &Path,
+        sha256: &str,
+        executor: &Pool<super::DB>,
+    ) -> Result<Self, Error> {
+        let operator = backend.operator().await?;
+        let size = tokio::fs::metadata(file).await?.len() as i64;
+        let id = sqlx::query!(
+            "INSERT INTO assets (storage_backend_name, path, mime_type, size, upload_sha256) VALUES ($1, '', $2, $3, $4)",
+            backend.name,
+            mime_type,
+            size,
+            sha256
+        )
+        .execute(executor)
+        .await
+        .map_err(|e| Error::Insert("assets", e))?
+        .last_insert_rowid();
+
+        let path = media_path(id, 0, mime_type);
+        if let Err(err) = Self::stream_to(&operator, &path, file).await {
+            sqlx::query!("DELETE FROM assets WHERE id = $1", id)
+                .execute(executor)
+                .await
+                .ok();
+            return Err(err);
+        }
+
+        sqlx::query!("UPDATE assets SET path = $1 WHERE id = $2", path, id)
+            .execute(executor)
+            .await
+            .map_err(|e| Error::Update("assets", e))?;
+
+        Self::get_by_id(id, executor)
+            .await?
+            .ok_or_else(|| Error::InvalidRow("assets", format!("asset {id} vanished")))
+    }
+
+    async fn stream_to(operator: &Operator, path: &str, file: &Path) -> Result<(), Error> {
+        let mut writer = operator
+            .writer_with(path)
+            .chunk(PART_SIZE)
+            .concurrent(PARTS_IN_FLIGHT)
+            .await
+            .map_err(|e| Error::Storage(Box::new(e)))?;
+        let res = async {
+            let mut file = tokio::fs::File::open(file).await?;
+            let mut buf = vec![0; READ_SIZE];
+            loop {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write(Bytes::copy_from_slice(&buf[..n]))
+                    .await
+                    .map_err(|e| Error::Storage(Box::new(e)))?;
+            }
+            writer
+                .close()
+                .await
+                .map_err(|e| Error::Storage(Box::new(e)))?;
+            Ok(())
+        }
+        .await;
+        if res.is_err() {
+            writer.abort().await.ok();
+        }
+        res
     }
 
     /// Reuses a cover with the same bytes, otherwise stores it and queues its sizes

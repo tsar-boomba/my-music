@@ -7,6 +7,7 @@ import {
 	List,
 	Loader,
 	NumberInput,
+	Progress,
 	Select,
 	Stack,
 	Stepper,
@@ -22,7 +23,8 @@ import {
 } from '@mantine/dropzone';
 import { useAuth } from '../../utils/useAuth';
 import { Dispatch, SetStateAction, useState } from 'react';
-import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames } from './uploadMusic';
+import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames, UploadProgress } from './uploadMusic';
+import { CommitProgress } from '../../types/CommitProgress';
 import { mutate } from 'swr';
 import { closeAllModals } from '@mantine/modals';
 import { apiUrl } from '../../api';
@@ -66,8 +68,21 @@ const toDraft = (file: UploadFile): Draft => {
 	};
 };
 
-const statusText = (file: UploadFile) => {
+const formatMb = (bytes: number) => `${(bytes / 1e6).toFixed(0)}`;
+
+const ProgressBar = ({ label, value }: { label: string; value: number }) => (
+	<Stack gap={4} w='100%'>
+		<Text size='sm' c='dimmed'>
+			{label}
+		</Text>
+		<Progress value={value} transitionDuration={200} />
+	</Stack>
+);
+
+const statusText = (file: UploadFile, sent?: number) => {
 	switch (file.status) {
+		case 'uploading':
+			return sent != null && file.meta === null ? `uploading ${sent}%` : 'uploading';
 		case 'duplicate':
 			return 'already in library';
 		case 'error':
@@ -91,6 +106,8 @@ export const AddSongModal = () => {
 	const [loading, setLoading] = useState(false);
 	const [active, setActive] = useState(0);
 	const [error, setError] = useState('');
+	const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+	const [commitProgress, setCommitProgress] = useState<CommitProgress | null>(null);
 
 	if (!user) {
 		return (
@@ -109,7 +126,7 @@ export const AddSongModal = () => {
 		setError('');
 		setLoading(true);
 		try {
-			const done = await handleUpload(files, ytUrls, setSession);
+			const done = await handleUpload(files, ytUrls, setSession, setUploadProgress);
 			const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
 			const images = done.files.filter((f) => f.status === 'ready' && f.isImage);
 			if (!ready.length) {
@@ -128,6 +145,7 @@ export const AddSongModal = () => {
 			setError(String(e));
 		} finally {
 			setLoading(false);
+			setUploadProgress(null);
 		}
 	};
 
@@ -163,6 +181,7 @@ export const AddSongModal = () => {
 					const album = drafts.find((d) => d.group === group)?.album.trim();
 					return fileId != null && album ? [{ album, fileId }] : [];
 				}),
+				setCommitProgress,
 			);
 			mutate('/library');
 			mutate('/assets');
@@ -172,6 +191,7 @@ export const AddSongModal = () => {
 			setError(String(e));
 		} finally {
 			setLoading(false);
+			setCommitProgress(null);
 		}
 	};
 
@@ -201,10 +221,12 @@ export const AddSongModal = () => {
 						<List>
 							{files.map(({ name }, i) => {
 								const file = session?.files[i];
+								const sent = file && uploadProgress?.files[file.id];
+								const percent = file && sent != null ? Math.floor((sent / files[i].size) * 100) : undefined;
 								return (
 									<List.Item key={name + i}>
 										{name}
-										{file && <Text span c='dimmed'> - {statusText(file)}</Text>}
+										{file && <Text span c='dimmed'> - {statusText(file, percent)}</Text>}
 									</List.Item>
 								);
 							})}
@@ -217,6 +239,16 @@ export const AddSongModal = () => {
 						disabled={loading}
 						onChange={(e) => setYtUrl(e.target.value)}
 					/>
+					{uploadProgress && (
+						<ProgressBar
+							label={
+								uploadProgress.stage === 'hashing'
+									? 'Checking files'
+									: `Uploading ${formatMb(uploadProgress.loaded)} / ${formatMb(uploadProgress.total)} MB`
+							}
+							value={uploadProgress.total ? (uploadProgress.loaded / uploadProgress.total) * 100 : 0}
+						/>
+					)}
 					{error && <Text c='red'>{error}</Text>}
 					<Button disabled={!files.length && !ytUrl} loading={loading} onClick={upload}>
 						Begin Upload
@@ -309,6 +341,12 @@ export const AddSongModal = () => {
 								</List.Item>
 							))}
 						</List>
+					)}
+					{commitProgress && (
+						<ProgressBar
+							label={`Saving ${commitProgress.filesDone} / ${commitProgress.filesTotal} songs · ${formatMb(commitProgress.bytesDone)} / ${formatMb(commitProgress.bytesTotal)} MB`}
+							value={commitProgress.bytesTotal ? (commitProgress.bytesDone / commitProgress.bytesTotal) * 100 : 0}
+						/>
 					)}
 					{error && <Text c='red'>{error}</Text>}
 					<Group justify='center'>

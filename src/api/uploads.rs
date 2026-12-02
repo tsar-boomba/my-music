@@ -1,6 +1,13 @@
 //! Upload sessions: files stream to staging, get reviewed, then commit as tracks
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, LazyLock, Mutex as StdMutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -9,8 +16,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::CookieJar;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::header::CONTENT_TYPE;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Pool, Sqlite};
@@ -272,6 +280,15 @@ pub async fn put_file(
         if file.sha256.as_deref().is_some_and(|s| s != sha256) {
             return Err(ApiError::BadRequest("hash doesn't match, try again".into()));
         }
+        // Commit reuses it
+        sqlx::query!(
+            "UPDATE upload_files SET sha256 = $1 WHERE id = $2",
+            sha256,
+            file_id
+        )
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Update("upload_files", e))?;
         if let Some(track_id) = duplicate_of(&sha256, &state.sqlite).await? {
             return Ok(FileOutcome::Duplicate(track_id));
         }
@@ -335,26 +352,94 @@ pub async fn delete(
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
+    if committing(session_id).is_some_and(|c| c.running()) {
+        return Err(ApiError::BadRequest("it's being committed".into()));
+    }
     delete_session(&state.config, session_id, &state.sqlite).await
 }
 
-/// Creates everything in one transaction, then drops the session
+/// Stores this many files at once, storage is the slow part on S3
+const COMMIT_CONCURRENCY: usize = 8;
+/// Finished commits stay readable this long
+const COMMIT_RESULT_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/CommitProgress.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitProgress {
+    files_done: i64,
+    files_total: i64,
+    bytes_done: i64,
+    bytes_total: i64,
+    /// Set once it worked
+    track_ids: Option<Vec<i64>>,
+    /// Set once it failed
+    error: Option<String>,
+}
+
+/// A commit running in the background
+struct Committing {
+    files_done: AtomicI64,
+    files_total: i64,
+    bytes_done: AtomicI64,
+    bytes_total: i64,
+    result: StdMutex<Option<Result<Vec<i64>, String>>>,
+}
+
+impl Committing {
+    fn progress(&self) -> CommitProgress {
+        let result = self.result.lock().unwrap();
+        CommitProgress {
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total,
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total,
+            track_ids: result.as_ref().and_then(|r| r.as_ref().ok().cloned()),
+            error: result.as_ref().and_then(|r| r.as_ref().err().cloned()),
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.result.lock().unwrap().is_none()
+    }
+}
+
+static COMMITS: LazyLock<StdMutex<FxHashMap<i64, Arc<Committing>>>> =
+    LazyLock::new(Default::default);
+
+fn committing(session_id: i64) -> Option<Arc<Committing>> {
+    COMMITS.lock().unwrap().get(&session_id).cloned()
+}
+
+/// A checked file ready to store
+struct Checked {
+    mime: String,
+    meta: UploadMeta,
+    sha256: Option<String>,
+}
+
+/// Checks everything, then stores and creates tracks in the background.
+/// Poll `commit_progress` for how it's going
 pub async fn commit(
     extract::State(state): extract::State<State>,
     extract::Path(session_id): extract::Path<i64>,
     cookies: CookieJar,
     Json(commit): Json<CommitUpload>,
-) -> Result<Json<Vec<i64>>, ApiError> {
+) -> Result<Json<CommitProgress>, ApiError> {
     authenticate_admin(&state, &cookies).await?;
     let backend = StorageBackend::get_by_name(DEFAULT_BACKEND, &state.sqlite)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if committing(session_id).is_some_and(|c| c.running()) {
+        return Err(ApiError::BadRequest("already committing".into()));
+    }
 
     // Check everything before storing anything
-    let mut staged = Vec::with_capacity(commit.tracks.len());
+    let mut checked = Vec::with_capacity(commit.tracks.len());
+    let mut bytes_total = 0;
     for track in &commit.tracks {
         let Some(file) = sqlx::query!(
-            "SELECT mime_type, meta FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
+            "SELECT mime_type, meta, sha256 FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
             track.file_id,
             session_id
         )
@@ -376,25 +461,130 @@ pub async fn commit(
                 track.file_id
             )));
         };
-        let meta: UploadMeta = serde_json::from_str(meta)?;
-        staged.push((track, file.mime_type.unwrap_or_default(), meta));
+        bytes_total += tokio::fs::metadata(staging_path(&state.config, track.file_id))
+            .await?
+            .len() as i64;
+        checked.push(Checked {
+            mime: file.mime_type.unwrap_or_default(),
+            meta: serde_json::from_str(meta)?,
+            sha256: file.sha256,
+        });
     }
 
-    // Storage first, it's the likeliest to fail
-    let mut assets = Vec::with_capacity(staged.len());
-    for (track, mime, _) in &staged {
-        let data = tokio::fs::read(staging_path(&state.config, track.file_id)).await?;
-        match Asset::store_new(&backend, mime, Bytes::from(data), &state.sqlite).await {
-            Ok(asset) => assets.push(asset),
-            Err(err) => {
-                forget_assets(&assets, &state.sqlite).await;
-                return Err(err.into());
+    let progress = Arc::new(Committing {
+        files_done: AtomicI64::new(0),
+        files_total: checked.len() as i64,
+        bytes_done: AtomicI64::new(0),
+        bytes_total,
+        result: StdMutex::new(None),
+    });
+    COMMITS
+        .lock()
+        .unwrap()
+        .insert(session_id, Arc::clone(&progress));
+
+    let initial = progress.progress();
+    tokio::spawn(async move {
+        let res = commit_tracks(&state, &backend, session_id, &commit, checked, &progress).await;
+        if let Err(err) = &res {
+            tracing::error!("commit of upload {session_id} failed: {err:?}");
+        }
+        // Details are in the log
+        *progress.result.lock().unwrap() = Some(res.map_err(|err| match err {
+            ApiError::BadRequest(message) => message,
+            ApiError::Db(db::Error::Storage(_)) | ApiError::OpenDal(_) => {
+                "couldn't save to storage, try again".into()
             }
+            _ => "something went wrong saving, try again".into(),
+        }));
+
+        tokio::time::sleep(COMMIT_RESULT_TTL).await;
+        let mut commits = COMMITS.lock().unwrap();
+        if commits
+            .get(&session_id)
+            .is_some_and(|c| Arc::ptr_eq(c, &progress))
+        {
+            commits.remove(&session_id);
+        }
+    });
+    Ok(Json(initial))
+}
+
+pub async fn commit_progress(
+    extract::State(state): extract::State<State>,
+    extract::Path(session_id): extract::Path<i64>,
+    cookies: CookieJar,
+) -> Result<Json<CommitProgress>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    committing(session_id)
+        .map(|c| Json(c.progress()))
+        .ok_or(ApiError::NotFound)
+}
+
+/// Stores files concurrently, then creates tracks in one transaction and drops the session
+async fn commit_tracks(
+    state: &State,
+    backend: &StorageBackend,
+    session_id: i64,
+    commit: &CommitUpload,
+    checked: Vec<Checked>,
+    progress: &Committing,
+) -> Result<Vec<i64>, ApiError> {
+    let shas: Vec<_> = checked.iter().map(|c| c.sha256.clone()).collect();
+    let staged: Vec<_> = commit
+        .tracks
+        .iter()
+        .zip(checked)
+        .map(|(track, c)| (track, c.mime, c.meta))
+        .collect();
+
+    // Owned items, borrowed ones trip up spawn's Send check
+    let files: Vec<_> = staged
+        .iter()
+        .zip(shas)
+        .map(|((track, mime, _), sha256)| {
+            (
+                staging_path(&state.config, track.file_id),
+                mime.clone(),
+                sha256,
+            )
+        })
+        .collect();
+    let results: Vec<Result<Asset, ApiError>> = futures::stream::iter(files)
+        .map(|(path, mime, sha256)| async move {
+            // Older sessions may not have the server's hash
+            let sha256 = match sha256 {
+                Some(sha256) => sha256,
+                None => media::sha256_file(&path)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            };
+            let asset = Asset::store_file(backend, &mime, &path, &sha256, &state.sqlite).await?;
+            // Whole files only, the writer buffers ahead of what's actually stored
+            progress
+                .bytes_done
+                .fetch_add(asset.size.unwrap_or_default(), Ordering::Relaxed);
+            progress.files_done.fetch_add(1, Ordering::Relaxed);
+            Ok(asset)
+        })
+        .buffered(COMMIT_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut assets = Vec::with_capacity(results.len());
+    let mut failed = None;
+    for res in results {
+        match res {
+            Ok(asset) => assets.push(asset),
+            Err(err) => failed = failed.or(Some(err)),
         }
     }
+    if let Some(err) = failed {
+        forget_assets(&assets, &state.sqlite).await;
+        return Err(err);
+    }
 
-    let res = insert_tracks(&staged, &assets, &state.sqlite).await;
-    let (track_ids, album_ids) = match res {
+    let (track_ids, album_ids) = match insert_tracks(&staged, &assets, &state.sqlite).await {
         Ok(ids) => ids,
         Err(err) => {
             forget_assets(&assets, &state.sqlite).await;
@@ -404,7 +594,7 @@ pub async fn commit(
 
     // Covers are best effort
     if let Err(err) = store_covers(
-        &state, &backend, session_id, &commit, &staged, &track_ids, &album_ids,
+        state, backend, session_id, commit, &staged, &track_ids, &album_ids,
     )
     .await
     {
@@ -412,7 +602,7 @@ pub async fn commit(
     }
 
     delete_session(&state.config, session_id, &state.sqlite).await?;
-    Ok(Json(track_ids))
+    Ok(track_ids)
 }
 
 /// Album covers come from a chosen image, else the art most of its tracks share.

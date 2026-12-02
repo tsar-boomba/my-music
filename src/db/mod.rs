@@ -48,6 +48,8 @@ pub enum Error {
     Deserialize(&'static str, serde_json::Error),
     #[error("Storage error: {0:?}")]
     Storage(Box<opendal::Error>),
+    #[error("IO error: {0:?}")]
+    Io(#[from] std::io::Error),
 }
 
 impl Error {
@@ -59,7 +61,10 @@ impl Error {
             Error::Select(_, error) => error,
             Error::Delete(_, error) => error,
             Error::Transaction(_, error) => error,
-            Error::InvalidRow(_, _) | Error::Deserialize(_, _) | Error::Storage(_) => {
+            Error::InvalidRow(_, _)
+            | Error::Deserialize(_, _)
+            | Error::Storage(_)
+            | Error::Io(_) => {
                 panic!("No sqlx error")
             }
         }
