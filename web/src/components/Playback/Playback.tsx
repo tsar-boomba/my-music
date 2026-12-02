@@ -29,6 +29,7 @@ import {
 import { useInterval, useLocalStorage } from '@mantine/hooks';
 import { AlbumCover } from './AlbumCover';
 import { pickRendition } from '../../utils/maps';
+import { Rendition } from '../../types/Rendition';
 import { SessionTrack } from './PlaybackManager';
 
 export type PlayerState = {
@@ -112,6 +113,9 @@ export const Playback = ({
 		playPrev,
 	});
 	const selectedRendition = pickRendition(track.renditions) ?? null;
+	// Locked when the track starts, a new transcode waits for the next play
+	const [playing, setPlaying] = useState<{ trackId: number; rendition: Rendition } | null>(null);
+	const shownRendition = playing?.trackId === track.id ? playing.rendition : selectedRendition;
 	const theme = useMantineTheme();
 
 	const updatePositionState = () => {
@@ -338,7 +342,8 @@ export const Playback = ({
 		if (!selectedRendition) return;
 
 		const audio = audioRef.current;
-		audio.src = streamUrl(track.id);
+		setPlaying({ trackId: track.id, rendition: selectedRendition });
+		audio.src = streamUrl(track.id, selectedRendition.kind);
 
 		if (MEDIA_SESSION) {
 			const cover = track.coverAssetId ?? album?.coverAssetId;
@@ -362,9 +367,9 @@ export const Playback = ({
 			: volume;
 		audio.muted = muted;
 		audio.play();
-	}, [track.id, selectedRendition?.assetId]);
+	}, [track.id, selectedRendition != null]);
 
-	if (!selectedRendition) {
+	if (!shownRendition) {
 		return <Text>No sources to play from</Text>;
 	}
 
@@ -383,7 +388,7 @@ export const Playback = ({
 								variant='light'
 								styles={{ label: { overflow: 'visible' } }}
 							>
-								{selectedRendition.codec ?? fileTypeFromMime(selectedRendition.mimeType)}
+								{shownRendition.codec ?? fileTypeFromMime(shownRendition.mimeType)}
 							</Badge>
 							<Text
 								size='lg'

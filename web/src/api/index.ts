@@ -2,7 +2,9 @@ export const HOST = location.host;
 export const BASE_URL = import.meta.env.DEV ? `http://${HOST}` : ''; // TODO: get base path from cookie?
 
 export const apiUrl = (path: string) => `${BASE_URL}/api${path}`;
-export const streamUrl = (trackId: number) => apiUrl(`/tracks/${trackId}/stream`);
+/** Always pass prefer, else a transcode finishing mid-song swaps the file under the player */
+export const streamUrl = (trackId: number, prefer: string) =>
+	apiUrl(`/tracks/${trackId}/stream?prefer=${prefer}`);
 /** Covers have 300 and 700 sizes, the closest one at least this big is served */
 export const assetUrl = (assetId: number, size?: number) =>
 	apiUrl(`/assets/${assetId}${size ? `?size=${size}` : ''}`);

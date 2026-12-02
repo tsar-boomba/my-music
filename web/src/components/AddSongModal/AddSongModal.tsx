@@ -10,6 +10,7 @@ import {
 	Select,
 	Stack,
 	Stepper,
+	TagsInput,
 	Text,
 	TextInput,
 } from '@mantine/core';
@@ -24,7 +25,9 @@ import { Dispatch, SetStateAction, useState } from 'react';
 import { cleanYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames } from './uploadMusic';
 import { mutate } from 'swr';
 import { closeAllModals } from '@mantine/modals';
-import { apiUrl } from '../../api';
+import { apiSend, apiUrl } from '../../api';
+import { useLibrary } from '../../utils/maps';
+import { Tag } from '../../types/Tag';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
 
@@ -82,6 +85,9 @@ export const AddSongModal = () => {
 	const [drafts, setDrafts] = useState<Draft[]>([]);
 	/** Album group -> image file id, unset uses the songs' art */
 	const [covers, setCovers] = useState<Record<string, number | null>>({});
+	/** Album group -> tag names for all its songs */
+	const [groupTags, setGroupTags] = useState<Record<string, string[]>>({});
+	const { library } = useLibrary();
 	const [loading, setLoading] = useState(false);
 	const [active, setActive] = useState(0);
 	const [error, setError] = useState('');
@@ -135,6 +141,7 @@ export const AddSongModal = () => {
 		setError('');
 		setLoading(true);
 		try {
+			const tagIds = await resolveTags(included.flatMap((d) => groupTags[d.group] ?? []));
 			await commitUpload(
 				session.id,
 				included.map((d) => ({
@@ -146,7 +153,7 @@ export const AddSongModal = () => {
 					trackNo: d.trackNo,
 					discNo: d.discNo,
 					year: d.year,
-					tagIds: [],
+					tagIds: (groupTags[d.group] ?? []).map((name) => tagIds.get(name.toLowerCase())!),
 				})),
 				[...new Set(included.map((d) => d.group))].flatMap((group) => {
 					const fileId = covers[group];
@@ -165,10 +172,22 @@ export const AddSongModal = () => {
 		}
 	};
 
+	/** Tag names to ids, creating new ones */
+	const resolveTags = async (names: string[]) => {
+		const ids = new Map(library?.tagsArray.map((tag) => [tag.name.toLowerCase(), tag.id]));
+		for (const name of names) {
+			if (ids.has(name.toLowerCase())) continue;
+			const tag = await apiSend<Tag>('/tags', 'POST', { name });
+			ids.set(name.toLowerCase(), tag.id);
+		}
+		return ids;
+	};
+
 	const cancel = async () => {
 		if (session) await discardUpload(session.id).catch(console.error);
 		setSession(null);
 		setDrafts([]);
+		setGroupTags({});
 		setActive(0);
 	};
 
@@ -253,6 +272,12 @@ export const AddSongModal = () => {
 										/>
 									)}
 								</Group>
+								<TagsInput
+									placeholder='Tags for every song'
+									data={library?.tagsArray.map((tag) => tag.name) ?? []}
+									value={groupTags[group] ?? []}
+									onChange={(names) => setGroupTags((prev) => ({ ...prev, [group]: names }))}
+								/>
 								{tracks.map((d) => (
 									<Group key={d.fileId} wrap='nowrap' gap='xs'>
 										<Checkbox
