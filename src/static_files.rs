@@ -6,13 +6,13 @@ use std::{
 use axum::body::Bytes;
 use axum_extra::extract::cookie::Cookie;
 use http::{
-    header::{CONTENT_ENCODING, CONTENT_TYPE, SET_COOKIE},
     HeaderValue, Response, StatusCode,
+    header::{CONTENT_ENCODING, CONTENT_TYPE, SET_COOKIE},
 };
 use http_body::Frame;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use tokio::{
-    fs::{canonicalize, OpenOptions},
+    fs::{OpenOptions, canonicalize},
     io::BufReader,
 };
 use tokio_stream::StreamExt;

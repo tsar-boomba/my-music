@@ -1,12 +1,12 @@
 use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 
 use api::api_router;
-use axum::{extract, Router};
-use color_eyre::eyre::{eyre, Context};
+use axum::{Router, extract};
+use color_eyre::eyre::{Context, eyre};
 use config::Config;
 use db::{StorageBackend, User};
 pub use error::ApiError;
-use http::{header::SET_COOKIE, HeaderValue, Method};
+use http::{HeaderValue, Method, header::SET_COOKIE};
 use sqlx::sqlite::SqliteConnectOptions;
 use static_files::handle_static;
 use tokio::{net::TcpListener, signal};
@@ -23,8 +23,8 @@ mod error;
 mod jobs;
 mod radio;
 mod settings;
-mod yt_dlp;
 mod static_files;
+mod yt_dlp;
 
 fn main() -> color_eyre::Result<()> {
     let config = Config::from_json(&std::fs::read_to_string("./my-music-config.json")?)?;
@@ -62,7 +62,13 @@ async fn server(config: Config) -> color_eyre::Result<()> {
             )?)
             .expose_headers([SET_COOKIE])
             .allow_headers(AllowHeaders::mirror_request())
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ])
     };
 
     let sqlite_options = SqliteConnectOptions::new()

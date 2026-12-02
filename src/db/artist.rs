@@ -156,7 +156,10 @@ mod tests {
 
     #[test]
     fn featured() {
-        assert_eq!(featured_in_title("Rakuichi Buster feat. Rakuichi"), ["Rakuichi"]);
+        assert_eq!(
+            featured_in_title("Rakuichi Buster feat. Rakuichi"),
+            ["Rakuichi"]
+        );
         assert_eq!(featured_in_title("Song (ft. A & B) [Remix]"), ["A", "B"]);
         assert!(featured_in_title("Software").is_empty());
         assert!(featured_in_title("Garden of Hopes and Dreams").is_empty());

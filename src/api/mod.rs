@@ -1,12 +1,12 @@
+pub mod audio;
 mod auth;
 mod crud;
 mod edit;
-pub mod audio;
 mod jobs;
 mod playlists;
 mod settings;
-mod yt_dlp;
 mod uploads;
+mod yt_dlp;
 
 use std::{
     ops::{Bound, RangeBounds},
@@ -14,28 +14,28 @@ use std::{
     time::Duration,
 };
 
-use auth::{authenticate, AUTH_COOKIE};
+use auth::{AUTH_COOKIE, authenticate};
 use axum::{
+    Router,
     body::Body,
     extract,
-    response::Response,
     extract::DefaultBodyLimit,
+    response::Response,
     routing::{delete, get, patch, post, put},
-    Router,
 };
-use serde::Deserialize;
 use axum_extra::extract::CookieJar;
 use headers::HeaderMapExt;
 use http::{
-    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, LOCATION},
     HeaderMap, StatusCode,
+    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, LOCATION},
 };
+use serde::Deserialize;
 use sqlx::{Pool, Sqlite};
 
 use crate::{
+    ApiError,
     config::Config,
     db::{Asset, Track, track::pick_rendition},
-    ApiError,
 };
 
 pub use uploads::spawn_cleanup as spawn_upload_cleanup;
@@ -63,24 +63,45 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
             // Streamed to disk, no need for a limit
             put(uploads::put_file).layer(DefaultBodyLimit::disable()),
         )
-        .route("/uploads/{id}/files/{file_id}/cover", get(uploads::get_cover))
-        .route("/tracks/{id}", delete(crud::delete_track).patch(edit::patch_track))
+        .route(
+            "/uploads/{id}/files/{file_id}/cover",
+            get(uploads::get_cover),
+        )
+        .route(
+            "/tracks/{id}",
+            delete(crud::delete_track).patch(edit::patch_track),
+        )
         .route("/tracks/{id}/stream", get(stream_track))
-        .route("/albums/{id}", patch(edit::patch_album).delete(edit::delete_album))
-        .route("/albums/populate-covers", get(audio::try_populate_album_covers))
+        .route(
+            "/albums/{id}",
+            patch(edit::patch_album).delete(edit::delete_album),
+        )
+        .route(
+            "/albums/populate-covers",
+            get(audio::try_populate_album_covers),
+        )
         .route("/tags", post(edit::create_tag))
-        .route("/tags/{id}", patch(edit::patch_tag).delete(edit::delete_tag))
+        .route(
+            "/tags/{id}",
+            patch(edit::patch_tag).delete(edit::delete_tag),
+        )
         .route("/assets", get(crud::get_assets))
         .route("/assets/{id}", get(get_asset))
         .route("/settings", get(settings::get).put(settings::put))
         .route("/yt-dlp", get(yt_dlp::status))
         .route("/yt-dlp/update", post(yt_dlp::update))
-        .route("/yt-dlp/cookies", put(yt_dlp::set_cookies).delete(yt_dlp::remove_cookies))
+        .route(
+            "/yt-dlp/cookies",
+            put(yt_dlp::set_cookies).delete(yt_dlp::remove_cookies),
+        )
         .route("/jobs", get(jobs::status))
         .route("/jobs/backfill", post(jobs::backfill))
         .route("/jobs/retry-failed", post(jobs::retry_failed))
         .route("/playlists", get(playlists::list).post(playlists::create))
-        .route("/playlists/{id}", patch(playlists::patch).delete(playlists::delete))
+        .route(
+            "/playlists/{id}",
+            patch(playlists::patch).delete(playlists::delete),
+        )
         .route("/playlists/{id}/tracks", post(playlists::add_tracks))
         .route("/plays", post(playlists::record_play))
         .route("/plays/recent", get(playlists::recent_plays))
@@ -152,7 +173,11 @@ async fn get_asset(
 }
 
 /// Redirects to a presigned url if the backend has them, otherwise serves the bytes
-async fn serve_asset(state: &State, asset: Asset, headers: &HeaderMap) -> Result<Response, ApiError> {
+async fn serve_asset(
+    state: &State,
+    asset: Asset,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
     if let Some(uri) = asset.presigned_url(&state.sqlite).await? {
         return Ok(Response::builder()
             .status(StatusCode::FOUND)

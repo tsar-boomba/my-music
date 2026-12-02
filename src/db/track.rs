@@ -162,8 +162,12 @@ impl Track {
         .await
         .map_err(|e| Error::Select("assets", e))?;
         for file in files {
-            crate::jobs::delete_blob_later(&file.storage_backend_name, &file.path, &mut *transaction)
-                .await?;
+            crate::jobs::delete_blob_later(
+                &file.storage_backend_name,
+                &file.path,
+                &mut *transaction,
+            )
+            .await?;
         }
 
         sqlx::query!(

@@ -71,8 +71,7 @@ pub async fn try_populate_album_covers(
             continue;
         };
         let data = operator.read(&asset.path).await?;
-        let Ok(meta) = get_metadata(data.to_bytes(), None, Some(&asset.mime_type)).await
-        else {
+        let Ok(meta) = get_metadata(data.to_bytes(), None, Some(&asset.mime_type)).await else {
             continue;
         };
 
@@ -145,29 +144,28 @@ pub async fn get_metadata(
 }
 
 pub fn populate_from_meta(meta: &mut ParsedMetadata, parsed_meta: &MetadataContainer) {
-    meta.title = get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::TrackTitle(_)))
-        .map(Arc::from);
+    meta.title = get_string_tag(&parsed_meta.tags, |t| {
+        matches!(t, StandardTag::TrackTitle(_))
+    })
+    .map(Arc::from);
     meta.album =
         get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::Album(_))).map(Arc::from);
-    meta.album_cover = parsed_meta
-        .visuals
-        .iter()
-        .find_map(|v| {
-            let media_type = v.media_type.as_deref().unwrap_or_default();
-            tracing::debug!("Found visual: {}", media_type);
-            (v.usage
-                .is_some_and(|usage| usage == StandardVisualKey::FrontCover)
-                && ALLOWED_COVER_IMAGE_MIME_TYPES.contains(&media_type)
-                && media_type.contains("/"))
-            .then(|| AlbumCover {
-                data: Bytes::copy_from_slice(&v.data),
-                mime_type: Arc::from(media_type),
-            })
-        });
+    meta.album_cover = parsed_meta.visuals.iter().find_map(|v| {
+        let media_type = v.media_type.as_deref().unwrap_or_default();
+        tracing::debug!("Found visual: {}", media_type);
+        (v.usage
+            .is_some_and(|usage| usage == StandardVisualKey::FrontCover)
+            && ALLOWED_COVER_IMAGE_MIME_TYPES.contains(&media_type)
+            && media_type.contains("/"))
+        .then(|| AlbumCover {
+            data: Bytes::copy_from_slice(&v.data),
+            mime_type: Arc::from(media_type),
+        })
+    });
 
-    if let Some(album_artist) =
-        get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::AlbumArtist(_)))
-    {
+    if let Some(album_artist) = get_string_tag(&parsed_meta.tags, |t| {
+        matches!(t, StandardTag::AlbumArtist(_))
+    }) {
         meta.album_artists = artist::split_names(album_artist);
     }
     let number = |is: fn(&StandardTag) -> Option<u64>| {
@@ -218,9 +216,9 @@ fn parse_artists(tags: &[Tag], title: Option<&str>) -> Vec<String> {
             .rsplit(':')
             .next()
             .is_some_and(|k| k.eq_ignore_ascii_case("ARTISTS"))
-            || t.raw.sub_fields.iter().flatten().any(|f| {
-                matches!(&f.value, RawValue::String(v) if v.eq_ignore_ascii_case("ARTISTS"))
-            })
+            || t.raw.sub_fields.iter().flatten().any(
+                |f| matches!(&f.value, RawValue::String(v) if v.eq_ignore_ascii_case("ARTISTS")),
+            )
     });
 
     let mut names = Vec::new();

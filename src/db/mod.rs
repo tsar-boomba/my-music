@@ -15,9 +15,9 @@ pub use album::Album;
 pub use artist::Artist;
 pub use asset::Asset;
 pub use library::Library;
-pub use track::Track;
 pub use storage_backend::{FsConfig, StorageBackend, StorageBackendConfig};
 pub use tag::Tag;
+pub use track::Track;
 pub use user::User;
 
 type DB = Sqlite;

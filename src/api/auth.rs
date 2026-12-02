@@ -1,13 +1,12 @@
 use std::sync::OnceLock;
 
 use axum::{
-    extract,
+    Json, extract,
     response::{IntoResponse, Response},
-    Json,
 };
 use axum_extra::extract::{
-    cookie::{Cookie, SameSite},
     CookieJar,
+    cookie::{Cookie, SameSite},
 };
 use hmac::{Hmac, Mac};
 use http::StatusCode;
@@ -16,7 +15,7 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::{config::Config, db::User, ApiError};
+use crate::{ApiError, config::Config, db::User};
 
 use super::State;
 
