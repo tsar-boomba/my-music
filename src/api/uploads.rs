@@ -19,15 +19,11 @@ use tokio::{io::AsyncWriteExt, sync::Semaphore};
 use crate::{
     ApiError,
     config::Config,
-    db::{self, Album, Artist, Asset, StorageBackend, Track, track},
+    db::{self, Album, Artist, Asset, StorageBackend, Track, asset::sha256_hex, track},
     jobs::{self, Job, media},
 };
 
-use super::{
-    State,
-    audio::{AlbumCover, get_metadata, store_album_cover},
-    auth::authenticate_admin,
-};
+use super::{State, audio::get_metadata, auth::authenticate_admin};
 
 const ALLOWED_MIME_TYPES: [&str; 6] = [
     "audio/flac",
@@ -37,6 +33,8 @@ const ALLOWED_MIME_TYPES: [&str; 6] = [
     "audio/ogg",
     "audio/x-m4a",
 ];
+/// For album covers
+const IMAGE_MIME_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
 const DEFAULT_BACKEND: &str = "init";
 const SESSION_TTL: &str = "-24 hours";
 
@@ -83,6 +81,8 @@ pub struct UploadFile {
     status: String,
     error: Option<String>,
     duplicate_of_track_id: Option<i64>,
+    /// For album covers, has no meta
+    is_image: bool,
     meta: Option<UploadMeta>,
 }
 
@@ -109,6 +109,18 @@ pub struct UploadMeta {
 #[serde(rename_all = "camelCase")]
 pub struct CommitUpload {
     tracks: Vec<CommitTrack>,
+    /// Image files to use as album covers, by album title
+    #[serde(default)]
+    #[ts(optional)]
+    album_covers: Option<Vec<AlbumCoverChoice>>,
+}
+
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/AlbumCoverChoice.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumCoverChoice {
+    album: String,
+    file_id: i64,
 }
 
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -162,7 +174,9 @@ pub async fn create(
         };
         let (status, error) = if duplicate.is_some() {
             ("duplicate", None)
-        } else if !ALLOWED_MIME_TYPES.contains(&file.mime_type.as_str()) {
+        } else if !ALLOWED_MIME_TYPES.contains(&file.mime_type.as_str())
+            && !IMAGE_MIME_TYPES.contains(&file.mime_type.as_str())
+        {
             (
                 "error",
                 Some(format!("unsupported type {}", file.mime_type)),
@@ -262,6 +276,12 @@ pub async fn put_file(
             return Ok(FileOutcome::Duplicate(track_id));
         }
         let mime = file.mime_type.as_deref().unwrap_or_default();
+        if IMAGE_MIME_TYPES.contains(&mime) {
+            let data = tokio::fs::read(&path).await?;
+            image::guess_format(&data)
+                .map_err(|_| ApiError::BadRequest("can't read this image".into()))?;
+            return Ok(FileOutcome::Image);
+        }
         Ok(FileOutcome::Ready(
             parse_staged(&state, file_id, &file.name, mime).await?,
         ))
@@ -281,20 +301,31 @@ pub async fn get_cover(
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    let meta = sqlx::query_scalar!(
-        "SELECT meta FROM upload_files WHERE id = $1 AND session_id = $2",
+    let Some(file) = sqlx::query!(
+        "SELECT mime_type, meta FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
         file_id,
         session_id
     )
     .fetch_optional(&state.sqlite)
     .await
     .map_err(sql("upload_files"))?
-    .flatten();
-    let meta: Option<UploadMeta> = meta.as_deref().map(serde_json::from_str).transpose()?;
-    let Some(mime) = meta.and_then(|m| m.cover_mime) else {
+    else {
         return Err(ApiError::NotFound);
     };
-    let data = tokio::fs::read(cover_path(&state.config, file_id)).await?;
+
+    // An image file is its own cover
+    let mime = file.mime_type.unwrap_or_default();
+    let (mime, path) = if IMAGE_MIME_TYPES.contains(&mime.as_str()) {
+        (mime, staging_path(&state.config, file_id))
+    } else {
+        let meta: Option<UploadMeta> =
+            file.meta.as_deref().map(serde_json::from_str).transpose()?;
+        let Some(mime) = meta.and_then(|m| m.cover_mime) else {
+            return Err(ApiError::NotFound);
+        };
+        (mime, cover_path(&state.config, file_id))
+    };
+    let data = tokio::fs::read(path).await?;
     Ok(([(CONTENT_TYPE, mime)], data).into_response())
 }
 
@@ -339,7 +370,13 @@ pub async fn commit(
         if track.title.trim().is_empty() {
             return Err(ApiError::BadRequest("titles can't be empty".into()));
         }
-        let meta: UploadMeta = serde_json::from_str(file.meta.as_deref().unwrap_or("{}"))?;
+        let Some(meta) = file.meta.as_deref() else {
+            return Err(ApiError::BadRequest(format!(
+                "file {} isn't a song",
+                track.file_id
+            )));
+        };
+        let meta: UploadMeta = serde_json::from_str(meta)?;
         staged.push((track, file.mime_type.unwrap_or_default(), meta));
     }
 
@@ -365,25 +402,138 @@ pub async fn commit(
         }
     };
 
-    // Covers are best effort, from the first track that has one
-    for (album_id, (track, _, meta)) in album_ids.iter().zip(&staged) {
-        let (Some(album_id), Some(mime)) = (album_id, &meta.cover_mime) else {
-            continue;
-        };
-        let Ok(data) = tokio::fs::read(cover_path(&state.config, track.file_id)).await else {
-            continue;
-        };
-        let cover = AlbumCover {
-            data: Bytes::from(data),
-            mime_type: Arc::from(mime.as_str()),
-        };
-        if let Err(err) = store_album_cover(&backend, *album_id, cover, &state.sqlite).await {
-            tracing::error!("error storing album cover: {err:?}");
-        }
+    // Covers are best effort
+    if let Err(err) = store_covers(
+        &state, &backend, session_id, &commit, &staged, &track_ids, &album_ids,
+    )
+    .await
+    {
+        tracing::error!("error storing covers: {err:?}");
     }
 
     delete_session(&state.config, session_id, &state.sqlite).await?;
     Ok(Json(track_ids))
+}
+
+/// Album covers come from a chosen image, else the art most of its tracks share.
+/// Tracks whose art differs from their album's keep their own
+async fn store_covers(
+    state: &State,
+    backend: &StorageBackend,
+    session_id: i64,
+    commit: &CommitUpload,
+    staged: &[(&CommitTrack, String, UploadMeta)],
+    track_ids: &[i64],
+    album_ids: &[Option<i64>],
+) -> Result<(), ApiError> {
+    let mut art = Vec::with_capacity(staged.len());
+    for (track, _, meta) in staged {
+        art.push(match meta.cover_mime {
+            Some(_) => tokio::fs::read(cover_path(&state.config, track.file_id))
+                .await
+                .ok()
+                .map(Bytes::from),
+            None => None,
+        });
+    }
+
+    let mut albums: Vec<i64> = album_ids.iter().flatten().copied().collect();
+    albums.sort_unstable();
+    albums.dedup();
+    for album_id in albums {
+        let Some(album) = Album::get_by_id(album_id, &state.sqlite).await? else {
+            continue;
+        };
+        if album.cover_asset_id.is_some() {
+            continue;
+        }
+
+        let chosen = commit
+            .album_covers
+            .iter()
+            .flatten()
+            .find(|c| c.album.trim().eq_ignore_ascii_case(&album.title));
+        let data = match chosen {
+            Some(choice) => Some(image_file(state, session_id, choice.file_id).await?),
+            None => most_common(
+                album_ids
+                    .iter()
+                    .zip(&art)
+                    .filter(|(id, _)| **id == Some(album_id))
+                    .filter_map(|(_, data)| data.clone()),
+            ),
+        };
+        if let Some(data) = data {
+            let cover = Asset::find_or_store_cover(backend, data, &state.sqlite).await?;
+            Album::set_cover(album_id, cover.id, &state.sqlite).await?;
+        }
+    }
+
+    for ((track_id, album_id), data) in track_ids.iter().zip(album_ids).zip(art) {
+        let Some(data) = data else { continue };
+        let album_sha = match album_id {
+            Some(album_id) => sqlx::query_scalar!(
+                "SELECT a.upload_sha256 FROM albums al JOIN assets a ON a.id = al.cover_asset_id WHERE al.id = $1",
+                album_id
+            )
+            .fetch_optional(&state.sqlite)
+            .await
+            .map_err(sql("albums"))?
+            .flatten(),
+            None => None,
+        };
+        if album_sha.as_deref() == Some(sha256_hex(&data).as_str()) {
+            continue;
+        }
+        let cover = Asset::find_or_store_cover(backend, data, &state.sqlite).await?;
+        sqlx::query!(
+            "UPDATE tracks SET cover_asset_id = $1 WHERE id = $2",
+            cover.id,
+            track_id
+        )
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Update("tracks", e))?;
+    }
+    Ok(())
+}
+
+/// A ready image file from the session
+async fn image_file(state: &State, session_id: i64, file_id: i64) -> Result<Bytes, ApiError> {
+    let mime = sqlx::query_scalar!(
+        "SELECT mime_type FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
+        file_id,
+        session_id
+    )
+    .fetch_optional(&state.sqlite)
+    .await
+    .map_err(sql("upload_files"))?
+    .flatten();
+    if !mime.is_some_and(|m| IMAGE_MIME_TYPES.contains(&m.as_str())) {
+        return Err(ApiError::BadRequest(format!(
+            "file {file_id} isn't an image"
+        )));
+    }
+    Ok(Bytes::from(
+        tokio::fs::read(staging_path(&state.config, file_id)).await?,
+    ))
+}
+
+/// Ties go to the first seen
+fn most_common(items: impl Iterator<Item = Bytes>) -> Option<Bytes> {
+    let mut counts: Vec<(String, usize, Bytes)> = Vec::new();
+    for data in items {
+        let sha = sha256_hex(&data);
+        match counts.iter_mut().find(|(s, _, _)| *s == sha) {
+            Some(entry) => entry.1 += 1,
+            None => counts.push((sha, 1, data)),
+        }
+    }
+    counts
+        .into_iter()
+        .rev()
+        .max_by_key(|(_, count, _)| *count)
+        .map(|(_, _, data)| data)
 }
 
 /// Returns track ids and each track's album id
@@ -522,6 +672,7 @@ async fn forget_assets(assets: &[Asset], pool: &Pool<Sqlite>) {
 
 enum FileOutcome {
     Ready(UploadMeta),
+    Image,
     Duplicate(i64),
 }
 
@@ -532,6 +683,14 @@ async fn finish_file(state: &State, file_id: i64, res: Result<FileOutcome, ApiEr
             sqlx::query!(
                 "UPDATE upload_files SET status = 'ready', error = NULL, meta = $1 WHERE id = $2",
                 meta,
+                file_id
+            )
+            .execute(&state.sqlite)
+            .await
+        }
+        Ok(FileOutcome::Image) => {
+            sqlx::query!(
+                "UPDATE upload_files SET status = 'ready', error = NULL WHERE id = $1",
                 file_id
             )
             .execute(&state.sqlite)
@@ -687,7 +846,7 @@ async fn duplicate_of(sha256: &str, pool: &Pool<Sqlite>) -> Result<Option<i64>, 
 
 async fn load_file(file_id: i64, pool: &Pool<Sqlite>) -> Result<Option<UploadFile>, ApiError> {
     let Some(row) = sqlx::query!(
-        "SELECT id, name, status, error, duplicate_of_track_id, meta FROM upload_files WHERE id = $1",
+        "SELECT id, name, status, error, duplicate_of_track_id, mime_type, meta FROM upload_files WHERE id = $1",
         file_id
     )
     .fetch_optional(pool)
@@ -702,6 +861,10 @@ async fn load_file(file_id: i64, pool: &Pool<Sqlite>) -> Result<Option<UploadFil
         status: row.status,
         error: row.error,
         duplicate_of_track_id: row.duplicate_of_track_id,
+        is_image: row
+            .mime_type
+            .as_deref()
+            .is_some_and(|m| IMAGE_MIME_TYPES.contains(&m)),
         meta: row.meta.as_deref().map(serde_json::from_str).transpose()?,
     }))
 }

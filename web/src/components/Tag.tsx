@@ -37,6 +37,7 @@ export const Tag = ({
 			style={{
 				textTransform: 'uppercase',
 				border: tag.borderColor ? `1px solid ${tag.borderColor}` : '1px solid var(--mantine-color-gray-8)',
+				cursor: onClick ? 'pointer' : undefined,
 			}}
 			withRemoveButton={!!onRemove}
 			onRemove={onRemove}

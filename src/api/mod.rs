@@ -101,14 +101,34 @@ async fn stream_track(
     serve_asset(&state, asset, &headers).await
 }
 
+#[derive(Debug, Deserialize)]
+struct AssetQuery {
+    /// Max pixels per side, for images with resized copies
+    size: Option<i64>,
+}
+
 async fn get_asset(
     extract::State(state): extract::State<State>,
     extract::Path(asset_id): extract::Path<i64>,
+    extract::Query(query): extract::Query<AssetQuery>,
     headers: HeaderMap,
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
 
+    // Smallest copy that's at least the size asked for, else the original
+    let asset_id = match query.size {
+        Some(size) => sqlx::query_scalar!(
+            "SELECT asset_id FROM asset_variants WHERE source_asset_id = $1 AND max_px >= $2 ORDER BY max_px LIMIT 1",
+            asset_id,
+            size
+        )
+        .fetch_optional(&state.sqlite)
+        .await
+        .map_err(|e| crate::db::Error::Select("asset_variants", e))?
+        .unwrap_or(asset_id),
+        None => asset_id,
+    };
     let asset = Asset::get_by_id(asset_id, &state.sqlite)
         .await?
         .ok_or(ApiError::NotFound)?;

@@ -104,7 +104,7 @@ pub async fn store_album_cover(
         return Ok(false);
     }
 
-    let asset = Asset::store_new(backend, &cover.mime_type, cover.data, executor).await?;
+    let asset = Asset::find_or_store_cover(backend, cover.data, executor).await?;
     Album::set_cover(album_id, asset.id, executor).await?;
     Ok(true)
 }

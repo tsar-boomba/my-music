@@ -75,7 +75,7 @@ impl Asset {
     ) -> Result<Self, Error> {
         let operator = backend.operator().await?;
         let size = data.len() as i64;
-        let sha256 = format!("{:x}", Sha256::digest(&data));
+        let sha256 = sha256_hex(&data);
         // Insert first to get the id the path is built from
         let id = sqlx::query!(
             "INSERT INTO assets (storage_backend_name, path, mime_type, size, upload_sha256) VALUES ($1, '', $2, $3, $4)",
@@ -106,6 +106,39 @@ impl Asset {
         Self::get_by_id(id, executor)
             .await?
             .ok_or_else(|| Error::InvalidRow("assets", format!("asset {id} vanished")))
+    }
+
+    /// Reuses a cover with the same bytes, otherwise stores it and queues its sizes
+    pub async fn find_or_store_cover(
+        backend: &StorageBackend,
+        data: Bytes,
+        executor: &Pool<super::DB>,
+    ) -> Result<Self, Error> {
+        let sha256 = sha256_hex(&data);
+        if let Some(asset) = sqlx::query_as!(
+            Asset,
+            r#"
+            SELECT * FROM assets WHERE upload_sha256 = $1
+            AND (id IN (SELECT cover_asset_id FROM albums) OR id IN (SELECT cover_asset_id FROM tracks))
+            LIMIT 1
+            "#,
+            sha256
+        )
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| Error::Select("assets", e))?
+        {
+            return Ok(asset);
+        }
+
+        let mime_type = image::guess_format(&data)
+            .map(|f| f.to_mime_type())
+            .unwrap_or("application/octet-stream");
+        let asset = Self::store_new(backend, mime_type, data, executor).await?;
+        crate::jobs::Job::CoverVariants { asset_id: asset.id }
+            .enqueue(executor)
+            .await?;
+        Ok(asset)
     }
 
     pub async fn operator(
@@ -165,6 +198,10 @@ impl Asset {
             .insert(key, (Instant::now(), uri.clone()));
         Ok(Some(uri))
     }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
 }
 
 pub fn media_path(id: i64, rev: i64, mime_type: &str) -> String {

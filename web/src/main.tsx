@@ -7,6 +7,9 @@ import { preload } from 'swr';
 import { apiFetcher } from './api/index.ts';
 import { Settings } from './pages/Settings.tsx';
 import { Login } from './pages/Login.tsx';
+import { Albums } from './pages/Albums.tsx';
+import { Album } from './pages/Album.tsx';
+import { Artist } from './pages/Artist.tsx';
 
 preload('/check-auth', apiFetcher);
 preload('/library', apiFetcher);
@@ -17,6 +20,9 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
 			<Routes>
 				<Route path='/' element={<App />}>
 					<Route index element={<Home />} />
+					<Route path='albums' element={<Albums />} />
+					<Route path='albums/:id' element={<Album />} />
+					<Route path='artists/:id' element={<Artist />} />
 					<Route path='settings' element={<Settings />} />
 					<Route path='login' element={<Login />} />
 				</Route>

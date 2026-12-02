@@ -7,6 +7,7 @@ import {
 	List,
 	Loader,
 	NumberInput,
+	Select,
 	Stack,
 	Stepper,
 	Text,
@@ -27,7 +28,7 @@ import { apiUrl } from '../../api';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
 
-const ACCEPTED_MIME_TYPES = ['audio/*'];
+const ACCEPTED_MIME_TYPES = ['audio/*', 'image/jpeg', 'image/png', 'image/webp'];
 
 /** Editable copy of a staged file's tags, names are comma separated */
 type Draft = {
@@ -79,6 +80,8 @@ export const AddSongModal = () => {
 	const [ytUrl, setYtUrl] = useState<string>('');
 	const [session, setSession] = useState<UploadSession | null>(null);
 	const [drafts, setDrafts] = useState<Draft[]>([]);
+	/** Album group -> image file id, unset uses the songs' art */
+	const [covers, setCovers] = useState<Record<string, number | null>>({});
 	const [loading, setLoading] = useState(false);
 	const [active, setActive] = useState(0);
 	const [error, setError] = useState('');
@@ -102,12 +105,17 @@ export const AddSongModal = () => {
 		try {
 			const done = await handleUpload(files, ytUrls, setSession);
 			const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
+			const images = done.files.filter((f) => f.status === 'ready' && f.isImage);
 			if (!ready.length) {
 				setError('Nothing to add');
 				await discardUpload(done.id);
 				return;
 			}
-			setDrafts(ready.map(toDraft));
+			const drafts = ready.map(toDraft);
+			setDrafts(drafts);
+			// One image for one album is surely its cover
+			const groups = [...new Set(drafts.map((d) => d.group))];
+			setCovers(groups.length === 1 && images.length === 1 ? { [groups[0]]: images[0].id } : {});
 			setActive(1);
 		} catch (e) {
 			console.error(e);
@@ -140,6 +148,11 @@ export const AddSongModal = () => {
 					year: d.year,
 					tagIds: [],
 				})),
+				[...new Set(included.map((d) => d.group))].flatMap((group) => {
+					const fileId = covers[group];
+					const album = drafts.find((d) => d.group === group)?.album.trim();
+					return fileId != null && album ? [{ album, fileId }] : [];
+				}),
 			);
 			mutate('/library');
 			mutate('/assets');
@@ -165,6 +178,7 @@ export const AddSongModal = () => {
 		setDrafts((prev) => prev.map((d) => (d.group === group ? { ...d, ...change } : d)));
 
 	const groups = [...new Set(drafts.map((d) => d.group))];
+	const images = session?.files.filter((f) => f.status === 'ready' && f.isImage) ?? [];
 	const skipped = session?.files.filter((f) => f.status === 'duplicate' || f.status === 'error') ?? [];
 
 	return (
@@ -203,16 +217,17 @@ export const AddSongModal = () => {
 					{groups.map((group) => {
 						const tracks = drafts.filter((d) => d.group === group);
 						const first = tracks[0];
-						const cover = tracks.find((d) => d.hasCover);
+						const trackCover = tracks.find((d) => d.hasCover);
+						const coverFileId = covers[group] ?? trackCover?.fileId;
 						return (
 							<Stack key={group} gap='xs'>
 								<Group align='end' wrap='nowrap'>
-									{cover && session && (
+									{coverFileId != null && session && (
 										<Image
 											w={56}
 											h={56}
 											radius='sm'
-											src={apiUrl(`/uploads/${session.id}/files/${cover.fileId}/cover`)}
+											src={apiUrl(`/uploads/${session.id}/files/${coverFileId}/cover`)}
 										/>
 									)}
 									<TextInput
@@ -227,6 +242,16 @@ export const AddSongModal = () => {
 										value={first.albumArtists}
 										onChange={(e) => editGroup(group, { albumArtists: e.target.value })}
 									/>
+									{!!images.length && (
+										<Select
+											label='Cover'
+											placeholder="From songs"
+											clearable
+											data={images.map((f) => ({ value: String(f.id), label: f.name }))}
+											value={covers[group] != null ? String(covers[group]) : null}
+											onChange={(v) => setCovers((prev) => ({ ...prev, [group]: v ? Number(v) : null }))}
+										/>
+									)}
 								</Group>
 								{tracks.map((d) => (
 									<Group key={d.fileId} wrap='nowrap' gap='xs'>
@@ -318,7 +343,7 @@ export function Dropzone({
 						Drag music here or click to select files
 					</Text>
 					<Text size='sm' c='dimmed' inline mt={7}>
-						Attach as many files as you like, whole albums too
+						Attach as many files as you like, whole albums and their cover images too
 					</Text>
 				</div>
 			</Group>

@@ -8,13 +8,16 @@ import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
 
 type Props = {
-	track: LibraryTrack;
+	/** Needed for the detail modal */
+	track?: LibraryTrack;
 	album?: LibraryAlbum;
 	width?: string | number;
 	height?: string | number;
 	maxHeight?: string | number;
 	maxWidth?: string | number;
 	canOpenModal?: boolean;
+	/** Cover size to load, see assetUrl */
+	size?: number;
 };
 
 export const AlbumCover = ({
@@ -25,15 +28,18 @@ export const AlbumCover = ({
 	maxWidth,
 	maxHeight,
 	canOpenModal,
+	size = 300,
 }: Props) => {
 	const [imageLoaded, setImageLoaded] = useState(false);
-	const src = album?.coverAssetId != null ? assetUrl(album.coverAssetId) : undefined;
+	// A track's own art wins over its album's
+	const coverId = track?.coverAssetId ?? album?.coverAssetId;
+	const src = coverId != null ? assetUrl(coverId, size) : undefined;
 	const styles = { width, height, maxHeight, maxWidth };
 
 	return (
 		<div
 			className={classes.container}
-			onClick={() => canOpenModal && openSongDetailModal({ track, album })}
+			onClick={() => canOpenModal && track && openSongDetailModal({ track, album })}
 			style={{ cursor: canOpenModal ? 'pointer' : undefined }}
 		>
 			{!src && (
@@ -49,7 +55,7 @@ export const AlbumCover = ({
 			{src && (
 				<Image
 					src={src}
-					alt={`${album!.title} Album Cover`}
+					alt={album ? `${album.title} Album Cover` : 'Cover'}
 					style={imageLoaded ? styles : { display: `none` }}
 					className={classes.image}
 					onLoadStart={() => setImageLoaded(false)}

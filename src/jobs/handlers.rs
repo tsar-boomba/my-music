@@ -6,13 +6,13 @@ use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    Ctx, Job, delete_blob_later,
+    Ctx, Job, cover, delete_blob_later,
     file_tags::{self, FileTags},
     media,
 };
 use crate::db::{
     Artist, Asset, StorageBackend, Track, artist,
-    asset::media_path,
+    asset::{self, media_path},
     track::{self, ORIGINAL},
 };
 
@@ -27,6 +27,8 @@ pub async fn run(ctx: &Ctx, job: &Job, work_dir: &Path) -> Result<String> {
             ref backend,
             ref path,
         } => delete_blob(ctx, backend, path).await,
+        Job::CoverVariants { asset_id } => cover_variants(ctx, asset_id).await,
+        Job::TrackCover { track_id } => track_cover(ctx, track_id, work_dir).await,
     }
 }
 
@@ -364,6 +366,143 @@ async fn replace_data(ctx: &Ctx, asset: &Asset, file: &Path) -> Result<String> {
     Ok(path)
 }
 
+/// Albums without a cover take the first art found, other tracks keep theirs when it differs
+async fn track_cover(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> {
+    let Some(track) = sqlx::query!(
+        r#"
+        SELECT t.cover_asset_id, t.album_id, cover.upload_sha256 AS "album_cover_sha?"
+        FROM tracks t
+        LEFT JOIN albums al ON al.id = t.album_id
+        LEFT JOIN assets cover ON cover.id = al.cover_asset_id
+        WHERE t.id = $1
+        "#,
+        track_id
+    )
+    .fetch_optional(&ctx.pool)
+    .await?
+    else {
+        return Ok(format!("skipped, track {track_id} is gone"));
+    };
+    if track.cover_asset_id.is_some() {
+        return Ok(format!("skipped, track {track_id} has a cover"));
+    }
+    let Some(original) = Track::original_asset(track_id, &ctx.pool).await? else {
+        return Ok(format!("skipped, track {track_id} has no original"));
+    };
+
+    let input = work_dir.join("in");
+    download(ctx, &original, &input).await?;
+    let Some(data) = media::extract_cover(&input).await? else {
+        return Ok(format!("track {track_id} has no art"));
+    };
+    if track.album_cover_sha.as_deref() == Some(asset::sha256_hex(&data).as_str()) {
+        return Ok(format!("track {track_id} art is the album cover"));
+    }
+
+    let Some(backend) =
+        StorageBackend::get_by_name(&original.storage_backend_name, &ctx.pool).await?
+    else {
+        bail!("no backend {}", original.storage_backend_name);
+    };
+    let cover = Asset::find_or_store_cover(&backend, Bytes::from(data), &ctx.pool).await?;
+
+    if let Some(album_id) = track.album_id
+        && track.album_cover_sha.is_none()
+    {
+        // Another track may have set one meanwhile
+        let album_cover = sqlx::query_scalar!(
+            "UPDATE albums SET cover_asset_id = COALESCE(cover_asset_id, $1) WHERE id = $2 RETURNING cover_asset_id",
+            cover.id,
+            album_id
+        )
+        .fetch_one(&ctx.pool)
+        .await?;
+        if album_cover == cover.id {
+            return Ok(format!(
+                "track {track_id} art is now album {album_id}'s cover"
+            ));
+        }
+    }
+
+    sqlx::query!(
+        "UPDATE tracks SET cover_asset_id = $1 WHERE id = $2",
+        cover.id,
+        track_id
+    )
+    .execute(&ctx.pool)
+    .await?;
+    Ok(format!("track {track_id} has its own cover {}", cover.path))
+}
+
+/// Stores each size, or points it at the original when that's small enough
+async fn cover_variants(ctx: &Ctx, asset_id: i64) -> Result<String> {
+    let Some(asset) = Asset::get_by_id(asset_id, &ctx.pool).await? else {
+        return Ok("skipped, asset is gone".into());
+    };
+    let existing = sqlx::query_scalar!(
+        "SELECT max_px FROM asset_variants WHERE source_asset_id = $1",
+        asset_id
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    let sizes: Vec<u32> = cover::COVER_SIZES
+        .into_iter()
+        .filter(|px| !existing.contains(&i64::from(*px)))
+        .collect();
+    if sizes.is_empty() {
+        return Ok(format!("skipped, asset {asset_id} has every size"));
+    }
+
+    let data = asset
+        .operator(&ctx.pool)
+        .await?
+        .read(&asset.path)
+        .await?
+        .to_vec();
+    let rendered = {
+        let sizes = sizes.clone();
+        tokio::task::spawn_blocking(move || cover::render(&data, &sizes)).await?
+    };
+    let rendered = match rendered {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            // Can't decode, every size serves the original
+            tracing::warn!("can't decode cover {asset_id}: {err}");
+            sizes.iter().map(|&px| (px, None)).collect()
+        }
+    };
+
+    let Some(backend) = StorageBackend::get_by_name(&asset.storage_backend_name, &ctx.pool).await?
+    else {
+        bail!("no backend {}", asset.storage_backend_name);
+    };
+    let mut made = Vec::new();
+    for (px, data) in rendered {
+        let variant_id = match data {
+            Some(data) => {
+                let variant =
+                    Asset::store_new(&backend, "image/jpeg", Bytes::from(data), &ctx.pool).await?;
+                made.push(format!("{px}px {}", variant.path));
+                variant.id
+            }
+            None => {
+                made.push(format!("{px}px original"));
+                asset_id
+            }
+        };
+        let px = i64::from(px);
+        sqlx::query!(
+            "INSERT OR IGNORE INTO asset_variants (source_asset_id, max_px, asset_id) VALUES ($1, $2, $3)",
+            asset_id,
+            px,
+            variant_id
+        )
+        .execute(&ctx.pool)
+        .await?;
+    }
+    Ok(format!("cover {asset_id}: {}", made.join(", ")))
+}
+
 async fn delete_blob(ctx: &Ctx, backend: &str, path: &str) -> Result<String> {
     if !path.starts_with("media/") {
         bail!("refusing to delete {path}, it's outside media/");
@@ -392,7 +531,7 @@ async fn delete_blob(ctx: &Ctx, backend: &str, path: &str) -> Result<String> {
 async fn load_file_tags(ctx: &Ctx, track_id: i64) -> Result<Option<FileTags>> {
     let Some(track) = sqlx::query!(
         r#"
-        SELECT t.title, t.track_no, t.disc_no, t.album_id, al.title AS "album?", al.year, al.cover_asset_id
+        SELECT t.title, t.track_no, t.disc_no, t.album_id, al.title AS "album?", al.year, COALESCE(t.cover_asset_id, al.cover_asset_id) AS cover_asset_id
         FROM tracks t LEFT JOIN albums al ON al.id = t.album_id
         WHERE t.id = $1
         "#,

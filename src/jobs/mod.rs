@@ -1,5 +1,6 @@
 //! Persistent job queue in SQLite, worked by two lanes: transcodes and everything else
 
+mod cover;
 mod file_tags;
 mod handlers;
 pub mod media;
@@ -14,6 +15,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::{config::Config, db};
 
 const MAX_ATTEMPTS: i64 = 5;
+const COVER_SIZE_COUNT: i64 = cover::COVER_SIZES.len() as i64;
 const GENERAL_CONCURRENCY: usize = 2;
 const IDLE_POLL: Duration = Duration::from_secs(30);
 /// Old files outlive presigned urls handed out for them
@@ -35,6 +37,10 @@ pub enum Job {
     WriteTags { track_id: i64 },
     /// Delete a stored file, only ever under `media/`
     DeleteBlob { backend: String, path: String },
+    /// Resized copies of an album cover
+    CoverVariants { asset_id: i64 },
+    /// Store a track's embedded art if it isn't the album's
+    TrackCover { track_id: i64 },
 }
 
 impl Job {
@@ -45,15 +51,21 @@ impl Job {
             Job::Transcode { .. } => "transcode",
             Job::WriteTags { .. } => "write_tags",
             Job::DeleteBlob { .. } => "delete_blob",
+            Job::CoverVariants { .. } => "cover_variants",
+            Job::TrackCover { .. } => "track_cover",
         }
     }
 
     fn dedupe_key(&self) -> String {
         match self {
-            Job::MigrateCopy { asset_id } | Job::Probe { asset_id } => {
+            Job::MigrateCopy { asset_id }
+            | Job::Probe { asset_id }
+            | Job::CoverVariants { asset_id } => {
                 format!("{}:asset:{asset_id}", self.kind())
             }
-            Job::Transcode { track_id } | Job::WriteTags { track_id } => {
+            Job::Transcode { track_id }
+            | Job::WriteTags { track_id }
+            | Job::TrackCover { track_id } => {
                 format!("{}:track:{track_id}", self.kind())
             }
             Job::DeleteBlob { backend, path } => format!("{}:{backend}:{path}", self.kind()),
@@ -221,10 +233,29 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
         transcodes += 1;
     }
 
+    let covers = sqlx::query_scalar!(
+        r#"
+        SELECT DISTINCT al.cover_asset_id AS "id!" FROM albums al
+        WHERE al.cover_asset_id IS NOT NULL
+        AND (SELECT COUNT(*) FROM asset_variants v WHERE v.source_asset_id = al.cover_asset_id) < $1
+        "#,
+        COVER_SIZE_COUNT
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    for asset_id in &covers {
+        Job::CoverVariants {
+            asset_id: *asset_id,
+        }
+        .enqueue(&ctx.pool)
+        .await?;
+    }
+
     tracing::info!(
-        "backfill queued {} copies, {} probes, {transcodes} transcodes",
+        "backfill queued {} copies, {} probes, {transcodes} transcodes, {} cover sizes",
         legacy.len(),
-        unprobed.len()
+        unprobed.len(),
+        covers.len()
     );
     Ok(())
 }

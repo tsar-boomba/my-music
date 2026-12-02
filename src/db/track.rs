@@ -13,6 +13,8 @@ pub struct Track {
     pub disc_no: Option<i64>,
     pub track_no: Option<i64>,
     pub duration_ms: Option<i64>,
+    /// Own art when it differs from the album's
+    pub cover_asset_id: Option<i64>,
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
     pub created_at: jiff::civil::DateTime,

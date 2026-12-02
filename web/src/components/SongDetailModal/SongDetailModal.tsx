@@ -4,7 +4,8 @@ import { apiSend } from '../../api';
 import { TrackPatch } from '../../types/TrackPatch';
 import { useLibrary } from '../../utils/maps';
 import { plainTag, Tag } from '../Tag';
-import { openModal } from '@mantine/modals';
+import { closeAllModals, openModal } from '@mantine/modals';
+import { useNavigate } from 'react-router';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
@@ -16,6 +17,11 @@ type Props = {
 
 export const SongDetailModal = ({ track, album }: Props) => {
 	const { library, mutate } = useLibrary();
+	const navigate = useNavigate();
+	const goTo = (path: string) => () => {
+		closeAllModals();
+		navigate(path);
+	};
 	// The prop is a snapshot, edits show up in the library
 	const live = library?.tracks.get(track.id) ?? track;
 	const [saving, setSaving] = useState(false);
@@ -35,15 +41,17 @@ export const SongDetailModal = ({ track, album }: Props) => {
 
 	return (
 		<Stack align='center'>
-			{album && <AlbumCover track={track} album={album} width={'100%'} height={'fit-content'} maxWidth={260} maxHeight={260} />}
+			{album && <AlbumCover track={track} album={album} size={700} width={'100%'} height={'fit-content'} maxWidth={260} maxHeight={260} />}
 			<Text size='xl' fw={600}>{track.title}</Text>
 			<Group gap='xs' w='100%' style={{ alignSelf: 'flex-start' }}>
 				{library ? (
 					<>
-						{album && <Tag tag={plainTag(album.title)} />}
+						{album && <Tag tag={plainTag(album.title)} onClick={goTo(`/albums/${album.id}`)} />}
 						{track.artistIds.map((id) => {
 							const artist = library.artists.get(id);
-							return artist ? <Tag key={`artist-${id}`} tag={plainTag(artist.name)} /> : null;
+							return artist ? (
+								<Tag key={`artist-${id}`} tag={plainTag(artist.name)} onClick={goTo(`/artists/${id}`)} />
+							) : null;
 						})}
 						{live.tagIds.map((id) => {
 							const tag = library.tags.get(id);

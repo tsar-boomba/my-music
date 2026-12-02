@@ -5,4 +5,8 @@ export type UploadFile = { id: number, name: string,
 /**
  * waiting | downloading | ready | duplicate | error
  */
-status: string, error: string | null, duplicateOfTrackId: number | null, meta: UploadMeta | null, };
+status: string, error: string | null, duplicateOfTrackId: number | null, 
+/**
+ * For album covers, has no meta
+ */
+isImage: boolean, meta: UploadMeta | null, };

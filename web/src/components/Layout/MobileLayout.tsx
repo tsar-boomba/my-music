@@ -7,7 +7,7 @@ import {
 	useMantineColorScheme,
 } from '@mantine/core';
 import { ReactNode, useCallback } from 'react';
-import { TbHome2, TbPlus, TbSettings } from 'react-icons/tb';
+import { TbHome2, TbPlus, TbSettings, TbDisc } from 'react-icons/tb';
 import { useLocation, useNavigate } from 'react-router';
 import * as classes from './MobileLayout.css';
 import { CgMoon, CgSun } from 'react-icons/cg';
@@ -17,7 +17,7 @@ import { AddSongModal } from '../AddSongModal';
 
 export const TABS_HEIGHT = 50;
 
-type Page = 'home' | 'settings';
+type Page = 'home' | 'albums' | 'settings';
 const TABS: {
 	name: string;
 	path: string;
@@ -25,6 +25,7 @@ const TABS: {
 	page: Page;
 }[] = [
 	{ name: 'Home', path: '/', page: 'home', icon: <TbHome2 /> },
+	{ name: 'Albums', path: '/albums', page: 'albums', icon: <TbDisc /> },
 	{
 		name: 'Settings',
 		path: '/settings',
@@ -60,6 +61,8 @@ export const MobileLayout = ({
 
 	if (location.pathname.includes('settings')) {
 		tab = 'settings';
+	} else if (location.pathname.includes('albums') || location.pathname.includes('artists')) {
+		tab = 'albums';
 	}
 
 	return (

@@ -1,3 +1,4 @@
+import { useLibrary } from '../../utils/maps';
 import { RefObject, useEffect, useRef, useState } from 'react';
 import { assetUrl, streamUrl } from '../../api';
 import { LibraryTrack } from '../../types/LibraryTrack';
@@ -85,6 +86,11 @@ export const Playback = ({
 	peekPrev,
 }: Props) => {
 	const audioRef = useRef<HTMLAudioElement>(new Audio());
+	const { library } = useLibrary();
+	const artistNames = track.artistIds
+		.map((id) => library?.artists.get(id)?.name)
+		.filter(Boolean)
+		.join(', ');
 	const [duration, setDuration] = useState<number | null>(null);
 	const [played, setPlayed] = useState<{ percent: number; seconds: number }>({
 		percent: 0,
@@ -335,19 +341,18 @@ export const Playback = ({
 		audio.src = streamUrl(track.id);
 
 		if (MEDIA_SESSION) {
+			const cover = track.coverAssetId ?? album?.coverAssetId;
 			navigator.mediaSession.metadata = new MediaMetadata({
 				title: track.title,
-				artist: `Ibomb's Music`,
-				artwork: [
-					{
-						src:
-							album?.coverAssetId != null
-								? assetUrl(album.coverAssetId)
-								: DEFAULT_MEDIA_SESSION_IMAGE,
-						type: 'image/svg+xml',
-					},
-				],
-				// TODO: populate other media data (artists, album, album cover)
+				artist: artistNames || `Ibomb's Music`,
+				album: album?.title ?? '',
+				artwork:
+					cover != null
+						? [
+								{ src: assetUrl(cover, 300), sizes: '300x300' },
+								{ src: assetUrl(cover, 700), sizes: '700x700' },
+							]
+						: [{ src: DEFAULT_MEDIA_SESSION_IMAGE, type: 'image/svg+xml' }],
 			});
 		}
 

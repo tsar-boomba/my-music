@@ -35,7 +35,7 @@ pub struct FileTags {
     pub disc_no: Option<u32>,
     /// None leaves the file's date alone
     pub year: Option<u16>,
-    /// (data, mime), None leaves the file's cover alone
+    /// (data, mime), only added to files without a cover. Tracks can have their own art
     pub cover: Option<(Vec<u8>, String)>,
     pub user_tags: Vec<String>,
 }
@@ -52,28 +52,26 @@ pub fn write(path: &Path, tags: &FileTags) -> Result<bool> {
         Some(FileType::Flac) => {
             let mut f = FlacFile::read_from(&mut file, parse)?;
             // Flac keeps covers outside the comments
-            if tags.cover.is_some() {
-                f.remove_picture_type(PictureType::CoverFront);
-            }
+            let has_cover = !f.pictures().is_empty();
             let vc = f.remove_vorbis_comments().unwrap_or_default();
-            f.set_vorbis_comments(vorbis(vc, tags));
+            f.set_vorbis_comments(vorbis(vc, tags, has_cover));
             save(f, &mut file)?;
         }
         Some(FileType::Vorbis) => {
             let mut f = VorbisFile::read_from(&mut file, parse)?;
             let vc = std::mem::take(f.vorbis_comments_mut());
-            f.set_vorbis_comments(vorbis(vc, tags));
+            f.set_vorbis_comments(vorbis(vc, tags, false));
             save(f, &mut file)?;
         }
         Some(FileType::Opus) => {
             let mut f = OpusFile::read_from(&mut file, parse)?;
             let vc = std::mem::take(f.vorbis_comments_mut());
-            f.set_vorbis_comments(vorbis(vc, tags));
+            f.set_vorbis_comments(vorbis(vc, tags, false));
             save(f, &mut file)?;
         }
         Some(FileType::Mpeg) => {
             let mut f = MpegFile::read_from(&mut file, parse)?;
-            let mut id3 = merge(f.remove_id3v2().unwrap_or_default(), tags);
+            let mut id3 = merge(f.remove_id3v2().unwrap_or_default(), tags, false);
             id3.remove_user_text(ID3_KEY);
             if !tags.user_tags.is_empty() {
                 // v2.4 multiple values are null separated
@@ -84,12 +82,8 @@ pub fn write(path: &Path, tags: &FileTags) -> Result<bool> {
         }
         Some(FileType::Mp4) => {
             let mut f = Mp4File::read_from(&mut file, parse)?;
-            let mut ilst = f.remove_ilst().unwrap_or_default();
-            // Mp4 covers have no type, so the old one would stay
-            if tags.cover.is_some() {
-                ilst.remove_pictures();
-            }
-            let mut ilst = merge(ilst, tags);
+            let ilst = f.remove_ilst().unwrap_or_default();
+            let mut ilst = merge(ilst, tags, false);
             let ident = AtomIdent::Freeform {
                 mean: MP4_MEAN.into(),
                 name: MP4_NAME.into(),
@@ -111,8 +105,8 @@ pub fn write(path: &Path, tags: &FileTags) -> Result<bool> {
     Ok(true)
 }
 
-fn vorbis(vc: VorbisComments, tags: &FileTags) -> VorbisComments {
-    let mut vc = merge(vc, tags);
+fn vorbis(vc: VorbisComments, tags: &FileTags, has_cover: bool) -> VorbisComments {
+    let mut vc = merge(vc, tags, has_cover);
     vc.remove(VORBIS_KEY).for_each(drop);
     for tag in &tags.user_tags {
         vc.push(VORBIS_KEY.into(), tag.clone());
@@ -121,16 +115,17 @@ fn vorbis(vc: VorbisComments, tags: &FileTags) -> VorbisComments {
 }
 
 /// Edits the standard fields through lofty's generic tag, keeping everything else
-fn merge<T>(concrete: T, tags: &FileTags) -> <T::Remainder as MergeTag>::Merged
+/// `has_cover` is for covers kept outside the tag
+fn merge<T>(concrete: T, tags: &FileTags, has_cover: bool) -> <T::Remainder as MergeTag>::Merged
 where
     T: SplitTag,
 {
     let (rest, mut tag) = concrete.split_tag();
-    apply(&mut tag, tags);
+    apply(&mut tag, tags, has_cover);
     rest.merge_tag(tag)
 }
 
-fn apply(tag: &mut Tag, tags: &FileTags) {
+fn apply(tag: &mut Tag, tags: &FileTags, has_cover: bool) {
     tag.set_title(tags.title.clone());
     match &tags.album {
         Some(album) => tag.set_album(album.clone()),
@@ -171,8 +166,11 @@ fn apply(tag: &mut Tag, tags: &FileTags) {
         });
     }
 
-    if let Some((data, mime)) = &tags.cover {
-        tag.remove_picture_type(PictureType::CoverFront);
+    // Never replaces art, each track can have its own
+    if let Some((data, mime)) = &tags.cover
+        && !has_cover
+        && tag.picture_count() == 0
+    {
         tag.push_picture(
             Picture::unchecked(data.clone())
                 .pic_type(PictureType::CoverFront)

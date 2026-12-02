@@ -3,7 +3,9 @@ export const BASE_URL = import.meta.env.DEV ? `http://${HOST}` : ''; // TODO: ge
 
 export const apiUrl = (path: string) => `${BASE_URL}/api${path}`;
 export const streamUrl = (trackId: number) => apiUrl(`/tracks/${trackId}/stream`);
-export const assetUrl = (assetId: number) => apiUrl(`/assets/${assetId}`);
+/** Covers have 300 and 700 sizes, the closest one at least this big is served */
+export const assetUrl = (assetId: number, size?: number) =>
+	apiUrl(`/assets/${assetId}${size ? `?size=${size}` : ''}`);
 export const staticUrl = (path: string) => `${BASE_URL}${path}`;
 
 export const fetcher = <JSON = unknown>(url: string): Promise<JSON> =>

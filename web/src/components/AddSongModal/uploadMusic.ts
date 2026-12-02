@@ -4,6 +4,7 @@ import { NewUpload } from '../../types/NewUpload';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
 import { CommitTrack } from '../../types/CommitTrack';
+import { AlbumCoverChoice } from '../../types/AlbumCoverChoice';
 
 const PARALLEL_UPLOADS = 3;
 
@@ -88,8 +89,8 @@ export const handleUpload = async (
 	return session;
 };
 
-export const commitUpload = (sessionId: number, tracks: CommitTrack[]) =>
-	apiSend<number[]>(`/uploads/${sessionId}/commit`, 'POST', { tracks });
+export const commitUpload = (sessionId: number, tracks: CommitTrack[], albumCovers: AlbumCoverChoice[]) =>
+	apiSend<number[]>(`/uploads/${sessionId}/commit`, 'POST', { tracks, albumCovers });
 
 export const discardUpload = (sessionId: number) => apiSend(`/uploads/${sessionId}`, 'DELETE');
 

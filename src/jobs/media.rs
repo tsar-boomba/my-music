@@ -96,6 +96,55 @@ pub async fn ffprobe(path: &Path) -> Result<ProbeInfo> {
     })
 }
 
+/// The embedded cover's bytes, if there is one
+pub async fn extract_cover(path: &Path) -> Result<Option<Vec<u8>>> {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("failed to spawn ffprobe")?;
+    if !probe.status.success() {
+        bail!("ffprobe failed: {}", last_line(&probe.stderr));
+    }
+    if probe.stdout.trim_ascii().is_empty() {
+        return Ok(None);
+    }
+
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("failed to spawn ffmpeg")?;
+    if !output.status.success() {
+        bail!("ffmpeg failed: {}", last_line(&output.stderr));
+    }
+    Ok(Some(output.stdout).filter(|data| !data.is_empty()))
+}
+
 pub async fn sha256_file(path: &Path) -> Result<String> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
