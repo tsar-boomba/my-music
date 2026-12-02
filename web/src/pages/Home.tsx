@@ -1,32 +1,36 @@
-import { apiUrl } from '../api';
 import {
-	ActionIcon,
+	Button,
 	Center,
+	Chip,
 	Group,
 	Loader,
-	Menu,
 	Paper,
+	ScrollArea,
 	Stack,
 	Text,
+	TextInput,
+	Title,
 	UnstyledButton,
 } from '@mantine/core';
 import { useViewportSize } from '@mantine/hooks';
+import { useState } from 'react';
+import { useNavigate } from 'react-router';
+import { TbPlus, TbSearch } from 'react-icons/tb';
 import { MOBILE_WIDTH } from '../components/Layout';
-import { useRef } from 'react';
-import { useLibrary } from '../utils/maps';
+import { LibraryMaps, matches, useLibrary } from '../utils/maps';
 import { useAuth } from '../utils/useAuth';
+import { usePlaylists, useRecentPlays } from '../utils/playlists';
 import { usePlayback } from '../components/Playback';
-import { modals } from '@mantine/modals';
-import { TbDots, TbTrash } from 'react-icons/tb';
-import { openSongDetailModal } from '../components/SongDetailModal/SongDetailModal';
-import { LibraryTrack } from '../types/LibraryTrack';
+import { AlbumCover } from '../components/Playback/AlbumCover';
+import { TrackList } from '../components/Library/TrackList';
+import { openAddToPlaylist } from '../components/Playlists/AddToPlaylistModal';
 
 export const Home = () => {
-	const { library, error, mutate } = useLibrary();
+	const { library, error } = useLibrary();
 	const { user } = useAuth();
 	const { width } = useViewportSize();
-	const ref = useRef<HTMLDivElement>(null);
-	const { startSession } = usePlayback();
+	const [query, setQuery] = useState('');
+	const [tagIds, setTagIds] = useState<string[]>([]);
 
 	if (error) {
 		return error.toString();
@@ -40,90 +44,114 @@ export const Home = () => {
 		);
 	}
 
-	const songs = library.tracksArray;
-
-	const createDeleteModal = (song: LibraryTrack) => () =>
-		modals.openConfirmModal({
-			title: `Delete ${song.title}`,
-			centered: true,
-			children: (
-				<Text size='sm'>Are you sure you want to delete this song?</Text>
-			),
-			labels: { confirm: 'Delete', cancel: 'Cancel' },
-			confirmProps: { color: 'red' },
-			onCancel: () => {},
-			onConfirm: async () => {
-				try {
-					const res = await fetch(apiUrl(`/tracks/${song.id}`), {
-						method: 'DELETE',
-						credentials: 'include',
-					});
-					if (res.ok) {
-						await mutate();
-						startSession({ songs: [], start: 0 });
-					}
-				} catch (e) {
-					console.error(e);
-				}
-			},
-		});
-
-	const renderedItems = songs.map((song, i) => {
-		const album =
-			song.albumId != null ? library.albums.get(song.albumId) : undefined;
-		return (
-			<UnstyledButton
-				key={song.id}
-				onClick={() => startSession({ songs, start: i })}
-			>
-				<Paper withBorder shadow='sm' p='sm'>
-					<Group wrap='nowrap' justify='space-between'>
-						<Text>{song.title}</Text>
-						{user.admin && (
-							<Menu shadow='md'>
-								<Menu.Target>
-									<ActionIcon
-										size='sm'
-										variant='subtle'
-										onClick={(e) => e.stopPropagation()}
-									>
-										<TbDots />
-									</ActionIcon>
-								</Menu.Target>
-								<Menu.Dropdown onClick={(e) => e.stopPropagation()}>
-									<Menu.Item
-										leftSection={<TbDots />}
-										onClick={() => openSongDetailModal({ track: song, album })}
-									>
-										Details
-									</Menu.Item>
-									<Menu.Item
-										c='red'
-										leftSection={<TbTrash />}
-										onClick={createDeleteModal(song)}
-									>
-										Delete
-									</Menu.Item>
-								</Menu.Dropdown>
-							</Menu>
-						)}
-					</Group>
-				</Paper>
-			</UnstyledButton>
-		);
-	});
-
-	if (width <= MOBILE_WIDTH) {
-		return (
-			<Stack p={12} gap={12} ref={ref}>
-				{renderedItems}
-			</Stack>
-		);
-	}
+	// Add order, like the original library
+	const songs = [...library.tracksArray].sort(
+		(a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id,
+	);
+	const search = query.trim().toLowerCase();
+	const filtering = !!search || !!tagIds.length;
+	const shown = songs.filter(
+		(song) =>
+			(!search || matches(song, search, library)) &&
+			tagIds.every((id) => song.tagIds.includes(Number(id))),
+	);
 
 	return (
-		<Group p={8} style={{ overflow: 'auto' }}>
-			{renderedItems}
-		</Group>
+		<Stack p='md'>
+			<TextInput
+				leftSection={<TbSearch />}
+				placeholder='Search songs, artists and albums'
+				value={query}
+				onChange={(e) => setQuery(e.target.value)}
+			/>
+			{!!library.tagsArray.length && (
+				<Chip.Group multiple value={tagIds} onChange={setTagIds}>
+					<Group gap='xs'>
+						{library.tagsArray.map((tag) => (
+							<Chip key={tag.id} value={String(tag.id)} size='xs'>
+								{tag.name}
+							</Chip>
+						))}
+					</Group>
+				</Chip.Group>
+			)}
+			{!filtering && <Playlists />}
+			{!filtering && <RecentlyPlayed library={library} />}
+			<Group justify='space-between'>
+				<Title order={4}>{filtering ? `${shown.length} Results` : 'All Songs'}</Title>
+				{filtering && !!shown.length && (
+					<Button variant='default' size='xs' onClick={() => openAddToPlaylist(shown.map((s) => s.id))}>
+						Add All to Playlist
+					</Button>
+				)}
+			</Group>
+			<TrackList tracks={shown} wrap={width > MOBILE_WIDTH} />
+		</Stack>
+	);
+};
+
+const Playlists = () => {
+	const { data: playlists } = usePlaylists();
+	const navigate = useNavigate();
+
+	return (
+		<Stack gap='xs'>
+			<Group justify='space-between'>
+				<Title order={4}>Playlists</Title>
+				<Button variant='default' size='xs' leftSection={<TbPlus />} onClick={() => openAddToPlaylist([])}>
+					New
+				</Button>
+			</Group>
+			{playlists === undefined ? (
+				<Loader size='sm' />
+			) : playlists.length ? (
+				<Group gap='sm'>
+					{playlists.map((playlist) => (
+						<UnstyledButton key={playlist.id} onClick={() => navigate(`/playlists/${playlist.id}`)}>
+							<Paper withBorder shadow='sm' p='sm'>
+								<Text fw={600}>{playlist.name}</Text>
+								<Text size='sm' c='dimmed'>
+									{playlist.trackIds.length} songs
+								</Text>
+							</Paper>
+						</UnstyledButton>
+					))}
+				</Group>
+			) : (
+				<Text c='dimmed'>No playlists yet, add songs to one from their menu</Text>
+			)}
+		</Stack>
+	);
+};
+
+const RecentlyPlayed = ({ library }: { library: LibraryMaps }) => {
+	const { data: plays } = useRecentPlays();
+	const { startSession } = usePlayback();
+	const tracks = plays?.flatMap((play) => library.tracks.get(play.trackId) ?? []) ?? [];
+	if (!tracks.length) return null;
+
+	return (
+		<Stack gap='xs'>
+			<Title order={4}>Recently Played</Title>
+			<ScrollArea type='auto' offsetScrollbars>
+				<Group gap='md' wrap='nowrap' align='start'>
+					{tracks.map((track, i) => (
+						<UnstyledButton key={track.id} onClick={() => startSession({ songs: tracks, start: i })}>
+							<Stack gap={4} w={120}>
+								<AlbumCover
+									track={track}
+									album={track.albumId != null ? library.albums.get(track.albumId) : undefined}
+									width={120}
+									height={120}
+								/>
+								<Text size='sm' lineClamp={2}>
+									{track.title}
+								</Text>
+							</Stack>
+						</UnstyledButton>
+					))}
+				</Group>
+			</ScrollArea>
+		</Stack>
 	);
 };

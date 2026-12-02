@@ -43,6 +43,13 @@ export const useLibrary = (): {
 	return { library, error, mutate };
 };
 
+/** Title, artists or album, query lowercased */
+export const matches = (track: LibraryTrack, query: string, library: LibraryMaps) => {
+	const album = track.albumId != null ? library.albums.get(track.albumId)?.title : undefined;
+	const artists = track.artistIds.map((id) => library.artists.get(id)?.name);
+	return [track.title, album, ...artists].some((text) => text?.toLowerCase().includes(query));
+};
+
 // Same choice the server makes for /tracks/{id}/stream
 export const pickRendition = (
 	renditions: Rendition[],

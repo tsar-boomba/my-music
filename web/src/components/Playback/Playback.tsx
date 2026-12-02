@@ -1,4 +1,5 @@
 import { usePreferOriginal } from '../../utils/usePreferOriginal';
+import { recordPlay } from '../../utils/playlists';
 import { useLibrary } from '../../utils/maps';
 import { RefObject, useEffect, useRef, useState } from 'react';
 import { assetUrl, streamUrl } from '../../api';
@@ -338,6 +339,25 @@ export const Playback = ({
 			audio.src = '';
 		};
 	}, []);
+
+	// Counts as played after 30s of listening, or half of a shorter song. Seeks don't count
+	useEffect(() => {
+		const audio = audioRef.current;
+		let last = audio.currentTime;
+		let listened = 0;
+		let recorded = false;
+		const onTimeUpdate = () => {
+			const delta = audio.currentTime - last;
+			last = audio.currentTime;
+			if (delta > 0 && delta < 2) listened += delta;
+			if (!recorded && listened >= Math.min(30, (audio.duration || Infinity) / 2)) {
+				recorded = true;
+				recordPlay(track.id).catch(console.error);
+			}
+		};
+		audio.addEventListener('timeupdate', onTimeUpdate);
+		return () => audio.removeEventListener('timeupdate', onTimeUpdate);
+	}, [track.id]);
 
 	// Handle track changes
 	useEffect(() => {

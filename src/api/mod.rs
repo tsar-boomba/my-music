@@ -3,6 +3,7 @@ mod crud;
 mod edit;
 pub mod audio;
 mod jobs;
+mod playlists;
 mod uploads;
 
 use std::{
@@ -69,6 +70,11 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/jobs", get(jobs::status))
         .route("/jobs/backfill", post(jobs::backfill))
         .route("/jobs/retry-failed", post(jobs::retry_failed))
+        .route("/playlists", get(playlists::list).post(playlists::create))
+        .route("/playlists/{id}", patch(playlists::patch).delete(playlists::delete))
+        .route("/playlists/{id}/tracks", post(playlists::add_tracks))
+        .route("/plays", post(playlists::record_play))
+        .route("/plays/recent", get(playlists::recent_plays))
         .route("/users", get(crud::get_users).post(crud::create_user))
         .with_state(state);
 

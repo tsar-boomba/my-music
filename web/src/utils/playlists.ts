@@ -1,0 +1,54 @@
+import useSWR, { mutate } from 'swr';
+import { apiFetcher, apiSend } from '../api';
+import { Playlist } from '../types/Playlist';
+import { PlaylistInput } from '../types/PlaylistInput';
+import { RecentPlay } from '../types/RecentPlay';
+
+export const usePlaylists = () => useSWR<Playlist[]>('/playlists', apiFetcher);
+
+export const useRecentPlays = () => useSWR<RecentPlay[]>('/plays/recent', apiFetcher);
+
+const refresh = () => mutate('/playlists');
+
+export const createPlaylist = async (input: PlaylistInput) => {
+	const playlist = await apiSend<Playlist>('/playlists', 'POST', input);
+	await refresh();
+	return playlist;
+};
+
+/** Shows the change right away, the server's answer replaces it */
+export const updatePlaylist = async (id: number, input: PlaylistInput) => {
+	await mutate<Playlist[]>(
+		'/playlists',
+		async () => {
+			await apiSend<Playlist>(`/playlists/${id}`, 'PATCH', input);
+			return undefined;
+		},
+		{
+			optimisticData: (current) =>
+				current?.map((p) =>
+					p.id === id
+						? { ...p, name: input.name?.trim() || p.name, trackIds: input.trackIds ?? p.trackIds }
+						: p,
+				) ?? [],
+			rollbackOnError: true,
+			populateCache: false,
+			revalidate: true,
+		},
+	);
+};
+
+export const addToPlaylist = async (id: number, trackIds: number[]) => {
+	await apiSend<Playlist>(`/playlists/${id}/tracks`, 'POST', { trackIds });
+	await refresh();
+};
+
+export const deletePlaylist = async (id: number) => {
+	await apiSend(`/playlists/${id}`, 'DELETE');
+	await refresh();
+};
+
+export const recordPlay = async (trackId: number) => {
+	await apiSend('/plays', 'POST', { trackId });
+	await mutate('/plays/recent');
+};
