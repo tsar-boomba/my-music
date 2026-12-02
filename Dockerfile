@@ -18,7 +18,8 @@ RUN curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o 
 # 3. Rust Chef Stage
 FROM lukemathwalker/cargo-chef:0.1.78-rust-1-slim-bookworm AS chef
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends sqlite3 && rm -rf /var/lib/apt/lists/*
+# cmake and g++ build libopus for the radio
+RUN apt-get update && apt-get install -y --no-install-recommends sqlite3 cmake make g++ && rm -rf /var/lib/apt/lists/*
 # DB only exists so sqlx's query! macros can check queries at compile time
 ENV DATABASE_URL=sqlite:///my-music-data/db
 RUN mkdir -p /my-music-data
