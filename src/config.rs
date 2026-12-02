@@ -222,7 +222,7 @@ fn default_radio_config() -> Option<RadioConfig> {
     if cfg!(debug_assertions) {
         Some(RadioConfig {
             name: default_radio_name(),
-            path: default_radio_path(),
+            path: "my-music-dev".into(),
             relay: "https://cdn.moq.dev/anon/moq-radio/test".parse().unwrap()
         })
     } else {
