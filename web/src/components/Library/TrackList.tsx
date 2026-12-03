@@ -1,15 +1,20 @@
-import { ActionIcon, Center, Group, Menu, Paper, Stack, Text, UnstyledButton } from '@mantine/core';
+import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
-import { ReactNode } from 'react';
+import { ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
 import { TbDots, TbGripVertical, TbInfoCircle, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
-import { usePlayback } from '../Playback';
+import { usePlayback, usePlayingTrackId } from '../Playback';
+import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { apiSend } from '../../api';
-import { useLibrary } from '../../utils/maps';
+import { artistNames, useLibrary } from '../../utils/maps';
 import { useAuth } from '../../utils/useAuth';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
+import * as classes from './Library.css';
+
+/** Rows rendered at first, and added each time the end comes near */
+const BATCH = 60;
 
 const formatDuration = (ms: number) => {
 	const seconds = Math.round(ms / 1000);
@@ -32,45 +37,87 @@ const dragIds = (tracks: LibraryTrack[]) => {
 	});
 };
 
-/** Clicking a track plays the whole list from it */
+/** Clicking a track plays the whole list from it. Numbered lists are an album's, so no covers */
 export const TrackList = ({
 	tracks,
 	numbered,
-	wrap,
 	actions,
 }: {
 	tracks: LibraryTrack[];
 	numbered?: boolean;
-	/** Flow songs side by side, like the old home page */
-	wrap?: boolean;
 	actions?: ListActions;
 }) => {
 	const { startSession } = usePlayback();
-	const row = (track: LibraryTrack, i: number, handle?: ReactNode) => (
-		<UnstyledButton key={`${track.id}-${i}`} w='100%' onClick={() => startSession({ songs: tracks, start: i })}>
-			<Paper withBorder shadow='sm' p='sm'>
-				<Group wrap='nowrap' justify='space-between'>
-					<Group wrap='nowrap' gap='sm'>
-						{handle}
-						{numbered && (
-							<Text c='dimmed' w={24} ta='right'>
-								{track.trackNo ?? ''}
-							</Text>
-						)}
-						<Text>{track.title}</Text>
-					</Group>
-					<Group wrap='nowrap' gap='xs'>
-						{!wrap && track.durationMs != null && <Text c='dimmed'>{formatDuration(track.durationMs)}</Text>}
-						<TrackMenu track={track} index={i} actions={actions} />
-					</Group>
-				</Group>
-			</Paper>
-		</UnstyledButton>
-	);
+	const { library } = useLibrary();
+	const { user } = useAuth({ allowAnon: true });
+	const playingId = usePlayingTrackId();
+	const [limit, setLimit] = useState(BATCH);
+	const end = useRef<HTMLDivElement>(null);
+
+	// Long lists render as they're scrolled to, not all at once
+	useEffect(() => {
+		if (!end.current) return;
+		const observer = new IntersectionObserver(
+			([entry]) => entry.isIntersecting && setLimit((n) => n + BATCH * 2),
+			{ rootMargin: '1000px' },
+		);
+		observer.observe(end.current);
+		return () => observer.disconnect();
+	}, [limit >= tracks.length]);
+
+	const row = (track: LibraryTrack, i: number, handle?: ReactNode, dragging?: boolean) => {
+		const album = track.albumId != null ? library?.albums.get(track.albumId) : undefined;
+		const artists = library ? artistNames(library, track) : '';
+		const isPlaying = track.id === playingId;
+		return (
+			<div
+				key={`${track.id}-${i}`}
+				role='button'
+				className={classes.row}
+				data-dragging={dragging || undefined}
+				onClick={() => startSession({ songs: tracks, start: i })}
+			>
+				{handle}
+				{numbered ? (
+					<Text
+						c={isPlaying ? undefined : 'dimmed'}
+						w={24}
+						ta='right'
+						size='sm'
+						className={isPlaying ? classes.playing : undefined}
+					>
+						{track.trackNo ?? ''}
+					</Text>
+				) : (
+					<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
+				)}
+				<Box flex={1} miw={0}>
+					<Text truncate className={isPlaying ? classes.playing : undefined}>
+						{track.title}
+					</Text>
+					{!!artists && (
+						<Text size='sm' c='dimmed' truncate>
+							{numbered ? artists : [artists, album?.title].filter(Boolean).join(' · ')}
+						</Text>
+					)}
+				</Box>
+				{track.durationMs != null && (
+					<Text size='sm' c='dimmed' visibleFrom='xs'>
+						{formatDuration(track.durationMs)}
+					</Text>
+				)}
+				{user && <TrackMenu track={track} index={i} actions={actions} />}
+			</div>
+		);
+	};
 
 	if (!actions) {
-		const items = tracks.map((track, i) => row(track, i));
-		return wrap ? <Group gap='sm'>{items}</Group> : <Stack gap='xs'>{items}</Stack>;
+		return (
+			<div>
+				{tracks.slice(0, limit).map((track, i) => row(track, i))}
+				{limit < tracks.length && <div ref={end} />}
+			</div>
+		);
 	}
 
 	const ids = dragIds(tracks);
@@ -87,14 +134,21 @@ export const TrackList = ({
 					<div ref={provided.innerRef} {...provided.droppableProps}>
 						{tracks.map((track, i) => (
 							<Draggable key={ids[i]} draggableId={ids[i]} index={i}>
-								{(drag) => (
-									<div ref={drag.innerRef} {...drag.draggableProps} style={{ ...drag.draggableProps.style, paddingBottom: 'var(--mantine-spacing-xs)' }}>
+								{(drag, state) => (
+									<div ref={drag.innerRef} {...drag.draggableProps}>
 										{row(
 											track,
 											i,
-											<Center {...drag.dragHandleProps} c='dimmed' onClick={(e) => e.stopPropagation()}>
+											<Center
+												{...drag.dragHandleProps}
+												c='dimmed'
+												px={4}
+												style={{ alignSelf: 'stretch', touchAction: 'none' }}
+												onClick={(e) => e.stopPropagation()}
+											>
 												<TbGripVertical />
 											</Center>,
+											state.isDragging,
 										)}
 									</div>
 								)}
@@ -108,15 +162,31 @@ export const TrackList = ({
 	);
 };
 
-const TrackMenu = ({
-	track,
-	index,
-	actions,
-}: {
+type MenuProps = {
 	track: LibraryTrack;
 	index: number;
 	actions?: ListActions;
-}) => {
+};
+
+/** Just a button until it's first tapped, a menu per row makes long lists slow */
+const TrackMenu = (props: MenuProps) => {
+	const [armed, setArmed] = useState(false);
+	if (armed) return <OpenTrackMenu {...props} />;
+	return (
+		<ActionIcon
+			size='lg'
+			aria-label='More'
+			onClick={(e) => {
+				e.stopPropagation();
+				setArmed(true);
+			}}
+		>
+			<TbDots size={18} />
+		</ActionIcon>
+	);
+};
+
+const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 	const { library, mutate } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
 	const { startSession } = usePlayback();
@@ -148,10 +218,10 @@ const TrackMenu = ({
 
 	if (!user) return null;
 	return (
-		<Menu shadow='md'>
+		<Menu position='bottom-end' defaultOpened>
 			<Menu.Target>
-				<ActionIcon size='sm' variant='subtle' onClick={(e) => e.stopPropagation()}>
-					<TbDots />
+				<ActionIcon size='lg' aria-label='More' onClick={(e) => e.stopPropagation()}>
+					<TbDots size={18} />
 				</ActionIcon>
 			</Menu.Target>
 			<Menu.Dropdown onClick={(e) => e.stopPropagation()}>

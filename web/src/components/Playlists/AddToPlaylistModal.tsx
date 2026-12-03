@@ -1,4 +1,5 @@
-import { Button, Center, Group, Loader, Paper, Stack, Text, TextInput, UnstyledButton } from '@mantine/core';
+import { Button, Center, Group, Loader, Stack, Text, TextInput, UnstyledButton } from '@mantine/core';
+import * as classes from '../Library/Library.css';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useState } from 'react';
 import { addToPlaylist, createPlaylist, usePlaylists } from '../../utils/playlists';
@@ -36,19 +37,20 @@ const AddToPlaylistModal = ({ trackIds }: { trackIds: number[] }) => {
 	}
 
 	return (
-		<Stack gap='xs'>
+		<Stack gap={4}>
 			{!!trackIds.length && playlists.map((playlist) => (
 				<UnstyledButton
 					key={playlist.id}
 					disabled={saving}
+					className={classes.row}
 					onClick={() => run(() => addToPlaylist(playlist.id, trackIds))}
 				>
-					<Paper withBorder p='sm'>
-						<Group justify='space-between' wrap='nowrap'>
-							<Text>{playlist.name}</Text>
-							<Text c='dimmed'>{playlist.trackIds.length} songs</Text>
-						</Group>
-					</Paper>
+					<Text flex={1} truncate>
+						{playlist.name}
+					</Text>
+					<Text size='sm' c='dimmed'>
+						{playlist.trackIds.length} songs
+					</Text>
 				</UnstyledButton>
 			))}
 			<Group align='end' wrap='nowrap'>

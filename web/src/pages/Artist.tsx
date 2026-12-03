@@ -1,4 +1,7 @@
-import { Center, Loader, Stack, Title } from '@mantine/core';
+import { Button, Center, Loader, Stack, Title } from '@mantine/core';
+import { TbPlayerPlayFilled } from 'react-icons/tb';
+import { PageHeader } from '../components/Library/PageHeader';
+import { usePlayback } from '../components/Playback';
 import { useParams } from 'react-router';
 import { useLibrary } from '../utils/maps';
 import { AlbumGrid } from '../components/Library/AlbumGrid';
@@ -7,6 +10,7 @@ import { TrackList } from '../components/Library/TrackList';
 export const Artist = () => {
 	const { id } = useParams();
 	const { library, error } = useLibrary();
+	const { startSession } = usePlayback();
 
 	if (error) {
 		return error.toString();
@@ -36,10 +40,26 @@ export const Artist = () => {
 		.sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title));
 
 	return (
-		<Stack p='md'>
-			<Title order={2}>{artist.name}</Title>
-			{!!albums.length && <AlbumGrid albums={albums} />}
-			<TrackList tracks={tracks} />
+		<Stack p='md' gap='lg'>
+			<PageHeader title={artist.name} subtitle={`${tracks.length} songs`}>
+				<Button
+					leftSection={<TbPlayerPlayFilled />}
+					disabled={!tracks.length}
+					onClick={() => startSession({ songs: tracks, start: 0 })}
+				>
+					Play
+				</Button>
+			</PageHeader>
+			{!!albums.length && (
+				<Stack gap='sm'>
+					<Title order={4}>Albums</Title>
+					<AlbumGrid albums={albums} subtitle={(album) => (album.year ? String(album.year) : '')} />
+				</Stack>
+			)}
+			<Stack gap='xs'>
+				<Title order={4}>Songs</Title>
+				<TrackList tracks={tracks} />
+			</Stack>
 		</Stack>
 	);
 };

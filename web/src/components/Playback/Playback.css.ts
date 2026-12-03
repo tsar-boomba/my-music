@@ -1,14 +1,119 @@
 import { style } from '@vanilla-extract/css';
-import { vars } from '../../theme';
+import { hover, line } from '../../theme.css';
 
-export const base = style({
-	backgroundColor:
-		'light-dark(var(--mantine-color-body), var(--mantine-color-body))',
-	boxShadow: vars.shadows.sm,
-	borderTop: `1px solid ${vars.colors.dark[4]}`,
-	[vars.lightSelector]: {
-		borderTop: `1px solid ${vars.colors.gray[3]}`,
+/** How often the web player reports the position, bars animate over it */
+const POSITION_MS = 250;
+
+export const bar = style({
+	display: 'grid',
+	gridTemplateColumns: 'minmax(0, 1fr) minmax(300px, 560px) minmax(0, 1fr)',
+	alignItems: 'center',
+	gap: 'var(--mantine-spacing-lg)',
+	padding: '10px var(--mantine-spacing-md)',
+});
+
+export const time = style({
+	fontSize: 'var(--mantine-font-size-xs)',
+	color: 'var(--mantine-color-dimmed)',
+	fontVariantNumeric: 'tabular-nums',
+});
+
+export const scrubber = style({
+	position: 'relative',
+	padding: '8px 0',
+	cursor: 'pointer',
+	touchAction: 'none',
+	selectors: {
+		'&[data-disabled]': { cursor: 'default' },
 	},
-	padding: vars.spacing.xs,
-	pointerEvents: 'auto',
+});
+
+export const thumb = style({
+	position: 'absolute',
+	top: '50%',
+	width: 12,
+	height: 12,
+	borderRadius: '50%',
+	background: 'var(--mantine-primary-color-filled)',
+	transform: 'translate(-50%, -50%) scale(0)',
+	transition: `transform 100ms, left ${POSITION_MS}ms linear`,
+	selectors: {
+		[`${scrubber}:hover &, ${scrubber}[data-dragging] &, ${scrubber}[data-touch] &`]: {
+			transform: 'translate(-50%, -50%) scale(1)',
+		},
+		[`${scrubber}[data-dragging] &`]: { transition: 'none' },
+	},
+});
+
+export const rail = style({
+	position: 'relative',
+	height: 4,
+	borderRadius: 2,
+	overflow: 'hidden',
+	backgroundColor: line,
+});
+
+export const buffered = style({
+	position: 'absolute',
+	inset: '0 auto 0 0',
+	backgroundColor: 'light-dark(var(--mantine-color-gray-4), var(--mantine-color-dark-3))',
+});
+
+export const played = style({
+	position: 'absolute',
+	inset: '0 auto 0 0',
+	backgroundColor: 'var(--mantine-primary-color-filled)',
+	transition: `width ${POSITION_MS}ms linear`,
+	selectors: {
+		[`${scrubber}[data-dragging] &`]: { transition: 'none' },
+	},
+});
+
+export const source = style({
+	cursor: 'pointer',
+	border: 'none',
+	flexShrink: 0,
+});
+
+export const mini = style({
+	position: 'relative',
+	display: 'flex',
+	alignItems: 'center',
+	gap: 'var(--mantine-spacing-sm)',
+	width: '100%',
+	padding: '8px 8px 8px 10px',
+	cursor: 'pointer',
+	':active': { backgroundColor: hover },
+});
+
+export const miniProgress = style({
+	position: 'absolute',
+	top: -1,
+	left: 0,
+	height: 2,
+	backgroundColor: 'var(--mantine-primary-color-filled)',
+	transition: `width ${POSITION_MS}ms linear`,
+});
+
+export const sheetBody = style({
+	height: '100%',
+});
+
+export const sheet = style({
+	display: 'flex',
+	flexDirection: 'column',
+	justifyContent: 'space-between',
+	gap: 'var(--mantine-spacing-md)',
+	height: '100%',
+	padding: `calc(env(safe-area-inset-top) + 8px) var(--mantine-spacing-lg) calc(env(safe-area-inset-bottom) + var(--mantine-spacing-xl))`,
+});
+
+export const sheetCover = style({
+	flex: 1,
+	minHeight: 0,
+	display: 'flex',
+	alignItems: 'center',
+	justifyContent: 'center',
+	// Square, as big as fits
+	containerType: 'size',
 });

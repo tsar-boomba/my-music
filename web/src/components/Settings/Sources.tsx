@@ -1,7 +1,8 @@
 import useSWR from 'swr';
 import { apiFetcher } from '../../api';
 import { Asset } from '../../types/Asset';
-import { Center, Group, Loader, Paper, Stack, Text } from '@mantine/core';
+import { Box, Center, Loader, Stack, Text } from '@mantine/core';
+import * as classes from '../Library/Library.css';
 
 export const Sources = () => {
 	const { data: sources, error } = useSWR<Asset[]>('/assets', apiFetcher);
@@ -19,15 +20,17 @@ export const Sources = () => {
 	}
 
 	return (
-		<Stack align='center' p='md'>
-			<Group justify='center' align='stretch'>
-				{sources.map((source) => (
-					<Paper key={source.id} withBorder shadow='sm' p='md' maw={250}>
-						<Text fw={700}>{source.path}</Text>
-						<Text>Stored in: {source.storageBackendName}</Text>
-					</Paper>
-				))}
-			</Group>
+		<Stack gap={0} py='md'>
+			{sources.map((source) => (
+				<Box key={source.id} className={classes.item}>
+					<Text fw={600} style={{ overflowWrap: 'anywhere' }}>
+						{source.path}
+					</Text>
+					<Text size='sm' c='dimmed'>
+						Stored in {source.storageBackendName}
+					</Text>
+				</Box>
+			))}
 		</Stack>
 	);
 };

@@ -7,6 +7,7 @@ import { Users } from '../components/Settings/Users';
 import { Jobs } from '../components/Settings/Jobs';
 import { Playback } from '../components/Settings/Playback';
 import { Server } from '../components/Settings/Server';
+import * as classes from '../components/Library/Library.css';
 
 export const Settings = () => {
 	const {} = useAuth({ admin: true });
@@ -15,8 +16,8 @@ export const Settings = () => {
 		defaultValue: 'sources'
 	})
 
-	return <Tabs value={tab}>
-		<Tabs.List>
+	return <Tabs value={tab} p='md'>
+		<Tabs.List className={classes.tabs}>
 			<Tabs.Tab value='users' onClick={() => setTab('users')}>Users</Tabs.Tab>
 			<Tabs.Tab value='sources' onClick={() => setTab('sources')}>Sources</Tabs.Tab>
 			<Tabs.Tab value='tags' onClick={() => setTab('tags')}>Tags</Tabs.Tab>

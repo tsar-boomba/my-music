@@ -1,10 +1,11 @@
-import { Center, Group, Loader, Paper, Stack, Text, UnstyledButton } from '@mantine/core';
-import { useNavigate } from 'react-router';
+import { Avatar, Box, Center, Loader, Stack, Text } from '@mantine/core';
+import { Link } from 'react-router';
+import { TbChevronRight } from 'react-icons/tb';
 import { useLibrary } from '../utils/maps';
+import * as classes from '../components/Library/Library.css';
 
 export const Artists = () => {
 	const { library, error } = useLibrary();
-	const navigate = useNavigate();
 
 	if (error) {
 		return error.toString();
@@ -25,16 +26,20 @@ export const Artists = () => {
 	const artists = [...library.artists.values()].sort((a, b) => a.name.localeCompare(b.name));
 
 	return (
-		<Stack p='md' gap='xs'>
+		<Stack p='md' gap={0}>
 			{artists.map((artist) => (
-				<UnstyledButton key={artist.id} onClick={() => navigate(`/artists/${artist.id}`)}>
-					<Paper withBorder shadow='sm' p='sm'>
-						<Group justify='space-between' wrap='nowrap'>
-							<Text>{artist.name}</Text>
-							<Text c='dimmed'>{counts.get(artist.id) ?? 0} songs</Text>
-						</Group>
-					</Paper>
-				</UnstyledButton>
+				<Link key={artist.id} to={`/artists/${artist.id}`} className={classes.row}>
+					<Avatar name={artist.name} color='initials' radius='xl' />
+					<Box flex={1} miw={0}>
+						<Text truncate>{artist.name}</Text>
+						<Text size='sm' c='dimmed'>
+							{counts.get(artist.id) ?? 0} songs
+						</Text>
+					</Box>
+					<Text c='dimmed' display='flex'>
+						<TbChevronRight />
+					</Text>
+				</Link>
 			))}
 		</Stack>
 	);

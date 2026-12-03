@@ -1,11 +1,10 @@
-import { ReactNode, useCallback } from 'react';
-import Header from './Header';
-import { ActionIcon, Box, Group, Stack, useMantineColorScheme } from '@mantine/core';
-import { useAuth } from '../../utils/useAuth';
+import { Box, Button, Group } from '@mantine/core';
+import { ReactNode, useEffect, useRef } from 'react';
+import { Link, useLocation } from 'react-router';
 import { TbPlus } from 'react-icons/tb';
-import { openModal } from '@mantine/modals';
-import { AddSongModal } from '../AddSongModal';
-import { CgMoon, CgSun } from 'react-icons/cg';
+import { useAuth } from '../../utils/useAuth';
+import { ThemeButton, isActive, navItems, openAddSongs } from './nav';
+import * as classes from './Layout.css';
 
 export const DesktopLayout = ({
 	children,
@@ -15,82 +14,46 @@ export const DesktopLayout = ({
 	playbackManager: ReactNode;
 }) => {
 	const { user } = useAuth({ allowAnon: true });
-	const { colorScheme, toggleColorScheme } = useMantineColorScheme({
-		keepTransitions: true,
-	});
+	const { pathname } = useLocation();
+	const main = useRef<HTMLElement>(null);
 
-	const openAddSongs = useCallback(
-		() =>
-			openModal({
-				title: 'Add Songs',
-				size: 'xl',
-				children: <AddSongModal />,
-			}),
-		[],
-	);
+	useEffect(() => {
+		main.current?.scrollTo(0, 0);
+	}, [pathname]);
 
 	return (
-		<Stack mih='100%' gap={0} justify='space-between' pt={60}>
-			<Header
-				links={
-					!user || user.admin
-						? [
-								{
-									label: 'Home',
-									link: '/',
-								},
-								{
-									label: 'Albums',
-									link: '/albums',
-								},
-								{
-									label: 'Artists',
-									link: '/artists',
-								},
-								{
-									label: 'Settings',
-									link: '/settings',
-								},
-							]
-						: []
-				}
-			/>
-			{children}
-			<Box
-				pos='sticky'
-				bottom={0}
-				left={0}
-				right={0}
-				style={{ pointerEvents: 'none', zIndex: 1 }}
-			>
-				<Stack gap={0}>
-					<Group justify='space-between' px='md' bg='transparent' pb='md'>
-						<ActionIcon
-							size='lg'
-							onClick={() => toggleColorScheme()}
-							style={{ pointerEvents: 'auto' }}
-						>
-							{colorScheme === 'dark' ? (
-								<CgSun size={18} />
-							) : (
-								<CgMoon size={18} />
-							)}
-						</ActionIcon>
-						{!user ||
-							(user.admin && (
-								<ActionIcon
-									size='xl'
-									radius='xl'
-									onClick={openAddSongs}
-									style={{ pointerEvents: 'auto' }}
-								>
-									<TbPlus />
-								</ActionIcon>
-							))}
-					</Group>
-					{playbackManager}
-				</Stack>
-			</Box>
-		</Stack>
+		<div className={classes.desktop}>
+			<nav className={classes.sidebar}>
+				<Link to='/' className={classes.brand}>
+					My Music
+				</Link>
+				{navItems(user).map((item) => (
+					<Link
+						key={item.path}
+						to={item.path}
+						className={classes.navLink}
+						data-active={isActive(item, pathname) || undefined}
+					>
+						{item.icon}
+						{item.label}
+					</Link>
+				))}
+				<Box flex={1} />
+				<Group justify='space-between' wrap='nowrap'>
+					{user?.admin ? (
+						<Button variant='light' size='xs' leftSection={<TbPlus />} onClick={openAddSongs}>
+							Add Songs
+						</Button>
+					) : (
+						<div />
+					)}
+					<ThemeButton />
+				</Group>
+			</nav>
+			<main className={classes.main} ref={main}>
+				<div className={classes.content}>{children}</div>
+			</main>
+			<div className={classes.playerRow}>{playbackManager}</div>
+		</div>
 	);
 };

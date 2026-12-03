@@ -1,4 +1,5 @@
-import { Button, Center, Group, Loader, Paper, PasswordInput, Stack, Text, TextInput } from '@mantine/core';
+import { Box, Button, Center, Loader, PasswordInput, Stack, Text, TextInput } from '@mantine/core';
+import * as classes from '../Library/Library.css';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { TbPlus } from 'react-icons/tb';
@@ -76,20 +77,16 @@ export const Users = () => {
 					Create User
 				</Button>
 			</Stack>
-			<Group justify='center' align='stretch'>
+			<Stack gap={0} w='100%' maw={480}>
 				{users.map((user) => (
-					<Paper
-						key={user.username}
-						withBorder
-						shadow='sm'
-						p='md'
-						maw={250}
-					>
-						<Text fw={700}>{user.username}</Text>
-						<Text>{user.admin ? 'Admin' : 'Not Admin 😭'}</Text>
-					</Paper>
+					<Box key={user.username} className={classes.item}>
+						<Text fw={600}>{user.username}</Text>
+						<Text size='sm' c='dimmed'>
+							{user.admin ? 'Admin' : 'Not Admin 😭'}
+						</Text>
+					</Box>
 				))}
-			</Group>
+			</Stack>
 		</Stack>
 	);
 };

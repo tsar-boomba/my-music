@@ -1,19 +1,21 @@
 import {
+	ActionIcon,
 	Button,
 	Center,
 	Group,
 	Loader,
+	Menu,
 	SegmentedControl,
 	Stack,
 	Switch,
 	Text,
 	TextInput,
-	Title,
 } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { TbPlayerPlay, TbPlus } from 'react-icons/tb';
+import { TbDots, TbPencil, TbPlayerPlayFilled, TbPlus, TbTrash } from 'react-icons/tb';
+import { PageHeader } from '../components/Library/PageHeader';
 import { openAddSongs } from '../components/Playlists/AddSongsModal';
 import { useLibrary } from '../utils/maps';
 import { deletePlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
@@ -76,45 +78,66 @@ export const Playlist = () => {
 		});
 
 	return (
-		<Stack p='md'>
+		<Stack p='md' gap='lg'>
 			{renaming === null ? (
-				<Title order={2}>{playlist.name}</Title>
+				<PageHeader title={playlist.name} subtitle={`${tracks.length} songs`}>
+					<Button
+						leftSection={<TbPlayerPlayFilled />}
+						disabled={!tracks.length}
+						onClick={() => startSession({ songs: tracks, start: 0 })}
+					>
+						Play
+					</Button>
+					<Button
+						variant='light'
+						color='gray'
+						leftSection={<TbPlus />}
+						onClick={() => openAddSongs(playlist)}
+					>
+						Add Songs
+					</Button>
+					<Menu position='bottom-end'>
+						<Menu.Target>
+							<ActionIcon size='input-sm' variant='light' color='gray' aria-label='More'>
+								<TbDots />
+							</ActionIcon>
+						</Menu.Target>
+						<Menu.Dropdown>
+							<Menu.Item leftSection={<TbPencil />} onClick={() => setRenaming(playlist.name)}>
+								Rename
+							</Menu.Item>
+							<Menu.Item leftSection={<TbTrash />} c='red' onClick={confirmDelete}>
+								Delete
+							</Menu.Item>
+						</Menu.Dropdown>
+					</Menu>
+				</PageHeader>
 			) : (
 				<Group align='end'>
-					<TextInput label='Name' value={renaming} onChange={(e) => setRenaming(e.target.value)} />
+					<TextInput
+						flex='1 1 200px'
+						label='Name'
+						value={renaming}
+						onChange={(e) => setRenaming(e.target.value)}
+					/>
 					<Button onClick={rename} disabled={!renaming.trim()}>
 						Save
 					</Button>
-					<Button variant='default' onClick={() => setRenaming(null)}>
+					<Button variant='light' color='gray' onClick={() => setRenaming(null)}>
 						Cancel
 					</Button>
 				</Group>
 			)}
-			<Group gap='xs'>
-				<Button
-					leftSection={<TbPlayerPlay />}
-					disabled={!tracks.length}
-					onClick={() => startSession({ songs: tracks, start: 0 })}
-				>
-					Play
-				</Button>
-				<Button variant='default' leftSection={<TbPlus />} onClick={() => openAddSongs(playlist)}>
-					Add Songs
-				</Button>
-				<Button variant='default' onClick={() => setRenaming(playlist.name)}>
-					Rename
-				</Button>
-				<Button variant='default' color='red' onClick={confirmDelete}>
-					Delete
-				</Button>
-				<Text c='dimmed'>{tracks.length} songs</Text>
-			</Group>
 			{playlist.radioPath && (
 				<Group gap='xs'>
 					<Switch
 						label='Radio station'
 						checked={playlist.radio}
-						onChange={(e) => updatePlaylist(playlist.id, { radio: e.currentTarget.checked }).catch(console.error)}
+						onChange={(e) =>
+							updatePlaylist(playlist.id, {
+								radio: e.currentTarget.checked,
+							}).catch(console.error)
+						}
 					/>
 					{playlist.radio && (
 						<>
@@ -123,7 +146,9 @@ export const Playlist = () => {
 								data={['In order', 'Shuffle']}
 								value={playlist.radioShuffle ? 'Shuffle' : 'In order'}
 								onChange={(v) =>
-									updatePlaylist(playlist.id, { radioShuffle: v === 'Shuffle' }).catch(console.error)
+									updatePlaylist(playlist.id, {
+										radioShuffle: v === 'Shuffle',
+									}).catch(console.error)
 								}
 							/>
 							<Text size='sm' c='dimmed'>

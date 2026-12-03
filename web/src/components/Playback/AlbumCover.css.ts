@@ -1,44 +1,36 @@
 import { style } from '@vanilla-extract/css';
-import { vars } from '../../theme';
+import { surface } from '../../theme.css';
 
-export const container = style({
+export const cover = style({
 	position: 'relative',
-});
-
-export const image = style({
-	borderRadius: vars.radius.md,
-	border: `1px solid ${vars.colors.dark[4]}`,
-	[vars.lightSelector]: {
-		border: `1px solid ${vars.colors.gray[3]}`,
-	},
-	boxShadow: vars.shadows.sm,
-	height: 100,
-	width: 100,
-	'@media': {
-		[vars.smallerThan('sm')]: {
-			height: 60,
-			width: 60,
-		},
-	},
-});
-
-export const noImage = style({
+	flexShrink: 0,
+	maxWidth: '100%',
+	aspectRatio: '1',
+	overflow: 'hidden',
+	borderRadius: 'var(--mantine-radius-md)',
+	backgroundColor: surface,
 	display: 'flex',
 	alignItems: 'center',
 	justifyContent: 'center',
-	borderRadius: vars.radius.md,
-	height: 100,
-	width: 100,
-	border: `1px solid ${vars.colors.dark[4]}`,
-	background: vars.colors.dark[8],
-	[vars.lightSelector]: {
-		border: `1px solid ${vars.colors.gray[3]}`,
-		background: vars.colors.white,
-	},
-	'@media': {
-		[vars.smallerThan('sm')]: {
-			height: 60,
-			width: 60,
-		},
+});
+
+export const placeholder = style({
+	width: '30%',
+	height: '30%',
+	maxWidth: 48,
+	maxHeight: 48,
+	color: 'var(--mantine-color-dimmed)',
+});
+
+export const image = style({
+	position: 'absolute',
+	inset: 0,
+	width: '100%',
+	height: '100%',
+	objectFit: 'cover',
+	opacity: 0,
+	transition: 'opacity 150ms',
+	selectors: {
+		'&[data-loaded]': { opacity: 1 },
 	},
 });

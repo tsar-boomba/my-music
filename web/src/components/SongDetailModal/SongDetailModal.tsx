@@ -66,10 +66,7 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 					track={live}
 					album={album}
 					size={700}
-					width={'100%'}
-					height={'fit-content'}
-					maxWidth={260}
-					maxHeight={260}
+					w={260}
 				/>
 			)}
 			{!editing && (
@@ -133,7 +130,7 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 			)}
 			{error && <Text c='red'>{error}</Text>}
 			{user?.admin && !editing && (
-				<Button variant='default' onClick={() => setEditing(true)}>
+				<Button variant='light' color='gray' onClick={() => setEditing(true)}>
 					Edit
 				</Button>
 			)}
@@ -185,7 +182,7 @@ const EditForm = ({
 				onChange={setArtists}
 			/>
 			<Group justify='center'>
-				<Button variant='default' disabled={saving} onClick={onCancel}>
+				<Button variant='light' color='gray' disabled={saving} onClick={onCancel}>
 					Cancel
 				</Button>
 				<Button
@@ -211,6 +208,8 @@ const EditForm = ({
 export const openSongDetailModal = (props: Props) => openModal({
 	children: <SongDetailModal {...props} />,
 	withCloseButton: false,
+	// Focusing the tag input would open the keyboard on phones
+	trapFocus: false,
 	styles: {
 		content: {
 			overflow: 'hidden'

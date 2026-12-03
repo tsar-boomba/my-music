@@ -1,2 +1,2 @@
 export { Playback } from './Playback';
-export { usePlayback } from './PlaybackManager';
+export { usePlayback, usePlayingTrackId } from './PlaybackManager';

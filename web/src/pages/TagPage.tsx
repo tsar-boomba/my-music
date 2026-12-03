@@ -1,4 +1,5 @@
-import { Center, Group, Loader, Stack, Text } from '@mantine/core';
+import { Center, Loader, Stack } from '@mantine/core';
+import { PageHeader } from '../components/Library/PageHeader';
 import { useParams } from 'react-router';
 import { useLibrary } from '../utils/maps';
 import { Tag } from '../components/Tag';
@@ -30,11 +31,8 @@ export const TagPage = () => {
 		.sort((a, b) => a.title.localeCompare(b.title));
 
 	return (
-		<Stack p='md'>
-			<Group>
-				<Tag tag={tag} size='xl' />
-				<Text c='dimmed'>{tracks.length} songs</Text>
-			</Group>
+		<Stack p='md' gap='lg'>
+			<PageHeader title={<Tag tag={tag} size='xl' />} subtitle={`${tracks.length} songs`} />
 			<TrackList tracks={tracks} />
 		</Stack>
 	);

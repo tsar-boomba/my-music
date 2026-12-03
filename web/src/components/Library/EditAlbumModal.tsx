@@ -102,7 +102,7 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				<Button color='red' variant='light' loading={saving} onClick={confirming ? remove : () => setConfirming(true)}>
 					{confirming ? 'Confirm Delete' : 'Delete'}
 				</Button>
-				<Button variant='default' disabled={saving} onClick={() => closeAllModals()}>
+				<Button variant='light' color='gray' disabled={saving} onClick={() => closeAllModals()}>
 					Cancel
 				</Button>
 				<Button loading={saving} disabled={!title.trim()} onClick={save}>

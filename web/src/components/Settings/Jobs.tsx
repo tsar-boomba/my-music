@@ -1,4 +1,5 @@
-import { Button, Center, Code, Group, Loader, Paper, Stack, Table, Text } from '@mantine/core';
+import { Box, Button, Center, Code, Group, Loader, Stack, Table, Text } from '@mantine/core';
+import * as classes from '../Library/Library.css';
 import useSWR from 'swr';
 import { useState } from 'react';
 import { apiFetcher, apiSend } from '../../api';
@@ -38,7 +39,7 @@ export const Jobs = () => {
 				<Button loading={running} onClick={run('/jobs/backfill')}>
 					Backfill
 				</Button>
-				<Button loading={running} variant='default' disabled={!data.failed.length} onClick={run('/jobs/retry-failed')}>
+				<Button loading={running} variant='light' color='gray' disabled={!data.failed.length} onClick={run('/jobs/retry-failed')}>
 					Retry Failed
 				</Button>
 			</Group>
@@ -61,7 +62,7 @@ export const Jobs = () => {
 				</Table.Tbody>
 			</Table>
 			{data.failed.map((job) => (
-				<Paper key={job.id} withBorder p='sm' w='100%' maw={800}>
+				<Box key={job.id} className={classes.item} w='100%' maw={800}>
 					<Text fw={700}>
 						{job.kind} #{job.id} after {job.attempts} attempts
 					</Text>
@@ -73,7 +74,7 @@ export const Jobs = () => {
 							{job.error}
 						</Code>
 					)}
-				</Paper>
+				</Box>
 			))}
 		</Stack>
 	);

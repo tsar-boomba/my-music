@@ -1,39 +1,17 @@
-import {
-	ActionIcon,
-	Box,
-	Group,
-	Stack,
-	Tabs,
-	useMantineColorScheme,
-} from '@mantine/core';
-import { ReactNode, useCallback } from 'react';
-import { TbHome2, TbPlus, TbSettings, TbDisc, TbMicrophone2 } from 'react-icons/tb';
-import { useLocation, useNavigate } from 'react-router';
-import * as classes from './MobileLayout.css';
-import { CgMoon, CgSun } from 'react-icons/cg';
+import { ActionIcon } from '@mantine/core';
+import { ReactNode, useEffect } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router';
+import { TbChevronLeft, TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
-import { openModal } from '@mantine/modals';
-import { AddSongModal } from '../AddSongModal';
+import { ThemeButton, isActive, navItems, openAddSongs } from './nav';
+import * as classes from './Layout.css';
 
-export const TABS_HEIGHT = 50;
-
-type Page = 'home' | 'albums' | 'artists' | 'settings';
-const TABS: {
-	name: string;
-	path: string;
-	icon: ReactNode;
-	page: Page;
-}[] = [
-	{ name: 'Home', path: '/', page: 'home', icon: <TbHome2 /> },
-	{ name: 'Albums', path: '/albums', page: 'albums', icon: <TbDisc /> },
-	{ name: 'Artists', path: '/artists', page: 'artists', icon: <TbMicrophone2 /> },
-	{
-		name: 'Settings',
-		path: '/settings',
-		page: 'settings',
-		icon: <TbSettings />,
-	},
-];
+const TITLES: Record<string, string> = {
+	'/': 'My Music',
+	'/albums': 'Albums',
+	'/artists': 'Artists',
+	'/settings': 'Settings',
+};
 
 export const MobileLayout = ({
 	children,
@@ -43,93 +21,62 @@ export const MobileLayout = ({
 	playbackManager: ReactNode;
 }) => {
 	const { user } = useAuth({ allowAnon: true });
-	const { colorScheme, toggleColorScheme } = useMantineColorScheme({
-		keepTransitions: true,
-	});
 	const location = useLocation();
-	const nav = useNavigate();
-	let tab: Page = 'home';
+	const navigate = useNavigate();
+	const { pathname } = location;
+	const title = TITLES[pathname];
+	const items = navItems(user);
 
-	const openAddSongs = useCallback(
-		() =>
-			openModal({
-				title: 'Add Songs',
-				size: 'xl',
-				children: <AddSongModal />,
-			}),
-		[],
-	);
+	useEffect(() => {
+		window.scrollTo(0, 0);
+	}, [pathname]);
 
-	if (location.pathname.includes('settings')) {
-		tab = 'settings';
-	} else if (location.pathname.includes('albums')) {
-		tab = 'albums';
-	} else if (location.pathname.includes('artists')) {
-		tab = 'artists';
-	}
+	// The app has no back button of its own
+	const back = () => {
+		if (location.key !== 'default') navigate(-1);
+		else
+			navigate(
+				pathname.startsWith('/albums') || pathname.startsWith('/artists')
+					? `/${pathname.split('/')[1]}`
+					: '/',
+			);
+	};
 
 	return (
-		<Stack mih='100%' gap={0} justify='space-between'>
-			{children}
-			<Box
-				pos='sticky'
-				bottom={0}
-				left={0}
-				right={0}
-				style={{ pointerEvents: 'none', zIndex: 1 }}
-			>
-				<Stack gap={0}>
-					<Group justify='space-between' px='md' bg='transparent' pb='md'>
-						<ActionIcon
-							size='lg'
-							onClick={() => toggleColorScheme()}
-							style={{ pointerEvents: 'auto' }}
-						>
-							{colorScheme === 'dark' ? (
-								<CgSun size={18} />
-							) : (
-								<CgMoon size={18} />
-							)}
-						</ActionIcon>
-						{!user ||
-							(user.admin && (
-								<ActionIcon
-									size='xl'
-									radius='xl'
-									onClick={openAddSongs}
-									style={{ pointerEvents: 'auto' }}
-								>
-									<TbPlus />
-								</ActionIcon>
-							))}
-					</Group>
-					{playbackManager}
-					{user?.admin && (
-						<Tabs
-							inverted
-							value={tab}
-							className={classes.bottom}
-							style={{ pointerEvents: 'auto' }}
-						>
-							<Tabs.List grow>
-								{TABS.map(({ name, path, icon, page }) => (
-									<Tabs.Tab
-										value={page}
-										onClick={() => nav(path)}
-										key={path}
-										py='md'
-									>
-										<Stack gap={2} align='center'>
-											{icon}
-											<div>{name}</div>
-										</Stack>
-									</Tabs.Tab>
-								))}
-							</Tabs.List>
-						</Tabs>
-					)}
-				</Stack>
-			</Box>
-		</Stack>
+		<div className={classes.mobile}>
+			<header className={classes.topBar}>
+				{title === undefined && (
+					<ActionIcon size='lg' aria-label='Back' onClick={back}>
+						<TbChevronLeft size={24} />
+					</ActionIcon>
+				)}
+				<div className={classes.topTitle}>{title}</div>
+				{user?.admin && (
+					<ActionIcon size='lg' aria-label='Add songs' onClick={openAddSongs}>
+						<TbPlus size={20} />
+					</ActionIcon>
+				)}
+				<ThemeButton />
+			</header>
+			<main className={classes.mobileMain}>{children}</main>
+			<div className={classes.bottom}>
+				{playbackManager}
+				{!!items.length && (
+					<nav className={classes.tabs}>
+						{items.map((item) => (
+							<Link
+								key={item.path}
+								to={item.path}
+								className={classes.tab}
+								data-active={isActive(item, pathname) || undefined}
+							>
+								<span className={classes.tabIcon}>{item.icon}</span>
+								{item.label}
+							</Link>
+						))}
+					</nav>
+				)}
+			</div>
+		</div>
 	);
 };

@@ -80,7 +80,7 @@ const AddSongsModal = ({ playlist }: { playlist: Playlist }) => {
 			</ScrollArea.Autosize>
 			{error && <Text c='red'>{error}</Text>}
 			<Group justify='center'>
-				<Button variant='default' disabled={saving} onClick={() => closeAllModals()}>
+				<Button variant='light' color='gray' disabled={saving} onClick={() => closeAllModals()}>
 					Cancel
 				</Button>
 				<Button loading={saving} disabled={!picked.length} onClick={add}>

@@ -1,1 +1,2 @@
-export { Layout, MOBILE_WIDTH } from './Layout';
+export { Layout } from './Layout';
+export { MOBILE_WIDTH, useIsMobile } from './nav';

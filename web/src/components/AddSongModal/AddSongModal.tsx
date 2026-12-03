@@ -398,7 +398,7 @@ export const AddSongModal = () => {
 					)}
 					{error && <Text c='red'>{error}</Text>}
 					<Group justify='center'>
-						<Button variant='default' disabled={loading} onClick={cancel}>
+						<Button variant='light' color='gray' disabled={loading} onClick={cancel}>
 							Cancel
 						</Button>
 						<Button loading={loading} onClick={submit}>

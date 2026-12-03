@@ -1,15 +1,19 @@
-import { Anchor, Button, Center, Group, Loader, Stack, Text, Title } from '@mantine/core';
+import { Anchor, Button, Center, Loader, Stack } from '@mantine/core';
+import { TbPlayerPlayFilled } from 'react-icons/tb';
 import { Link, useParams } from 'react-router';
 import { useLibrary } from '../utils/maps';
 import { AlbumCover } from '../components/Playback/AlbumCover';
 import { TrackList } from '../components/Library/TrackList';
 import { openEditAlbumModal } from '../components/Library/EditAlbumModal';
 import { useAuth } from '../utils/useAuth';
+import { PageHeader } from '../components/Library/PageHeader';
+import { usePlayback } from '../components/Playback';
 
 export const Album = () => {
 	const { id } = useParams();
 	const { library, error } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
+	const { startSession } = usePlayback();
 
 	if (error) {
 		return error.toString();
@@ -38,33 +42,40 @@ export const Album = () => {
 		);
 
 	return (
-		<Stack p='md'>
-			<Group align='end' wrap='nowrap'>
-				<AlbumCover album={album} size={700} width={180} height={180} />
-				<Stack gap={4}>
-					<Title order={2}>{album.title}</Title>
-					<Group gap='xs'>
-						{album.artistIds.map((artistId) => {
-							const artist = library.artists.get(artistId);
-							return (
-								artist && (
-									<Anchor key={artistId} component={Link} to={`/artists/${artistId}`}>
+		<Stack p='md' gap='lg'>
+			<PageHeader
+				art={<AlbumCover album={album} size={700} w='min(100%, 220px)' />}
+				title={album.title}
+				subtitle={[
+					...album.artistIds.flatMap((artistId) => {
+						const artist = library.artists.get(artistId);
+						return artist
+							? [
+									<Anchor key={artistId} component={Link} to={`/artists/${artistId}`} inherit fw={600}>
 										{artist.name}
-									</Anchor>
-								)
-							);
-						})}
-					</Group>
-					<Text c='dimmed'>
-						{[album.year, `${tracks.length} songs`].filter(Boolean).join(' · ')}
-					</Text>
-					{user?.admin && (
-						<Button variant='default' size='xs' w='fit-content' onClick={() => openEditAlbumModal(album)}>
-							Edit
-						</Button>
-					)}
-				</Stack>
-			</Group>
+									</Anchor>,
+								]
+							: [];
+					}),
+					album.year,
+					`${tracks.length} songs`,
+				]
+					.filter(Boolean)
+					.flatMap((part, i) => (i ? [' · ', part] : [part]))}
+			>
+				<Button
+					leftSection={<TbPlayerPlayFilled />}
+					disabled={!tracks.length}
+					onClick={() => startSession({ songs: tracks, start: 0 })}
+				>
+					Play
+				</Button>
+				{user?.admin && (
+					<Button variant='light' color='gray' onClick={() => openEditAlbumModal(album)}>
+						Edit
+					</Button>
+				)}
+			</PageHeader>
 			<TrackList tracks={tracks} numbered />
 		</Stack>
 	);

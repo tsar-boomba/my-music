@@ -60,3 +60,10 @@ export const pickRendition = (
 		? (find('original') ?? find('opus'))
 		: (find('opus') ?? find('original'));
 };
+
+/** "A, B", empty when there are none */
+export const artistNames = (library: LibraryMaps, track: LibraryTrack) =>
+	track.artistIds
+		.map((id) => library.artists.get(id)?.name)
+		.filter(Boolean)
+		.join(', ');

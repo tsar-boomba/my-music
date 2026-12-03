@@ -1,7 +1,7 @@
-import { createContext, ReactNode, RefObject, useContext, useEffect, useRef } from 'react';
+import { createContext, ReactNode, RefObject, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import { Playback } from './Playback';
 import { useInterval, useLocalStorage } from '@mantine/hooks';
-import { LibraryMaps, useLibrary } from '../../utils/maps';
+import { LibraryMaps, artistNames, useLibrary } from '../../utils/maps';
 import { player, usePlayerSnapshot } from '../../player';
 import type { QueueItem } from '../../player/bindings';
 import { assetUrl, streamUrl } from '../../api';
@@ -36,6 +36,18 @@ const playbackContext = createContext<{
 
 export const usePlayback = () => useContext(playbackContext);
 
+/** Only changes with the song, not every position update */
+export const usePlayingTrackId = (): number | undefined => {
+	const index = useSyncExternalStore(player.subscribe, () => player.getSnapshot().index);
+	const [songs] = useLocalStorage<SessionTrack[]>({
+		key: SONGS_KEY,
+		defaultValue: [],
+		serialize: JSON.stringify,
+		deserialize: (v) => JSON.parse(v ?? '[]'),
+	});
+	return index != null ? songs[index]?.id : undefined;
+};
+
 export const PlaybackManagerProvider = ({
 	children,
 	ref,
@@ -68,11 +80,7 @@ const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
 	return {
 		trackId: track.id,
 		title: track.title,
-		artist:
-			track.artistIds
-				.map((id) => library.artists.get(id)?.name)
-				.filter(Boolean)
-				.join(', ') || `Ibomb's Music`,
+		artist: artistNames(library, track) || `Ibomb's Music`,
 		album: album?.title ?? '',
 		artwork: cover != null ? assetUrl(cover, 700) : undefined,
 		sources: {
@@ -155,12 +163,11 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	}
 
 	return (
-		<div>
-			<Playback
-				track={track}
-				album={track.albumId != null ? library.albums.get(track.albumId) : undefined}
-				snapshot={snapshot}
-			/>
-		</div>
+		<Playback
+			track={track}
+			album={track.albumId != null ? library.albums.get(track.albumId) : undefined}
+			artist={artistNames(library, track)}
+			snapshot={snapshot}
+		/>
 	);
 };

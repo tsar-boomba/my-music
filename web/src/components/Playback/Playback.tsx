@@ -1,44 +1,37 @@
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
-import {
-	ActionIcon,
-	Badge,
-	Box,
-	Group,
-	Menu,
-	Progress,
-	Stack,
-	Text,
-	useMantineTheme,
-} from '@mantine/core';
+import { ActionIcon, Badge, Box, Drawer, Group, Menu, Slider, Stack, Text } from '@mantine/core';
+import { PointerEvent, useState } from 'react';
 import * as classes from './Playback.css';
 import {
 	TbArrowsShuffle,
-	TbArrowsShuffle2,
 	TbCheck,
-	TbDeviceSpeaker,
-	TbDeviceSpeakerOff,
-	TbPlayerPause,
-	TbPlayerPlay,
+	TbChevronDown,
+	TbInfoCircle,
+	TbPlayerPauseFilled,
+	TbPlayerPlayFilled,
 	TbPlayerSkipBackFilled,
 	TbPlayerSkipForwardFilled,
 	TbRepeat,
 	TbRepeatOnce,
+	TbVolume,
+	TbVolumeOff,
 } from 'react-icons/tb';
 import { AlbumCover } from './AlbumCover';
 import { fileTypeFromMime, renditionDetails, renditionLabel } from '../../utils/rendition';
-import { useViewportSize } from '@mantine/hooks';
-import { MOBILE_WIDTH } from '../Layout';
+import { useIsMobile } from '../Layout';
+import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { player } from '../../player';
 import type { PlayerSnapshot, SourceKind } from '../../player/bindings';
+import { Rendition } from '../../types/Rendition';
 
-/** How often the web player reports the position, bars animate over it */
-const POSITION_MS = 250;
 const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
+/** Past this, back restarts the song instead of going back */
+const RESTART_AFTER = 3;
 
 const formatSeconds = (seconds: number): string => {
-	const minutes = Math.floor(seconds / 60);
-	return `${minutes.toFixed(0)}:${(seconds % 60).toFixed(0).padStart(2, '0')}`;
+	const s = Math.floor(seconds);
+	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
 const clamp = (n: number, min: number, max: number): number => Math.min(Math.max(n, min), max);
@@ -46,189 +39,275 @@ const clamp = (n: number, min: number, max: number): number => Math.min(Math.max
 type Props = {
 	track: LibraryTrack;
 	album: LibraryAlbum | undefined;
+	artist: string;
 	snapshot: PlayerSnapshot;
 };
 
 /** Controls for whichever player is playing, web or native */
-export const Playback = ({ track, album, snapshot }: Props) => {
-	const theme = useMantineTheme();
-	const { width } = useViewportSize();
-	const { status, position, duration, buffered, volume, muted, loopMode, shuffle } = snapshot;
-	const shownRendition = track.renditions.find((r) => r.kind === snapshot.source) ?? null;
-	const played = {
-		seconds: position,
-		percent: duration ? (position / duration) * 100 : 0,
-	};
-	const bufferedPercent = duration ? (buffered / duration) * 100 : 0;
-
-	if (!shownRendition) {
-		return <Text>No sources to play from</Text>;
-	}
-
-	return (
-		<Box className={classes.base}>
-			<Stack gap='xs' align='stretch'>
-				<Group wrap='nowrap' align='center'>
-					<AlbumCover track={track} album={album} canOpenModal />
-					<Stack gap='xs' flex='1' style={{ overflow: 'hidden' }}>
-						<Group gap='xs' align='center' wrap='nowrap'>
-							<Menu shadow='md' position='top-start'>
-								<Menu.Target>
-									<Badge
-										component='button'
-										variant='light'
-										style={{ cursor: 'pointer', border: 'none' }}
-										styles={{ label: { overflow: 'visible' } }}
-									>
-										{shownRendition.codec ??
-											fileTypeFromMime(shownRendition.mimeType)}
-									</Badge>
-								</Menu.Target>
-								<Menu.Dropdown>
-									{[...track.renditions]
-										.sort(
-											(a, b) =>
-												Number(b.kind === 'original') -
-												Number(a.kind === 'original'),
-										)
-										.map((rendition) => (
-											<Menu.Item
-												key={rendition.assetId}
-												leftSection={
-													rendition.assetId === shownRendition.assetId ? (
-														<TbCheck />
-													) : (
-														<Box w={14} />
-													)
-												}
-												disabled={!SOURCE_KINDS.includes(rendition.kind)}
-											onClick={() =>
-												player.send({ type: 'setSource', kind: rendition.kind as SourceKind })
-											}
-											>
-												{renditionLabel(rendition)}
-											</Menu.Item>
-										))}
-								</Menu.Dropdown>
-							</Menu>
-							<Text
-								size='lg'
-								fw={600}
-								ta='left'
-								style={{
-									whiteSpace: 'nowrap',
-									overflow: 'hidden',
-									textOverflow: 'ellipsis',
-								}}
-							>
-								{track.title}
-							</Text>
-							{width > MOBILE_WIDTH && (
-								<Text size='xs' c='dimmed' ml='auto' style={{ whiteSpace: 'nowrap' }}>
-									{renditionDetails(shownRendition)}
-								</Text>
-							)}
-						</Group>
-						<Group align='center' justify='center' gap='xs'>
-							<Text w={48} ta='right' c='dimmed' size='sm'>
-								{formatSeconds(played.seconds)}
-							</Text>
-							<div style={{ flexGrow: 1 }}>
-								<Progress.Root
-									style={{ cursor: duration ? 'pointer' : undefined }}
-									onClick={(e) => {
-										if (!duration) return;
-										const { x: barX, width: barWidth } =
-											e.currentTarget.getBoundingClientRect();
-										const posInBar = e.clientX - barX;
-										const percentOfBar = clamp(posInBar / barWidth, 0, 1);
-										player.send({ type: 'seek', seconds: duration * percentOfBar });
-									}}
-									transitionDuration={POSITION_MS}
-								>
-									<Progress.Section value={played.percent} />
-									<Progress.Section
-										value={bufferedPercent}
-										color={theme.colors[theme.primaryColor][2]}
-									/>
-								</Progress.Root>
-							</div>
-							<Text w={48} ta='left' c='dimmed' size='sm'>
-								{duration ? formatSeconds(duration) : '--:--'}
-							</Text>
-						</Group>
-						<Group justify='flex-end' px='md' gap='xs'>
-							<ActionIcon
-								variant='subtle'
-								onClick={() => player.send({ type: 'setMuted', muted: !muted })}
-							>
-								{!muted ? (
-									<TbDeviceSpeaker size={20} />
-								) : (
-									<TbDeviceSpeakerOff size={20} />
-								)}
-							</ActionIcon>
-							<Progress
-								value={muted ? 0 : volume * 100}
-								w='60%'
-								maw={200}
-								h={10}
-								radius='xl'
-								c={muted ? 'gray' : undefined}
-								style={{ cursor: !muted ? 'pointer' : undefined }}
-								onClick={(e) => {
-									if (muted) return;
-									const { x: barX, width: barWidth } =
-										e.currentTarget.getBoundingClientRect();
-									const posInBar = e.clientX - barX;
-									const percentOfBar = clamp(posInBar / barWidth, 0, 1);
-									player.send({
-										type: 'setVolume',
-										volume: percentOfBar >= 0.97 ? 1 : percentOfBar,
-									});
-								}}
-							/>
-						</Group>
-					</Stack>
-				</Group>
-				<Group justify='center'>
-					<ActionIcon
-						size='xl'
-						radius='xl'
-						onClick={() => player.send({ type: 'setShuffle', shuffle: !shuffle })}
-					>
-						{shuffle ? <TbArrowsShuffle2 /> : <TbArrowsShuffle />}
-					</ActionIcon>
-					<ActionIcon
-						size='xl'
-						radius='xl'
-						onClick={() => player.send({ type: 'seek', seconds: 0 })}
-						onDoubleClick={() => player.send({ type: 'prev' })}
-					>
-						<TbPlayerSkipBackFilled />
-					</ActionIcon>
-					<ActionIcon
-						size={54}
-						radius='xl'
-						loading={status === 'loading'}
-						onClick={() => player.send({ type: 'toggle' })}
-					>
-						{status === 'playing' ? <TbPlayerPause size={28} /> : <TbPlayerPlay size={28} />}
-					</ActionIcon>
-					<ActionIcon size='xl' radius='xl' onClick={() => player.send({ type: 'next' })}>
-						<TbPlayerSkipForwardFilled />
-					</ActionIcon>
-					<ActionIcon
-						size='xl'
-						radius='xl'
-						onClick={() =>
-							player.send({ type: 'setLoop', mode: loopMode === 'queue' ? 'song' : 'queue' })
-						}
-					>
-						{loopMode === 'queue' ? <TbRepeat /> : <TbRepeatOnce />}
-					</ActionIcon>
-				</Group>
-			</Stack>
-		</Box>
+export const Playback = (props: Props) => {
+	const mobile = useIsMobile();
+	const rendition = props.track.renditions.find((r) => r.kind === props.snapshot.source) ?? null;
+	return mobile ? (
+		<MiniPlayer {...props} rendition={rendition} />
+	) : (
+		<PlayerBar {...props} rendition={rendition} />
 	);
 };
+
+type Shown = Props & { rendition: Rendition | null };
+
+const back = (snapshot: PlayerSnapshot) =>
+	player.send(snapshot.position > RESTART_AFTER ? { type: 'seek', seconds: 0 } : { type: 'prev' });
+
+const PlayPause = ({ snapshot, size }: { snapshot: PlayerSnapshot; size: number }) => (
+	<ActionIcon
+		variant='filled'
+		color='orange'
+		radius='100%'
+		size={size}
+		loading={snapshot.status === 'loading'}
+		aria-label={snapshot.status === 'playing' ? 'Pause' : 'Play'}
+		onClick={(e) => {
+			e.stopPropagation();
+			player.send({ type: 'toggle' });
+		}}
+	>
+		{snapshot.status === 'playing' ? (
+			<TbPlayerPauseFilled size={size * 0.45} />
+		) : (
+			<TbPlayerPlayFilled size={size * 0.45} />
+		)}
+	</ActionIcon>
+);
+
+const Controls = ({ snapshot, big }: { snapshot: PlayerSnapshot; big?: boolean }) => {
+	const { shuffle, loopMode } = snapshot;
+	const size = big ? 'xl' : 'lg';
+	const icon = big ? 26 : 18;
+	return (
+		<Group justify='center' gap={big ? 'lg' : 'xs'} wrap='nowrap'>
+			<ActionIcon
+				size={size}
+				color={shuffle ? 'orange' : 'gray'}
+				aria-label='Shuffle'
+				onClick={() => player.send({ type: 'setShuffle', shuffle: !shuffle })}
+			>
+				<TbArrowsShuffle size={icon * 0.8} />
+			</ActionIcon>
+			<ActionIcon size={size} aria-label='Back' onClick={() => back(snapshot)}>
+				<TbPlayerSkipBackFilled size={icon} />
+			</ActionIcon>
+			<PlayPause snapshot={snapshot} size={big ? 72 : 40} />
+			<ActionIcon size={size} aria-label='Next' onClick={() => player.send({ type: 'next' })}>
+				<TbPlayerSkipForwardFilled size={icon} />
+			</ActionIcon>
+			<ActionIcon
+				size={size}
+				aria-label='Repeat'
+				onClick={() =>
+					player.send({
+						type: 'setLoop',
+						mode: loopMode === 'queue' ? 'song' : 'queue',
+					})
+				}
+			>
+				{loopMode === 'queue' ? <TbRepeat size={icon * 0.8} /> : <TbRepeatOnce size={icon * 0.8} />}
+			</ActionIcon>
+		</Group>
+	);
+};
+
+/** Drags on touch too, only seeking once let go */
+const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: boolean }) => {
+	const { position, buffered } = snapshot;
+	const duration = snapshot.duration ?? 0;
+	const [drag, setDrag] = useState<number | null>(null);
+	const at = (e: PointerEvent<HTMLDivElement>) => {
+		const { x, width } = e.currentTarget.getBoundingClientRect();
+		return clamp((e.clientX - x) / width, 0, 1);
+	};
+	const played = drag ?? (duration ? position / duration : 0);
+	const shownSeconds = drag != null ? drag * duration : position;
+
+	const bar = (
+		<div
+			className={classes.scrubber}
+			data-dragging={drag != null || undefined}
+			data-disabled={!duration || undefined}
+			data-touch={stacked || undefined}
+			onPointerDown={(e) => {
+				if (!duration) return;
+				e.currentTarget.setPointerCapture(e.pointerId);
+				setDrag(at(e));
+			}}
+			onPointerMove={(e) => drag != null && setDrag(at(e))}
+			onPointerUp={(e) => {
+				if (drag == null) return;
+				player.send({ type: 'seek', seconds: at(e) * duration });
+				setDrag(null);
+			}}
+			onPointerCancel={() => setDrag(null)}
+		>
+			<div className={classes.rail}>
+				<div
+					className={classes.buffered}
+					style={{
+						width: `${duration ? ((position + buffered) / duration) * 100 : 0}%`,
+					}}
+				/>
+				<div className={classes.played} style={{ width: `${played * 100}%` }} />
+			</div>
+			<div className={classes.thumb} style={{ left: `${played * 100}%` }} />
+		</div>
+	);
+	const times = [formatSeconds(shownSeconds), duration ? formatSeconds(duration) : '--:--'];
+
+	if (stacked) {
+		return (
+			<Stack gap={2}>
+				{bar}
+				<Group justify='space-between' className={classes.time}>
+					<span>{times[0]}</span>
+					<span>{times[1]}</span>
+				</Group>
+			</Stack>
+		);
+	}
+	return (
+		<Group gap='xs' wrap='nowrap' className={classes.time}>
+			<span style={{ width: 40, textAlign: 'right' }}>{times[0]}</span>
+			<Box flex={1}>{bar}</Box>
+			<span style={{ width: 40 }}>{times[1]}</span>
+		</Group>
+	);
+};
+
+const SourceMenu = ({ track, rendition }: { track: LibraryTrack; rendition: Rendition }) => (
+	<Menu position='top'>
+		<Menu.Target>
+			<Badge component='button' variant='light' className={classes.source}>
+				{rendition.codec ?? fileTypeFromMime(rendition.mimeType)}
+			</Badge>
+		</Menu.Target>
+		<Menu.Dropdown>
+			<Menu.Label>{renditionDetails(rendition)}</Menu.Label>
+			{[...track.renditions]
+				.sort((a, b) => Number(b.kind === 'original') - Number(a.kind === 'original'))
+				.map((r) => (
+					<Menu.Item
+						key={r.assetId}
+						leftSection={r.assetId === rendition.assetId ? <TbCheck /> : <Box w={14} />}
+						disabled={!SOURCE_KINDS.includes(r.kind)}
+						onClick={() => player.send({ type: 'setSource', kind: r.kind as SourceKind })}
+					>
+						{renditionLabel(r)}
+					</Menu.Item>
+				))}
+		</Menu.Dropdown>
+	</Menu>
+);
+
+const Titles = ({ track, artist, size = 'sm' }: { track: LibraryTrack; artist: string; size?: string }) => (
+	<Box miw={0}>
+		<Text size={size} fw={600} truncate>
+			{track.title}
+		</Text>
+		<Text size={size === 'sm' ? 'xs' : 'md'} c='dimmed' truncate>
+			{artist}
+		</Text>
+	</Box>
+);
+
+const PlayerBar = ({ track, album, artist, snapshot, rendition }: Shown) => {
+	const { volume, muted } = snapshot;
+	return (
+		<div className={classes.bar}>
+			<Group gap='sm' wrap='nowrap' miw={0}>
+				<AlbumCover track={track} album={album} w={56} size={100} canOpenModal />
+				<Titles track={track} artist={artist} />
+			</Group>
+			<Stack gap={4}>
+				<Controls snapshot={snapshot} />
+				<Scrubber snapshot={snapshot} />
+			</Stack>
+			<Group gap='xs' justify='flex-end' wrap='nowrap'>
+				{rendition && <SourceMenu track={track} rendition={rendition} />}
+				<ActionIcon aria-label='Mute' onClick={() => player.send({ type: 'setMuted', muted: !muted })}>
+					{muted ? <TbVolumeOff size={18} /> : <TbVolume size={18} />}
+				</ActionIcon>
+				<Slider
+					w={100}
+					size='sm'
+					color={muted ? 'gray' : undefined}
+					label={null}
+					value={muted ? 0 : volume * 100}
+					onChange={(v) => player.send({ type: 'setVolume', volume: v / 100 })}
+				/>
+			</Group>
+		</div>
+	);
+};
+
+const MiniPlayer = (props: Shown) => {
+	const { track, album, artist, snapshot } = props;
+	const [open, setOpen] = useState(false);
+	const played = snapshot.duration ? (snapshot.position / snapshot.duration) * 100 : 0;
+	return (
+		<>
+			<div className={classes.mini} role='button' onClick={() => setOpen(true)}>
+				<div className={classes.miniProgress} style={{ width: `${played}%` }} />
+				<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
+				<Box flex={1} miw={0}>
+					<Titles track={track} artist={artist} />
+				</Box>
+				<PlayPause snapshot={snapshot} size={38} />
+				<ActionIcon
+					size='lg'
+					aria-label='Next'
+					onClick={(e) => {
+						e.stopPropagation();
+						player.send({ type: 'next' });
+					}}
+				>
+					<TbPlayerSkipForwardFilled size={20} />
+				</ActionIcon>
+			</div>
+			<Drawer
+				opened={open}
+				onClose={() => setOpen(false)}
+				position='bottom'
+				size='100%'
+				withCloseButton={false}
+				trapFocus={false}
+				padding={0}
+				classNames={{ body: classes.sheetBody }}
+			>
+				<NowPlaying {...props} close={() => setOpen(false)} />
+			</Drawer>
+		</>
+	);
+};
+
+const NowPlaying = ({ track, album, artist, snapshot, rendition, close }: Shown & { close: () => void }) => (
+	<div className={classes.sheet}>
+		<Group justify='space-between'>
+			<ActionIcon size='xl' aria-label='Close' onClick={close}>
+				<TbChevronDown size={28} />
+			</ActionIcon>
+			{rendition && <SourceMenu track={track} rendition={rendition} />}
+		</Group>
+		<div className={classes.sheetCover}>
+			<AlbumCover track={track} album={album} w='min(100cqw, 100cqh)' size={700} radius='lg' />
+		</div>
+		<Stack gap='lg'>
+			<Group justify='space-between' wrap='nowrap' gap='xs'>
+				<Titles track={track} artist={artist} size='xl' />
+				<ActionIcon size='lg' aria-label='Details' onClick={() => openSongDetailModal({ track, album })}>
+					<TbInfoCircle size={22} />
+				</ActionIcon>
+			</Group>
+			<Scrubber snapshot={snapshot} stacked />
+			<Controls snapshot={snapshot} big />
+		</Stack>
+	</div>
+);

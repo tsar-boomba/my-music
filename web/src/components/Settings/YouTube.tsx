@@ -50,7 +50,7 @@ export const YouTube = () => {
 				<Text size='sm'>yt-dlp {data ? (data.version ?? "isn't working") : '…'}</Text>
 				<Button
 					size='xs'
-					variant='default'
+					variant='light' color='gray'
 					loading={busy === 'update'}
 					onClick={run('update', () => apiSend<YtDlpStatus>('/yt-dlp/update', 'POST'))}
 				>
@@ -66,7 +66,7 @@ export const YouTube = () => {
 					{cookies?.fromSettings && (
 						<Button
 							size='xs'
-							variant='default'
+							variant='light'
 							color='red'
 							disabled={!!busy}
 							onClick={run('cookies', () => apiSend<YtDlpStatus>('/yt-dlp/cookies', 'DELETE'))}
@@ -76,7 +76,7 @@ export const YouTube = () => {
 					)}
 					<FileButton onChange={setCookies} accept='.txt,text/plain'>
 						{(props) => (
-							<Button {...props} size='xs' variant='default' loading={busy === 'cookies'}>
+							<Button {...props} size='xs' variant='light' color='gray' loading={busy === 'cookies'}>
 								Upload cookies.txt
 							</Button>
 						)}
@@ -94,7 +94,7 @@ export const YouTube = () => {
 				styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }}
 			/>
 			{pasted.trim() && (
-				<Button size='xs' variant='default' loading={busy === 'cookies'} onClick={savePasted}>
+				<Button size='xs' variant='light' color='gray' loading={busy === 'cookies'} onClick={savePasted}>
 					Save pasted cookies
 				</Button>
 			)}
