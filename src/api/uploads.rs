@@ -21,9 +21,11 @@ use futures::{StreamExt, TryStreamExt};
 use http::header::CONTENT_TYPE;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{Pool, Sqlite};
-use tokio::{io::AsyncWriteExt, sync::Semaphore};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+};
 
 use crate::{
     ApiError,
@@ -320,7 +322,7 @@ pub async fn create(
         let state = state.clone();
         tokio::spawn(async move {
             let res = yt_download(&state, file_id, &url, album.as_deref()).await;
-            finish_file(&state, file_id, res).await;
+            finish(&state, file_id, res).await;
         });
     }
 
@@ -338,11 +340,9 @@ pub async fn create(
 
         let state = state.clone();
         tokio::spawn(async move {
-            match url_download(&state, session_id, file_id, &url).await {
-                // A zip's files took its place
-                Ok(None) => {}
-                Ok(Some(outcome)) => finish_file(&state, file_id, Ok(outcome)).await,
-                Err(err) => finish_file(&state, file_id, Err(err)).await,
+            match url_download(&state, file_id, &url).await {
+                Ok((name, mime)) => land(&state, session_id, file_id, &name, mime.as_deref()).await,
+                Err(err) => finish(&state, file_id, Err(err)).await,
             }
         });
     }
@@ -393,7 +393,7 @@ pub async fn put_file(
 ) -> Result<Json<UploadFile>, ApiError> {
     authenticate_admin(&state, &cookies).await?;
     let Some(file) = sqlx::query!(
-        "SELECT name, mime_type, sha256, status FROM upload_files WHERE id = $1 AND session_id = $2",
+        "SELECT name, mime_type, status FROM upload_files WHERE id = $1 AND session_id = $2",
         file_id,
         session_id
     )
@@ -408,27 +408,21 @@ pub async fn put_file(
         return Err(ApiError::BadRequest(format!("file is {}", file.status)));
     }
 
-    let res = async {
-        let path = staging_path(&state.config, file_id);
-        let mut out = tokio::fs::File::create(&path).await?;
-        let mut hasher = Sha256::new();
+    let written = async {
+        let mut out = tokio::fs::File::create(staging_path(&state.config, file_id)).await?;
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.try_next().await? {
-            hasher.update(&chunk);
             out.write_all(&chunk).await?;
         }
         out.flush().await?;
-
-        let sha256 = format!("{:x}", hasher.finalize());
-        if file.sha256.as_deref().is_some_and(|s| s != sha256) {
-            return Err(ApiError::BadRequest("hash doesn't match, try again".into()));
-        }
-        let mime = file.mime_type.as_deref().unwrap_or_default();
-        check_staged(&state, file_id, &file.name, mime, &sha256).await
+        Ok::<_, ApiError>(())
     }
     .await;
-
-    finish_file(&state, file_id, res).await;
+    let mime = file.mime_type.as_deref();
+    match written {
+        Ok(()) => land(&state, session_id, file_id, &file.name, mime).await,
+        Err(err) => finish(&state, file_id, Err(err)).await,
+    }
     load_file(file_id, &state.sqlite)
         .await?
         .map(Json)
@@ -1043,43 +1037,109 @@ async fn forget_assets(assets: &[Asset], pool: &Pool<Sqlite>) {
     }
 }
 
-enum FileOutcome {
-    Ready(UploadMeta),
+/// What a file in staging turned out to be
+enum Staged {
+    Song(UploadMeta),
     Image,
     Duplicate(i64),
+    Zip,
 }
 
-async fn finish_file(state: &State, file_id: i64, res: Result<FileOutcome, ApiError>) {
-    let res = match res {
-        Ok(FileOutcome::Ready(meta)) => {
-            let meta = serde_json::to_string(&meta).unwrap();
-            sqlx::query!(
-                "UPDATE upload_files SET status = 'ready', error = NULL, meta = $1 WHERE id = $2",
-                meta,
-                file_id
-            )
-            .execute(&state.sqlite)
-            .await
-        }
-        Ok(FileOutcome::Image) => {
-            sqlx::query!(
-                "UPDATE upload_files SET status = 'ready', error = NULL WHERE id = $1",
-                file_id
-            )
-            .execute(&state.sqlite)
-            .await
-        }
-        Ok(FileOutcome::Duplicate(track_id)) => {
+/// Settles a file that just landed in staging. A zip is opened into a file
+/// per song or cover in its place
+async fn land(state: &State, session_id: i64, file_id: i64, name: &str, mime: Option<&str>) {
+    let res = match stage(state, file_id, name, mime).await {
+        Ok(Staged::Zip) => {
+            let res = unzip(state, session_id, file_id).await;
             tokio::fs::remove_file(staging_path(&state.config, file_id))
                 .await
                 .ok();
-            sqlx::query!(
-                "UPDATE upload_files SET status = 'duplicate', duplicate_of_track_id = $1 WHERE id = $2",
-                track_id,
-                file_id
-            )
-            .execute(&state.sqlite)
-            .await
+            match res {
+                // Its row is gone
+                Ok(()) => return,
+                Err(err) => Err(err),
+            }
+        }
+        res => res,
+    };
+    finish(state, file_id, res).await;
+}
+
+/// Works out what a file in staging is from its type, name or first bytes,
+/// recording its size and hash
+async fn stage(
+    state: &State,
+    file_id: i64,
+    name: &str,
+    mime: Option<&str>,
+) -> Result<Staged, ApiError> {
+    let path = staging_path(&state.config, file_id);
+    let mut head = [0u8; 12];
+    let size = {
+        let mut file = tokio::fs::File::open(&path).await?;
+        // Shorter files leave zeros, which match nothing
+        let _ = file.read(&mut head).await?;
+        file.metadata().await?.len() as i64
+    };
+    if head.starts_with(b"PK\x03\x04") {
+        return Ok(Staged::Zip);
+    }
+    // Often just octet-stream, so the name or the bytes decide then
+    let mime = mime
+        .filter(|m| is_supported(m))
+        .or_else(|| mime_for_name(name))
+        .or_else(|| sniff_mime(&head))
+        .ok_or_else(|| ApiError::BadRequest(format!("{name} isn't music or a cover")))?;
+
+    let sha256 = media::sha256_file(&path)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    // The browser's hash, if it sent one
+    let expected = sqlx::query_scalar!("SELECT sha256 FROM upload_files WHERE id = $1", file_id)
+        .fetch_one(&state.sqlite)
+        .await
+        .map_err(sql("upload_files"))?;
+    if expected.is_some_and(|s| s != sha256) {
+        return Err(ApiError::BadRequest("hash doesn't match, try again".into()));
+    }
+    sqlx::query!(
+        "UPDATE upload_files SET name = $1, mime_type = $2, size = $3, sha256 = $4 WHERE id = $5",
+        name,
+        mime,
+        size,
+        sha256,
+        file_id
+    )
+    .execute(&state.sqlite)
+    .await
+    .map_err(|e| db::Error::Update("upload_files", e))?;
+
+    if let Some(track_id) = duplicate_of(&sha256, &state.sqlite).await? {
+        return Ok(Staged::Duplicate(track_id));
+    }
+    if IMAGE_MIME_TYPES.contains(&mime) {
+        let data = tokio::fs::read(&path).await?;
+        image::guess_format(&data)
+            .map_err(|_| ApiError::BadRequest("can't read this image".into()))?;
+        return Ok(Staged::Image);
+    }
+    Ok(Staged::Song(read_tags(state, file_id, name, mime).await?))
+}
+
+/// Records how staging went
+async fn finish(state: &State, file_id: i64, res: Result<Staged, ApiError>) {
+    let (status, error, meta, duplicate) = match res {
+        Ok(Staged::Song(meta)) => ("ready", None, Some(serde_json::to_string(&meta)), None),
+        Ok(Staged::Image) => ("ready", None, None, None),
+        Ok(Staged::Duplicate(track_id)) => {
+            tokio::fs::remove_file(staging_path(&state.config, file_id))
+                .await
+                .ok();
+            ("duplicate", None, None, Some(track_id))
+        }
+        Ok(Staged::Zip) => {
+            let error = "zips in zips aren't opened".to_string();
+            ("error", Some(error), None, None)
         }
         Err(err) => {
             tracing::warn!("upload file {file_id} failed: {err}");
@@ -1087,22 +1147,27 @@ async fn finish_file(state: &State, file_id: i64, res: Result<FileOutcome, ApiEr
                 ApiError::BadRequest(msg) => msg,
                 err => err.to_string(),
             };
-            sqlx::query!(
-                "UPDATE upload_files SET status = 'error', error = $1 WHERE id = $2",
-                error,
-                file_id
-            )
-            .execute(&state.sqlite)
-            .await
+            ("error", Some(error), None, None)
         }
     };
+    let meta = meta.transpose().unwrap();
+    let res = sqlx::query!(
+        "UPDATE upload_files SET status = $1, error = $2, meta = $3, duplicate_of_track_id = $4 WHERE id = $5",
+        status,
+        error,
+        meta,
+        duplicate,
+        file_id
+    )
+    .execute(&state.sqlite)
+    .await;
     if let Err(err) = res {
         tracing::error!("error updating upload file {file_id}: {err:?}");
     }
 }
 
 /// Reads tags from a staged file, keeping its cover next to it
-async fn parse_staged(
+async fn read_tags(
     state: &State,
     file_id: i64,
     name: &str,
@@ -1133,37 +1198,6 @@ async fn parse_staged(
         has_cover: cover_mime.is_some(),
         cover_mime,
     })
-}
-
-/// Whether a staged file is a duplicate, a cover or a song
-async fn check_staged(
-    state: &State,
-    file_id: i64,
-    name: &str,
-    mime: &str,
-    sha256: &str,
-) -> Result<FileOutcome, ApiError> {
-    // Commit reuses it
-    sqlx::query!(
-        "UPDATE upload_files SET sha256 = $1 WHERE id = $2",
-        sha256,
-        file_id
-    )
-    .execute(&state.sqlite)
-    .await
-    .map_err(|e| db::Error::Update("upload_files", e))?;
-    if let Some(track_id) = duplicate_of(sha256, &state.sqlite).await? {
-        return Ok(FileOutcome::Duplicate(track_id));
-    }
-    if IMAGE_MIME_TYPES.contains(&mime) {
-        let data = tokio::fs::read(staging_path(&state.config, file_id)).await?;
-        image::guess_format(&data)
-            .map_err(|_| ApiError::BadRequest("can't read this image".into()))?;
-        return Ok(FileOutcome::Image);
-    }
-    Ok(FileOutcome::Ready(
-        parse_staged(state, file_id, name, mime).await?,
-    ))
 }
 
 /// Music and covers by extension, what zips and bare links are read by
@@ -1225,14 +1259,12 @@ fn download_name(res: &reqwest::Response) -> String {
         .unwrap_or_else(|| "download".into())
 }
 
-/// Downloads a link into staging. A zip is opened into a file per song or
-/// cover in its place, giving `None`
+/// Downloads a link into staging, giving its name and type
 async fn url_download(
     state: &State,
-    session_id: i64,
     file_id: i64,
     url: &url::Url,
-) -> Result<Option<FileOutcome>, ApiError> {
+) -> Result<(String, Option<String>), ApiError> {
     let fail = |e: reqwest::Error| ApiError::BadRequest(format!("download failed: {e}"));
     let res = reqwest::get(url.clone())
         .await
@@ -1243,8 +1275,7 @@ async fn url_download(
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(';').next().unwrap_or_default().trim().to_string())
-        .unwrap_or_default();
+        .map(|v| v.split(';').next().unwrap_or_default().trim().to_string());
 
     // Its own name while it downloads, not the whole link
     sqlx::query!("UPDATE upload_files SET name = $1 WHERE id = $2", name, file_id)
@@ -1285,40 +1316,7 @@ async fn url_download(
         return Err(err);
     }
 
-    let mut head = [0u8; 12];
-    {
-        use tokio::io::AsyncReadExt;
-        let mut file = tokio::fs::File::open(&path).await?;
-        // Shorter files leave zeros, which match nothing
-        let _ = file.read(&mut head).await?;
-    }
-    if head.starts_with(b"PK\x03\x04") {
-        let res = unzip_download(state, session_id, file_id).await;
-        tokio::fs::remove_file(&path).await.ok();
-        return res.map(|()| None);
-    }
-
-    // Servers often say octet-stream, so the name or the bytes decide then
-    let mime = Some(content_type.as_str())
-        .filter(|m| is_supported(m))
-        .or_else(|| mime_for_name(&name))
-        .or_else(|| sniff_mime(&head))
-        .ok_or_else(|| ApiError::BadRequest(format!("{name} isn't music or a cover")))?;
-    let size = tokio::fs::metadata(&path).await?.len() as i64;
-    sqlx::query!(
-        "UPDATE upload_files SET name = $1, mime_type = $2, size = $3 WHERE id = $4",
-        name,
-        mime,
-        size,
-        file_id
-    )
-    .execute(&state.sqlite)
-    .await
-    .map_err(|e| db::Error::Update("upload_files", e))?;
-    let sha256 = jobs::media::sha256_file(&path)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    check_staged(state, file_id, &name, mime, &sha256).await.map(Some)
+    Ok((name, content_type))
 }
 
 /// One request start to end, for small files or servers without ranges
@@ -1341,9 +1339,8 @@ async fn stream_whole(
     Ok(())
 }
 
-/// Stages a downloaded zip's music and covers as their own files, then
-/// drops the zip's row
-async fn unzip_download(state: &State, session_id: i64, zip_id: i64) -> Result<(), ApiError> {
+/// Stages a zip's music and covers as their own files, then drops the zip's row
+async fn unzip(state: &State, session_id: i64, zip_id: i64) -> Result<(), ApiError> {
     let zip_path = staging_path(&state.config, zip_id);
     let bad = |e: zip::result::ZipError| ApiError::BadRequest(format!("can't open the zip: {e}"));
 
@@ -1398,35 +1395,23 @@ async fn unzip_download(state: &State, session_id: i64, zip_id: i64) -> Result<(
     for (index, file_id, name, mime, size) in staged {
         let out_path = staging_path(&state.config, file_id);
         if discarded {
-            tokio::fs::remove_file(&out_path).await.ok();
             continue;
         }
         let tracked = Tracked::start(file_id, Some(size));
         let transfer = Arc::clone(&tracked.1);
-        let res = async {
-            let (zip_path, out_path) = (zip_path.clone(), out_path.clone());
-            let (sha256, size) = tokio::task::spawn_blocking(move || {
-                let mut archive =
-                    zip::ZipArchive::new(std::fs::File::open(zip_path)?).map_err(bad)?;
-                let mut entry = archive.by_index(index).map_err(bad)?;
-                let mut out = std::fs::File::create(out_path)?;
-                let mut hasher = HashWriter {
-                    hasher: Sha256::new(),
-                    out: &mut out,
-                    transfer: &transfer,
-                };
-                let size = std::io::copy(&mut entry, &mut hasher)? as i64;
-                Ok::<_, ApiError>((format!("{:x}", hasher.hasher.finalize()), size))
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-            sqlx::query!("UPDATE upload_files SET size = $1 WHERE id = $2", size, file_id)
-                .execute(&state.sqlite)
-                .await
-                .map_err(|e| db::Error::Update("upload_files", e))?;
-            check_staged(state, file_id, &name, mime, &sha256).await
-        }
-        .await;
+        let (zip_path, out) = (zip_path.clone(), out_path.clone());
+        let extracted = tokio::task::spawn_blocking(move || {
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?).map_err(bad)?;
+            let mut entry = archive.by_index(index).map_err(bad)?;
+            let mut out = Counted {
+                out: std::fs::File::create(out)?,
+                transfer: &transfer,
+            };
+            std::io::copy(&mut entry, &mut out)?;
+            Ok::<_, ApiError>(())
+        })
+        .await
+        .map_err(std::io::Error::other)?;
         if tracked.1.cancelled.load(Ordering::Relaxed) {
             // The rest of the zip isn't wanted either
             discarded = true;
@@ -1434,23 +1419,25 @@ async fn unzip_download(state: &State, session_id: i64, zip_id: i64) -> Result<(
             continue;
         }
         drop(tracked);
-        finish_file(state, file_id, res).await;
+        let res = match extracted {
+            Ok(()) => stage(state, file_id, &name, Some(mime)).await,
+            Err(err) => Err(err),
+        };
+        finish(state, file_id, res).await;
     }
     Ok(())
 }
 
-/// Hashes and counts what's written through it, stopping once discarded
-struct HashWriter<'a> {
-    hasher: Sha256,
-    out: &'a mut std::fs::File,
+/// Counts what's written through it, stopping once discarded
+struct Counted<'a> {
+    out: std::fs::File,
     transfer: &'a Transfer,
 }
 
-impl std::io::Write for HashWriter<'_> {
+impl std::io::Write for Counted<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.transfer.check()?;
         let n = self.out.write(buf)?;
-        self.hasher.update(&buf[..n]);
         self.transfer.done.fetch_add(n as i64, Ordering::Relaxed);
         Ok(n)
     }
@@ -1473,7 +1460,7 @@ async fn yt_download(
     file_id: i64,
     url: &str,
     album: Option<&FromPlaylist>,
-) -> Result<FileOutcome, ApiError> {
+) -> Result<Staged, ApiError> {
     let _permit = YT_DOWNLOADS.acquire().await.unwrap();
     let staging = state.config.staging_dir();
     let opus = staging.join(format!("{file_id}.yt.opus"));
@@ -1504,43 +1491,28 @@ async fn yt_download(
     tokio::fs::remove_file(&opus).await.ok();
     remuxed.map_err(|err| ApiError::BadRequest(format!("remux failed: {err}")))?;
 
-    let sha256 = media::sha256_file(&path)
-        .await
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
-    let size = tokio::fs::metadata(&path).await?.len() as i64;
-    sqlx::query!(
-        "UPDATE upload_files SET mime_type = 'audio/mp4', sha256 = $1, size = $2 WHERE id = $3",
-        sha256,
-        size,
-        file_id
-    )
-    .execute(&state.sqlite)
-    .await
-    .map_err(|e| db::Error::Update("upload_files", e))?;
-    if let Some(track_id) = duplicate_of(&sha256, &state.sqlite).await? {
-        return Ok(FileOutcome::Duplicate(track_id));
-    }
-
-    let mut meta = parse_staged(state, file_id, url, "audio/mp4").await?;
-    if let Some(album) = album {
-        // The playlist is the album, in its order
-        meta.album = Some(album.title.clone());
-        meta.track_no = Some(album.track_no);
-        meta.disc_no = None;
-        if meta.album_artists.is_empty() {
-            meta.album_artists.extend(album.artist.clone());
+    let mut staged = stage(state, file_id, url, Some("audio/mp4")).await?;
+    if let Staged::Song(meta) = &mut staged {
+        if let Some(album) = album {
+            // The playlist is the album, in its order
+            meta.album = Some(album.title.clone());
+            meta.track_no = Some(album.track_no);
+            meta.disc_no = None;
+            if meta.album_artists.is_empty() {
+                meta.album_artists.extend(album.artist.clone());
+            }
         }
+        // Use the video title over the url
+        sqlx::query!(
+            "UPDATE upload_files SET name = $1 WHERE id = $2",
+            meta.title,
+            file_id
+        )
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Update("upload_files", e))?;
     }
-    // Use the video title over the url
-    sqlx::query!(
-        "UPDATE upload_files SET name = $1 WHERE id = $2",
-        meta.title,
-        file_id
-    )
-    .execute(&state.sqlite)
-    .await
-    .map_err(|e| db::Error::Update("upload_files", e))?;
-    Ok(FileOutcome::Ready(meta))
+    Ok(staged)
 }
 
 /// The track already holding a file with this hash
@@ -1557,49 +1529,68 @@ async fn duplicate_of(sha256: &str, pool: &Pool<Sqlite>) -> Result<Option<i64>, 
     .map_err(sql("assets"))?)
 }
 
+struct FileRow {
+    id: i64,
+    name: String,
+    status: String,
+    error: Option<String>,
+    duplicate_of_track_id: Option<i64>,
+    mime_type: Option<String>,
+    meta: Option<String>,
+}
+
+impl FileRow {
+    fn into_file(self) -> Result<UploadFile, ApiError> {
+        Ok(UploadFile {
+            is_image: self
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| IMAGE_MIME_TYPES.contains(&m)),
+            meta: self.meta.as_deref().map(serde_json::from_str).transpose()?,
+            progress: TRANSFERS
+                .lock()
+                .unwrap()
+                .get(&self.id)
+                .map(|t| DownloadProgress {
+                    done: t.done.load(Ordering::Relaxed),
+                    total: t.total,
+                }),
+            id: self.id,
+            name: self.name,
+            status: self.status,
+            error: self.error,
+            duplicate_of_track_id: self.duplicate_of_track_id,
+        })
+    }
+}
+
 async fn load_file(file_id: i64, pool: &Pool<Sqlite>) -> Result<Option<UploadFile>, ApiError> {
-    let Some(row) = sqlx::query!(
+    sqlx::query_as!(
+        FileRow,
         "SELECT id, name, status, error, duplicate_of_track_id, mime_type, meta FROM upload_files WHERE id = $1",
         file_id
     )
     .fetch_optional(pool)
     .await
     .map_err(sql("upload_files"))?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(UploadFile {
-        id: row.id,
-        name: row.name,
-        status: row.status,
-        error: row.error,
-        duplicate_of_track_id: row.duplicate_of_track_id,
-        is_image: row
-            .mime_type
-            .as_deref()
-            .is_some_and(|m| IMAGE_MIME_TYPES.contains(&m)),
-        meta: row.meta.as_deref().map(serde_json::from_str).transpose()?,
-        progress: TRANSFERS.lock().unwrap().get(&row.id).map(|t| DownloadProgress {
-            done: t.done.load(Ordering::Relaxed),
-            total: t.total,
-        }),
-    }))
+    .map(FileRow::into_file)
+    .transpose()
 }
 
 async fn load_session(session_id: i64, pool: &Pool<Sqlite>) -> Result<UploadSession, ApiError> {
-    let ids = sqlx::query_scalar!(
-        "SELECT id FROM upload_files WHERE session_id = $1 ORDER BY id",
+    let files = sqlx::query_as!(
+        FileRow,
+        "SELECT id, name, status, error, duplicate_of_track_id, mime_type, meta FROM upload_files WHERE session_id = $1 ORDER BY id",
         session_id
     )
     .fetch_all(pool)
     .await
-    .map_err(sql("upload_files"))?;
-    if ids.is_empty() {
+    .map_err(sql("upload_files"))?
+    .into_iter()
+    .map(FileRow::into_file)
+    .collect::<Result<Vec<_>, _>>()?;
+    if files.is_empty() {
         return Err(ApiError::NotFound);
-    }
-    let mut files = Vec::with_capacity(ids.len());
-    for id in ids {
-        files.extend(load_file(id, pool).await?);
     }
     Ok(UploadSession {
         id: session_id,
