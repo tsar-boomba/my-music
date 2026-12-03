@@ -33,7 +33,7 @@ use crate::{
     yt_dlp,
 };
 
-use super::{State, audio::get_metadata, auth::authenticate_admin};
+use super::{State, audio::get_metadata, auth::authenticate_admin, ranged};
 
 const ALLOWED_MIME_TYPES: [&str; 6] = [
     "audio/flac",
@@ -1254,21 +1254,29 @@ async fn url_download(
 
     let path = staging_path(&state.config, file_id);
     let tracked = Tracked::start(file_id, res.content_length().map(|n| n as i64));
-    let mut hasher = Sha256::new();
-    let mut size = 0;
+    let transfer = &tracked.1;
     let written = async {
-        let mut out = tokio::fs::File::create(&path).await?;
-        let mut stream = res.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            tracked.1.check()?;
-            let chunk = chunk.map_err(fail)?;
-            hasher.update(&chunk);
-            size += chunk.len() as i64;
-            tracked.1.done.store(size, Ordering::Relaxed);
-            out.write_all(&chunk).await?;
+        let Some(len) = ranged::ranged_len(&res) else {
+            return stream_whole(res, &path, transfer).await;
+        };
+        let url = res.url().clone();
+        drop(res);
+        match ranged::download(&url, &path, len, &transfer.done, || transfer.check()).await {
+            Ok(()) => Ok(()),
+            Err(ranged::Error::NotRanged) => {
+                tracing::info!("{url} doesn't take ranges after all, downloading it whole");
+                transfer.done.store(0, Ordering::Relaxed);
+                let res = reqwest::get(url)
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(fail)?;
+                stream_whole(res, &path, transfer).await
+            }
+            Err(ranged::Error::Io(err)) => Err(err.into()),
+            Err(ranged::Error::Http(err)) => {
+                Err(ApiError::BadRequest(format!("download failed: {err}")))
+            }
         }
-        out.flush().await?;
-        Ok::<_, ApiError>(())
     }
     .await;
     drop(tracked);
@@ -1296,6 +1304,7 @@ async fn url_download(
         .or_else(|| mime_for_name(&name))
         .or_else(|| sniff_mime(&head))
         .ok_or_else(|| ApiError::BadRequest(format!("{name} isn't music or a cover")))?;
+    let size = tokio::fs::metadata(&path).await?.len() as i64;
     sqlx::query!(
         "UPDATE upload_files SET name = $1, mime_type = $2, size = $3 WHERE id = $4",
         name,
@@ -1306,8 +1315,30 @@ async fn url_download(
     .execute(&state.sqlite)
     .await
     .map_err(|e| db::Error::Update("upload_files", e))?;
-    let sha256 = format!("{:x}", hasher.finalize());
+    let sha256 = jobs::media::sha256_file(&path)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     check_staged(state, file_id, &name, mime, &sha256).await.map(Some)
+}
+
+/// One request start to end, for small files or servers without ranges
+async fn stream_whole(
+    res: reqwest::Response,
+    path: &std::path::Path,
+    transfer: &Transfer,
+) -> Result<(), ApiError> {
+    let mut out = tokio::fs::File::create(path).await?;
+    let mut stream = res.bytes_stream();
+    let mut size = 0;
+    while let Some(chunk) = stream.next().await {
+        transfer.check()?;
+        let chunk = chunk.map_err(|e| ApiError::BadRequest(format!("download failed: {e}")))?;
+        size += chunk.len() as i64;
+        transfer.done.store(size, Ordering::Relaxed);
+        out.write_all(&chunk).await?;
+    }
+    out.flush().await?;
+    Ok(())
 }
 
 /// Stages a downloaded zip's music and covers as their own files, then

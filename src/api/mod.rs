@@ -5,6 +5,7 @@ mod edit;
 mod jobs;
 mod listens;
 mod playlists;
+mod ranged;
 mod settings;
 mod uploads;
 mod yt_dlp;
