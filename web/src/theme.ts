@@ -1,4 +1,4 @@
-import { ActionIcon, Button, Input, Modal, createTheme } from '@mantine/core';
+import { ActionIcon, Button, Input, Modal, Notification, createTheme } from '@mantine/core';
 import { themeToVars } from '@mantine/vanilla-extract';
 import * as classes from './theme.css';
 
@@ -33,6 +33,10 @@ export const theme = createTheme({
 						}
 					: {},
 			}),
+		}),
+		// Long names and links wrap instead of widening it
+		Notification: Notification.extend({
+			styles: { title: { overflowWrap: 'anywhere' }, description: { overflowWrap: 'anywhere' } },
 		}),
 		Input: Input.extend({ defaultProps: { variant: 'filled' } }),
 		Modal: Modal.extend({

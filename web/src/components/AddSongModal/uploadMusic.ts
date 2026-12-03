@@ -1,5 +1,6 @@
 import { FileWithPath } from '@mantine/dropzone';
-import { apiSend, apiUrl } from '../../api';
+import useSWR from 'swr';
+import { apiFetcher, apiSend, apiUrl } from '../../api';
 import { NewUpload } from '../../types/NewUpload';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
@@ -66,6 +67,8 @@ const putFile = (url: string, body: File, onProgress: (loaded: number) => void) 
 export const handleUpload = async (
 	files: FileWithPath[],
 	ytUrls: string[],
+	/** Downloaded by the server, songs or zips of them */
+	urls: string[],
 	onUpdate: (session: UploadSession) => void,
 	onProgress: (progress: UploadProgress) => void = () => {},
 ): Promise<UploadSession> => {
@@ -84,6 +87,7 @@ export const handleUpload = async (
 			sha256: hashes[i],
 		})),
 		ytUrls,
+		urls,
 	};
 	let session = await apiSend<UploadSession>('/uploads', 'POST', body);
 	onUpdate(session);
@@ -127,13 +131,67 @@ export const handleUpload = async (
 	};
 	await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker));
 
-	// yt downloads finish on the server
-	while (session.files.some((f) => f.status === 'downloading')) {
+	// Link downloads finish on the server
+	return waitForDownloads(session, onUpdate);
+};
+
+/** Still coming from a link or out of a zip */
+export const isBusy = (file: UploadFile) => file.status === 'downloading' || file.status === 'unpacking';
+
+/** Polls until the server has every linked file */
+export const waitForDownloads = async (
+	session: UploadSession,
+	onUpdate: (session: UploadSession) => void,
+): Promise<UploadSession> => {
+	while (session.files.some(isBusy)) {
 		await new Promise((resolve) => setTimeout(resolve, 1000));
 		session = await apiSend<UploadSession>(`/uploads/${session.id}`, 'GET');
 		onUpdate(session);
 	}
 	return session;
+};
+
+/** Uploads on the server not added yet, polled while any are downloading */
+export const useUploads = (enabled: boolean) =>
+	useSWR<UploadSession[]>(enabled ? '/uploads' : null, apiFetcher, {
+		refreshInterval: (sessions) => (sessions?.some((s) => s.files.some(isBusy)) ? 1500 : 0),
+	});
+
+/** Uploads the open Add Songs dialog is showing, so they don't also notify */
+export const watching = new Set<number>();
+
+const formatBytes = (bytes: number) =>
+	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
+
+/** "downloading 1.2 GB / 6.0 GB", "unpacking 40%" */
+export const progressText = (file: UploadFile) => {
+	const { done = 0, total = null } = file.progress ?? {};
+	if (file.status === 'unpacking') return total ? `unpacking ${Math.floor((done / total) * 100)}%` : 'unpacking';
+	return total ? `downloading ${formatBytes(done)} / ${formatBytes(total)}` : `downloading ${formatBytes(done)}`;
+};
+
+/** How far along a session's downloads are, as a percent if it's known */
+export const sessionProgress = (session: UploadSession) => {
+	const busy = session.files.filter(isBusy);
+	const current = busy[0];
+	if (!current) return null;
+	const done = busy.reduce((sum, f) => sum + (f.progress?.done ?? 0), 0);
+	const total = busy.every((f) => f.progress?.total != null)
+		? busy.reduce((sum, f) => sum + f.progress!.total!, 0)
+		: null;
+	return {
+		label: busy.length > 1 ? `${progressText(current)}, ${busy.length - 1} more` : progressText(current),
+		percent: total ? (done / total) * 100 : null,
+	};
+};
+
+/** An album name from its songs, else a file's */
+export const uploadTitle = (session: UploadSession) => {
+	const album = session.files.find((f) => f.meta?.album)?.meta?.album;
+	if (album) return album;
+	const [first, ...rest] = session.files;
+	if (!first) return 'Upload';
+	return rest.length ? `${first.name} and ${rest.length} more` : first.name;
 };
 
 /** Commit runs on the server, this polls it until it's done */

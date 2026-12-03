@@ -16,6 +16,7 @@
 		"@mantine/dropzone": "9.8.3",
 		"@mantine/hooks": "9.8.3",
 		"@mantine/modals": "9.8.3",
+		"@mantine/notifications": "9.8.3",
 		"@mantine/vanilla-extract": "9.8.3",
 		"@tauri-apps/api": "^2.13.0",
 		"@vanilla-extract/css": "^1.21.3",

@@ -1,9 +1,11 @@
-import { ActionIcon, useMantineColorScheme } from '@mantine/core';
+import { ActionIcon, Indicator, RingProgress, Tooltip, useMantineColorScheme } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
 import { openModal } from '@mantine/modals';
 import { ReactNode } from 'react';
-import { TbDisc, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
+import { TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
 import { AddSongModal } from '../AddSongModal';
+import { sessionProgress, useUploads } from '../AddSongModal/uploadMusic';
+import { useAuth } from '../../utils/useAuth';
 import { User } from '../../types/User';
 
 export const MOBILE_WIDTH = 600;
@@ -32,7 +34,9 @@ export const isActive = (item: NavItem, pathname: string) =>
 		? !NAV.some((other) => other.path !== '/' && pathname.startsWith(other.path))
 		: pathname.startsWith(item.path);
 
-export const openAddSongs = () => openModal({ title: 'Add Songs', size: 'xl', children: <AddSongModal /> });
+/** With `resumeId`, straight to that upload */
+export const openAddSongs = (resumeId?: number) =>
+	openModal({ title: 'Add Songs', size: 'xl', children: <AddSongModal resumeId={resumeId} /> });
 
 export const ThemeButton = () => {
 	const { colorScheme, toggleColorScheme } = useMantineColorScheme({
@@ -42,5 +46,41 @@ export const ThemeButton = () => {
 		<ActionIcon size='lg' aria-label='Toggle theme' onClick={() => toggleColorScheme()}>
 			{colorScheme === 'dark' ? <TbSun size={20} /> : <TbMoon size={20} />}
 		</ActionIcon>
+	);
+};
+
+/** Only while uploads are unfinished: their progress, opening them */
+export const UploadsButton = () => {
+	const { user } = useAuth({ allowAnon: true });
+	const { data: uploads } = useUploads(!!user?.admin);
+	if (!uploads?.length) return null;
+
+	const progress = uploads.map(sessionProgress).filter((p) => p !== null);
+	const known = progress.filter((p) => p.percent !== null);
+	const percent = known.length ? known.reduce((sum, p) => sum + p.percent!, 0) / known.length : 0;
+	const label = progress.length
+		? progress.length === 1
+			? 'Downloading'
+			: `${progress.length} downloading`
+		: `${uploads.length === 1 ? 'An upload' : `${uploads.length} uploads`} waiting to be added`;
+
+	return (
+		<Tooltip label={label}>
+			<ActionIcon size='lg' aria-label={label} onClick={() => openAddSongs()}>
+				{progress.length ? (
+					<RingProgress
+						size={30}
+						thickness={3}
+						roundCaps
+						sections={[{ value: percent, color: 'orange' }]}
+						label={<TbDownload size={14} style={{ display: 'block', margin: 'auto' }} />}
+					/>
+				) : (
+					<Indicator size={8} offset={2}>
+						<TbDownload size={20} />
+					</Indicator>
+				)}
+			</ActionIcon>
+		</Tooltip>
 	);
 };

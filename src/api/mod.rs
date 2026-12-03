@@ -52,7 +52,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/login", post(auth::login))
         .route("/check-auth", get(auth::check_auth))
         .route("/library", get(crud::get_library))
-        .route("/uploads", post(uploads::create))
+        .route("/uploads", get(uploads::list).post(uploads::create))
         .route("/uploads/{id}", get(uploads::get).delete(uploads::delete))
         .route(
             "/uploads/{id}/commit",

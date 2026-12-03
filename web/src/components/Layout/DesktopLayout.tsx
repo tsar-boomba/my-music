@@ -3,7 +3,7 @@ import { ReactNode, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router';
 import { TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
-import { ThemeButton, isActive, navItems, openAddSongs } from './nav';
+import { ThemeButton, UploadsButton, isActive, navItems, openAddSongs } from './nav';
 import * as classes from './Layout.css';
 
 export const DesktopLayout = ({
@@ -39,15 +39,18 @@ export const DesktopLayout = ({
 					</Link>
 				))}
 				<Box flex={1} />
-				<Group justify='space-between' wrap='nowrap'>
+				<Group justify='space-between' wrap='nowrap' gap='xs'>
 					{user?.admin ? (
-						<Button variant='light' size='xs' leftSection={<TbPlus />} onClick={openAddSongs}>
+						<Button variant='light' size='xs' leftSection={<TbPlus />} onClick={() => openAddSongs()}>
 							Add Songs
 						</Button>
 					) : (
 						<div />
 					)}
-					<ThemeButton />
+					<Group gap={4} wrap='nowrap'>
+						<UploadsButton />
+						<ThemeButton />
+					</Group>
 				</Group>
 			</nav>
 			<main className={classes.main} ref={main}>

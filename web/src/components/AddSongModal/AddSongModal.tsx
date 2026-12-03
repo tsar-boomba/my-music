@@ -23,8 +23,22 @@ import {
 	FileWithPath,
 } from '@mantine/dropzone';
 import { useAuth } from '../../utils/useAuth';
-import { Dispatch, SetStateAction, useState } from 'react';
-import { parseYouTubeUrl, commitUpload, discardUpload, handleUpload, splitNames, UploadProgress } from './uploadMusic';
+import { Dispatch, SetStateAction, useEffect, useRef, useState } from 'react';
+import {
+	parseYouTubeUrl,
+	commitUpload,
+	discardUpload,
+	handleUpload,
+	isBusy,
+	progressText,
+	sessionProgress,
+	splitNames,
+	uploadTitle,
+	useUploads,
+	waitForDownloads,
+	watching,
+	UploadProgress,
+} from './uploadMusic';
 import { CommitProgress } from '../../types/CommitProgress';
 import { TagNamesInput } from '../TagInputs';
 import { mutate } from 'swr';
@@ -93,6 +107,9 @@ const statusText = (file: UploadFile, sent?: number) => {
 	switch (file.status) {
 		case 'uploading':
 			return sent != null && file.meta === null ? `uploading ${sent}%` : 'uploading';
+		case 'downloading':
+		case 'unpacking':
+			return progressText(file);
 		case 'duplicate':
 			return 'already in library';
 		case 'error':
@@ -102,8 +119,10 @@ const statusText = (file: UploadFile, sent?: number) => {
 	}
 };
 
-export const AddSongModal = () => {
+/** `resumeId` opens an upload already on the server, e.g. from a notification */
+export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 	const { user } = useAuth({ admin: true });
+	const { data: uploads, mutate: refreshUploads } = useUploads(!!user?.admin);
 	const [files, setFiles] = useState<FileWithPath[]>([]);
 	const [ytUrl, setYtUrl] = useState<string>('');
 	// Links with a video and a playlist that should be just the video
@@ -125,6 +144,27 @@ export const AddSongModal = () => {
 	const [error, setError] = useState('');
 	const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
 	const [commitProgress, setCommitProgress] = useState<CommitProgress | null>(null);
+	const resumed = useRef(false);
+	/** Discarded while it was downloading, so the wait ending isn't an error */
+	const discarded = useRef<number | null>(null);
+
+	// Shown here, so no notification for it. Closing leaves it to notify
+	const sessionId = session?.id;
+	useEffect(() => {
+		if (sessionId == null) return;
+		watching.add(sessionId);
+		return () => {
+			watching.delete(sessionId);
+			refreshUploads();
+		};
+	}, [sessionId]);
+
+	useEffect(() => {
+		const found = uploads?.find((u) => u.id === resumeId);
+		if (resumed.current || !found) return;
+		resumed.current = true;
+		resume(found);
+	}, [uploads]);
 
 	if (!user) {
 		return (
@@ -135,38 +175,74 @@ export const AddSongModal = () => {
 	}
 
 	const upload = async () => {
-		const bad = links.find((link) => !link.video && !link.playlist);
+		const youTube = links.filter((link) => link.video || link.playlist);
+		const direct = links.filter((link) => !link.video && !link.playlist);
+		const bad = direct.find((link) => !/^https?:\/\/\S+$/i.test(link.text));
 		if (bad) {
-			setError(`Not a YouTube link: ${bad.text}`);
+			setError(`Not a link: ${bad.text}`);
 			return;
 		}
-		const ytUrls = links.map((link) =>
+		const ytUrls = youTube.map((link) =>
 			link.video && (!link.playlist || justVideo.has(link.text)) ? link.video : link.playlist!,
 		);
+		const urls = direct.map((link) => link.text);
+		discarded.current = null;
 		setError('');
 		setLoading(true);
 		try {
-			const done = await handleUpload(files, ytUrls, setSession, setUploadProgress);
-			const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
-			const images = done.files.filter((f) => f.status === 'ready' && f.isImage);
-			if (!ready.length) {
-				setError('Nothing to add');
-				await discardUpload(done.id);
-				return;
-			}
-			const drafts = ready.map(toDraft);
-			setDrafts(drafts);
-			// One image for one album is surely its cover
-			const groups = [...new Set(drafts.map((d) => d.group))];
-			setCovers(groups.length === 1 && images.length === 1 ? { [groups[0]]: images[0].id } : {});
-			setActive(1);
+			const done = await handleUpload(files, ytUrls, urls, (s) => {
+				setSession(s);
+				refreshUploads();
+			}, setUploadProgress);
+			await review(done);
 		} catch (e) {
+			if (discarded.current != null) return;
 			console.error(e);
 			setError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setLoading(false);
 			setUploadProgress(null);
 		}
+	};
+
+	/** On to editing once everything's on the server */
+	const review = async (done: UploadSession) => {
+		const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
+		const images = done.files.filter((f) => f.status === 'ready' && f.isImage);
+		if (!ready.length) {
+			setError('Nothing to add');
+			await discardUpload(done.id);
+			setSession(null);
+			return;
+		}
+		const drafts = ready.map(toDraft);
+		setDrafts(drafts);
+		// One image for one album is surely its cover
+		const groups = [...new Set(drafts.map((d) => d.group))];
+		setCovers(groups.length === 1 && images.length === 1 ? { [groups[0]]: images[0].id } : {});
+		setActive(1);
+	};
+
+	/** Picks up an upload left running in the background */
+	const resume = async (upload: UploadSession) => {
+		discarded.current = null;
+		setError('');
+		setSession(upload);
+		setLoading(true);
+		try {
+			await review(await waitForDownloads(upload, setSession));
+		} catch (e) {
+			if (discarded.current != null) return;
+			console.error(e);
+			setError(e instanceof Error ? e.message : String(e));
+		} finally {
+			setLoading(false);
+		}
+	};
+
+	const discard = async (upload: UploadSession) => {
+		await discardUpload(upload.id).catch(console.error);
+		refreshUploads();
 	};
 
 	const submit = async () => {
@@ -216,8 +292,13 @@ export const AddSongModal = () => {
 	};
 
 	const cancel = async () => {
-		if (session) await discardUpload(session.id).catch(console.error);
+		if (session) {
+			discarded.current = session.id;
+			await discardUpload(session.id).catch(console.error);
+			refreshUploads();
+		}
 		setSession(null);
+		setLoading(false);
 		setDrafts([]);
 		setGroupTags({});
 		setActive(0);
@@ -236,6 +317,41 @@ export const AddSongModal = () => {
 		<Stepper active={active} onStepClick={() => { }}>
 			<Stepper.Step label='Upload Files'>
 				<Stack align='center'>
+					{!session && !!uploads?.length && (
+						<Stack gap='xs' w='100%'>
+							<Text fw={600}>Unfinished uploads</Text>
+							{uploads.map((upload) => {
+								const progress = sessionProgress(upload);
+								return (
+									<Group key={upload.id} wrap='nowrap'>
+										<Stack gap={4} flex={1} miw={0}>
+											<Text size='sm' truncate>
+												{uploadTitle(upload)}
+											</Text>
+											{progress ? (
+												<>
+													<Text size='xs' c='dimmed'>
+														{progress.label}
+													</Text>
+													<Progress size='sm' value={progress.percent ?? 100} animated={progress.percent == null} />
+												</>
+											) : (
+												<Text size='xs' c='dimmed'>
+													{upload.files.filter((f) => f.status === 'ready').length} ready to add
+												</Text>
+											)}
+										</Stack>
+										<Button size='xs' onClick={() => resume(upload)}>
+											Review
+										</Button>
+										<Button size='xs' variant='light' color='gray' onClick={() => discard(upload)}>
+											Discard
+										</Button>
+									</Group>
+								);
+							})}
+						</Stack>
+					)}
 					<Dropzone loading={loading} setFiles={setFiles} />
 					{!!files.length && (
 						<List>
@@ -254,8 +370,8 @@ export const AddSongModal = () => {
 					)}
 					<Textarea
 						w='100%'
-						label='YouTube links'
-						description='One per line, videos or playlists. A playlist becomes an album'
+						label='Links'
+						description='One per line. YouTube videos or playlists, a playlist becomes an album. Other links are downloaded by the server, a song or a zip of them'
 						autosize
 						minRows={1}
 						value={ytUrl}
@@ -288,7 +404,31 @@ export const AddSongModal = () => {
 								/>
 							</Group>
 						))}
-					{uploadProgress && (
+					{session && session.files.slice(files.length).some((f) => isBusy(f) || f.status === 'error') && (
+						<Stack gap={6} w='100%'>
+							{session.files.slice(files.length).map((file) => (
+								<div key={file.id}>
+									<Text size='sm' truncate title={file.name}>
+										{file.name}
+									</Text>
+									<Text size='xs' c={file.status === 'error' ? 'red' : 'dimmed'} style={{ overflowWrap: 'anywhere' }}>
+										{statusText(file)}
+									</Text>
+								</div>
+							))}
+						</Stack>
+					)}
+					{session && sessionProgress(session) && (
+						<Group gap='xs'>
+							<Text size='sm' c='dimmed'>
+								This keeps going on the server if you close this
+							</Text>
+							<Button size='xs' variant='light' color='gray' onClick={cancel}>
+								Cancel
+							</Button>
+						</Group>
+					)}
+					{!!uploadProgress?.total && (
 						<ProgressBar
 							label={
 								uploadProgress.stage === 'hashing'
@@ -298,7 +438,11 @@ export const AddSongModal = () => {
 							value={uploadProgress.total ? (uploadProgress.loaded / uploadProgress.total) * 100 : 0}
 						/>
 					)}
-					{error && <Text c='red'>{error}</Text>}
+					{error && (
+						<Text c='red' style={{ overflowWrap: 'anywhere' }}>
+							{error}
+						</Text>
+					)}
 					<Button disabled={!files.length && !ytUrl.trim()} loading={loading} onClick={upload}>
 						Begin Upload
 					</Button>

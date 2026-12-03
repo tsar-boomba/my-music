@@ -34,7 +34,7 @@ http-body = "1.1.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "derive", "macros", "migrate", "sqlx-toml"] }
 jiff = { version = "1.1.0", features = ["serde"] }
 jiff-sqlx = { version = "1.0.0", features = ["sqlite", "serde"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "hickory-dns"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "hickory-dns", "stream"] }
 ts-rs = "12.0.1"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 futures = "0.3.34"
@@ -57,6 +57,8 @@ headers = "0.4.2"
 lofty = "0.25.5"
 unicode-normalization = "0.1.26"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+# Zips of songs from links, read only
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
 
 [dev-dependencies]
 opendal = { version = "0.59.5", features = ["services-memory"] }

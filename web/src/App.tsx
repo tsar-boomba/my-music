@@ -1,7 +1,11 @@
 import '@mantine/core/styles.css';
 import '@mantine/dropzone/styles.css';
+import '@mantine/notifications/styles.css';
 import { MantineProvider } from '@mantine/core';
 import { ModalsProvider } from '@mantine/modals';
+import { Notifications } from '@mantine/notifications';
+import { UploadWatcher } from './components/UploadWatcher';
+import { useIsMobile } from './components/Layout';
 import { theme } from './theme';
 import { Outlet, useLocation } from 'react-router';
 import { Layout } from './components/Layout';
@@ -9,6 +13,7 @@ import { NativeTheme } from './components/NativeTheme';
 
 export default function App() {
 	const location = useLocation();
+	const mobile = useIsMobile();
 
 	if (location.pathname === '/login') {
 		return (
@@ -25,6 +30,11 @@ export default function App() {
 		<MantineProvider theme={theme}>
 			<NativeTheme />
 			<ModalsProvider>
+				<Notifications
+					position={mobile ? 'top-center' : 'top-right'}
+					style={{ marginTop: 'env(safe-area-inset-top)' }}
+				/>
+				<UploadWatcher />
 				<Layout>
 					<Outlet />
 				</Layout>

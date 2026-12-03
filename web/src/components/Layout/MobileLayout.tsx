@@ -3,7 +3,7 @@ import { ReactNode, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { TbChevronLeft, TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
-import { ThemeButton, isActive, navItems, openAddSongs } from './nav';
+import { ThemeButton, UploadsButton, isActive, navItems, openAddSongs } from './nav';
 import * as classes from './Layout.css';
 
 const TITLES: Record<string, string> = {
@@ -52,10 +52,11 @@ export const MobileLayout = ({
 				)}
 				<div className={classes.topTitle}>{title}</div>
 				{user?.admin && (
-					<ActionIcon size='lg' aria-label='Add songs' onClick={openAddSongs}>
+					<ActionIcon size='lg' aria-label='Add songs' onClick={() => openAddSongs()}>
 						<TbPlus size={20} />
 					</ActionIcon>
 				)}
+				<UploadsButton />
 				<ThemeButton />
 			</header>
 			<main className={classes.mobileMain}>{children}</main>
