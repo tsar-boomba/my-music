@@ -2,7 +2,7 @@ import { ActionIcon, Indicator, RingProgress, Tooltip, useMantineColorScheme } f
 import { useMediaQuery } from '@mantine/hooks';
 import { openModal } from '@mantine/modals';
 import { ReactNode } from 'react';
-import { TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
+import { TbChartBar, TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
 import { AddSongModal } from '../AddSongModal';
 import { commitPercent, isCommitting, sessionProgress, useCommits, useUploads } from '../AddSongModal/uploadMusic';
 import { useAuth } from '../../utils/useAuth';
@@ -22,11 +22,13 @@ const NAV: NavItem[] = [
 	{ label: 'Home', path: '/', icon: <TbHome2 /> },
 	{ label: 'Albums', path: '/albums', icon: <TbDisc /> },
 	{ label: 'Artists', path: '/artists', icon: <TbMicrophone2 /> },
+	{ label: 'Stats', path: '/stats', icon: <TbChartBar /> },
 	{ label: 'Settings', path: '/settings', icon: <TbSettings /> },
 ];
 
-/** Only admins get around the library, others just have home */
-export const navItems = (user: User | undefined): NavItem[] => (!user || user.admin ? NAV : []);
+/** Only admins get around the library, others just have home and their stats */
+export const navItems = (user: User | undefined): NavItem[] =>
+	!user || user.admin ? NAV : NAV.filter((item) => item.path === '/' || item.path === '/stats');
 
 /** Albums/1 is under albums, tags and playlists are under home */
 export const isActive = (item: NavItem, pathname: string) =>

@@ -6,6 +6,7 @@ import { Home } from './pages/Home.tsx';
 import { preload } from 'swr';
 import { apiFetcher } from './api/index.ts';
 import { Settings } from './pages/Settings.tsx';
+import { Stats } from './pages/Stats.tsx';
 import { Login } from './pages/Login.tsx';
 import { Albums } from './pages/Albums.tsx';
 import { Album } from './pages/Album.tsx';
@@ -29,6 +30,7 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
 					<Route path='artists/:id' element={<Artist />} />
 					<Route path='tags/:id' element={<TagPage />} />
 					<Route path='playlists/:id' element={<Playlist />} />
+					<Route path='stats' element={<Stats />} />
 					<Route path='settings' element={<Settings />} />
 					<Route path='login' element={<Login />} />
 				</Route>

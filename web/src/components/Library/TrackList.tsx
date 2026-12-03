@@ -42,10 +42,13 @@ export const TrackList = ({
 	tracks,
 	numbered,
 	actions,
+	detail,
 }: {
 	tracks: LibraryTrack[];
 	numbered?: boolean;
 	actions?: ListActions;
+	/** Shown instead of the duration */
+	detail?: (track: LibraryTrack, index: number) => ReactNode;
 }) => {
 	const { startSession } = usePlayback();
 	const { library } = useLibrary();
@@ -101,10 +104,16 @@ export const TrackList = ({
 						</Text>
 					)}
 				</Box>
-				{track.durationMs != null && (
-					<Text size='sm' c='dimmed' visibleFrom='xs'>
-						{formatDuration(track.durationMs)}
+				{detail ? (
+					<Text size='sm' c='dimmed'>
+						{detail(track, i)}
 					</Text>
+				) : (
+					track.durationMs != null && (
+						<Text size='sm' c='dimmed' visibleFrom='xs'>
+							{formatDuration(track.durationMs)}
+						</Text>
+					)
 				)}
 				{user && <TrackMenu track={track} index={i} actions={actions} />}
 			</div>

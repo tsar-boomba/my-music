@@ -10,6 +10,7 @@ const TITLES: Record<string, string> = {
 	'/': 'My Music',
 	'/albums': 'Albums',
 	'/artists': 'Artists',
+	'/stats': 'Stats',
 	'/settings': 'Settings',
 };
 

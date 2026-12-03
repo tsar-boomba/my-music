@@ -3,6 +3,7 @@ mod auth;
 mod crud;
 mod edit;
 mod jobs;
+mod listens;
 mod playlists;
 mod settings;
 mod uploads;
@@ -105,6 +106,8 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         )
         .route("/playlists/{id}/tracks", post(playlists::add_tracks))
         .route("/plays", post(playlists::record_play))
+        .route("/listens", post(listens::record))
+        .route("/listens/stats", get(listens::stats))
         .route("/plays/recent", get(playlists::recent_plays))
         .route("/users", get(crud::get_users).post(crud::create_user))
         .with_state(state);

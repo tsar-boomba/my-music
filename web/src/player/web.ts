@@ -1,6 +1,7 @@
 import type { PlayerCommand, PlayerEvent, PlayerSnapshot, SourceKind, Sources } from './bindings';
 import { DEFAULT_SNAPSHOT, PlayerBackend } from './backend';
 import { Queue } from './queue';
+import { ListenTracker } from './listens';
 
 /** Heard this long, or half a shorter song, counts as a play */
 const LISTEN_SECS = 30;
@@ -25,6 +26,7 @@ export class WebBackend implements PlayerBackend {
 	private listeners = new Set<() => void>();
 	private eventListeners = new Set<(event: PlayerEvent) => void>();
 	private listened = { last: 0, heard: 0, sent: false };
+	private listens = new ListenTracker();
 
 	constructor() {
 		const audio = this.audio;
@@ -268,6 +270,15 @@ export class WebBackend implements PlayerBackend {
 			volume: audio.volume,
 			muted: audio.muted,
 		};
+		const item = this.state.index != null ? this.queue.items[this.state.index] : undefined;
+		this.listens.observe(
+			item && {
+				trackId: item.trackId,
+				playId: this.state.playId,
+				position: audio.currentTime,
+				active: this.state.status === 'playing' || this.state.status === 'loading',
+			},
+		);
 		if (MEDIA_SESSION) {
 			navigator.mediaSession.playbackState =
 				this.state.status === 'paused' ? 'paused' : this.state.index != null ? 'playing' : 'none';

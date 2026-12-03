@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::listens::{Listens, Observed};
 use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
@@ -103,6 +104,7 @@ pub(crate) struct Engine {
     state: PlayerSnapshot,
     current: Option<Current>,
     listened: Listened,
+    listens: Listens,
     /// When the current play started
     started: Instant,
     songs: Vec<Song>,
@@ -152,7 +154,12 @@ impl Engine {
     ) -> Self {
         let (decoded_tx, decoded_rx) = mpsc::unbounded_channel();
         let (artwork_tx, artwork_rx) = mpsc::unbounded_channel();
+        let listens = Listens::new(
+            client.clone(),
+            base.join("/api/listens").expect("a fixed path"),
+        );
         Self {
+            listens,
             client,
             base,
             commands,
@@ -206,6 +213,7 @@ impl Engine {
                 Wake::Closed => break,
             }
             self.track_listening();
+            self.observe_listens();
             self.preload();
             self.publish();
             self.show();
@@ -574,6 +582,20 @@ impl Engine {
                 })
                 .ok();
         }
+    }
+
+    fn observe_listens(&mut self) {
+        let item = self.state.index.and_then(|i| self.queue.get(i));
+        let observed = item.map(|item| Observed {
+            track_id: item.track_id,
+            play_id: self.state.play_id,
+            position: self.position(),
+            active: matches!(
+                self.state.status,
+                PlayerStatus::Playing | PlayerStatus::Loading
+            ),
+        });
+        self.listens.observe(observed);
     }
 
     fn publish(&self) {
