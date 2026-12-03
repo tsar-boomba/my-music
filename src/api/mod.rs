@@ -134,7 +134,16 @@ async fn stream_track(
     let renditions = Track::renditions(track_id, &state.sqlite).await?;
     let prefer_original = query.prefer.as_deref() == Some("original");
     let rendition = pick_rendition(&renditions, prefer_original).ok_or(ApiError::NotFound)?;
-    let asset = Asset::get_by_id(rendition.asset_id, &state.sqlite)
+    // The same audio without the tags and art in front, so it starts sooner
+    let asset_id = sqlx::query_scalar!(
+        r#"SELECT asset_id AS "asset_id!" FROM lean_copies WHERE source_asset_id = $1 AND asset_id IS NOT NULL"#,
+        rendition.asset_id
+    )
+    .fetch_optional(&state.sqlite)
+    .await
+    .map_err(|e| crate::db::Error::Select("lean_copies", e))?
+    .unwrap_or(rendition.asset_id);
+    let asset = Asset::get_by_id(asset_id, &state.sqlite)
         .await?
         .ok_or(ApiError::NotFound)?;
 

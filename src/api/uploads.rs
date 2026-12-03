@@ -1004,6 +1004,9 @@ async fn insert_tracks(
         }
 
         Job::Probe { asset_id: asset.id }.enqueue(&mut *tx).await?;
+        Job::LeanCopy { asset_id: asset.id }
+            .enqueue(&mut *tx)
+            .await?;
         // Files only change when the review did
         let edited = title != meta.title
             || album != meta.album.as_deref()

@@ -48,6 +48,8 @@ pub enum Job {
     CoverVariants { asset_id: i64 },
     /// Store a track's embedded art if it isn't the album's
     TrackCover { track_id: i64 },
+    /// The audio without tags or art in front, streamed so songs start sooner
+    LeanCopy { asset_id: i64 },
 }
 
 impl Job {
@@ -60,6 +62,7 @@ impl Job {
             Job::DeleteBlob { .. } => "delete_blob",
             Job::CoverVariants { .. } => "cover_variants",
             Job::TrackCover { .. } => "track_cover",
+            Job::LeanCopy { .. } => "lean_copy",
         }
     }
 
@@ -67,7 +70,8 @@ impl Job {
         match self {
             Job::MigrateCopy { asset_id }
             | Job::Probe { asset_id }
-            | Job::CoverVariants { asset_id } => {
+            | Job::CoverVariants { asset_id }
+            | Job::LeanCopy { asset_id } => {
                 format!("{}:asset:{asset_id}", self.kind())
             }
             Job::Transcode { track_id }
@@ -254,11 +258,54 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
         .await?;
     }
 
+    // Lean copies whose complete file is gone
+    let orphans = sqlx::query!(
+        r#"
+        SELECT a.id, a.storage_backend_name, a.path FROM lean_copies l JOIN assets a ON a.id = l.asset_id
+        WHERE l.source_asset_id IS NULL
+        "#
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    for orphan in &orphans {
+        let mut tx = db::begin_write(&ctx.pool).await?;
+        delete_blob_later(&orphan.storage_backend_name, &orphan.path, &mut *tx).await?;
+        sqlx::query!("DELETE FROM assets WHERE id = $1", orphan.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    sqlx::query!("DELETE FROM lean_copies WHERE source_asset_id IS NULL")
+        .execute(&ctx.pool)
+        .await?;
+
+    let unlean = sqlx::query!(
+        r#"
+        SELECT a.id, a.mime_type, a.codec FROM renditions r JOIN assets a ON a.id = r.asset_id
+        WHERE a.id NOT IN (SELECT source_asset_id FROM lean_copies WHERE source_asset_id IS NOT NULL)
+        "#
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    let unlean: Vec<_> = unlean
+        .iter()
+        .filter(|a| {
+            media::has_lean_copy(&a.mime_type) && !a.codec.as_deref().is_some_and(media::is_lossless)
+        })
+        .collect();
+    for asset in &unlean {
+        Job::LeanCopy { asset_id: asset.id }
+            .enqueue(&ctx.pool)
+            .await?;
+    }
+
     tracing::info!(
-        "backfill queued {} copies, {} probes, {transcodes} transcodes, {} cover sizes",
+        "backfill queued {} copies, {} probes, {transcodes} transcodes, {} cover sizes, {} lean copies, cleaned {} old ones",
         legacy.len(),
         unprobed.len(),
-        covers.len()
+        covers.len(),
+        unlean.len(),
+        orphans.len()
     );
     Ok(())
 }

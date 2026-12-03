@@ -258,6 +258,39 @@ pub async fn encode_opus_mp4(
     .context("remux to mp4")
 }
 
+/// ffmpeg options for a lean copy of this type, None if it has none
+fn lean_args(mime_type: &str) -> Option<&'static [&'static str]> {
+    match mime_type {
+        // Index first. -f mp4 since ffmpeg picks ipod for .m4a, which can't hold opus
+        "audio/mp4" | "audio/x-m4a" => Some(&["-movflags", "+faststart", "-f", "mp4"]),
+        "audio/mpeg" | "audio/mp3" => {
+            Some(&["-id3v2_version", "0", "-write_id3v1", "0", "-f", "mp3"])
+        }
+        "audio/ogg" => Some(&["-f", "ogg"]),
+        _ => None,
+    }
+}
+
+pub fn has_lean_copy(mime_type: &str) -> bool {
+    lean_args(mime_type).is_some()
+}
+
+/// The audio alone, no tags or art in front of it, so it starts sooner
+pub async fn lean_copy(input: &Path, output: &Path, mime_type: &str) -> Result<()> {
+    let Some(format) = lean_args(mime_type) else {
+        bail!("no lean copies of {mime_type}");
+    };
+    run(Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(input)
+        .args(["-map", "0:a", "-map_metadata", "-1", "-map_chapters", "-1"])
+        .args(["-c", "copy", "-fflags", "+bitexact"])
+        .args(format)
+        .arg(output))
+    .await
+    .context("lean copy")
+}
+
 async fn run(cmd: &mut Command) -> Result<()> {
     let output = cmd
         .stdout(Stdio::null())

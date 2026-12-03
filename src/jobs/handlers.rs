@@ -23,6 +23,7 @@ pub async fn run(ctx: &Ctx, job: &Job, work_dir: &Path) -> Result<String> {
         Job::Probe { asset_id } => probe(ctx, asset_id, work_dir).await,
         Job::Transcode { track_id } => transcode(ctx, track_id, work_dir).await,
         Job::WriteTags { track_id } => write_tags(ctx, track_id, work_dir).await,
+        Job::LeanCopy { asset_id } => lean_copy(ctx, asset_id, work_dir).await,
         Job::DeleteBlob {
             ref backend,
             ref path,
@@ -283,12 +284,109 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
             "discarded, track {track_id} was deleted while encoding"
         ));
     }
+    Job::LeanCopy { asset_id: asset.id }
+        .enqueue(&ctx.pool)
+        .await?;
     Ok(format!(
         "encoded track {track_id} {codec} {} -> {kbps}kbps opus {} ({} bytes)",
         original.path,
         asset.path,
         asset.size.unwrap_or_default()
     ))
+}
+
+/// Smaller than this isn't worth a second file
+const LEAN_MIN_SAVING: u64 = 32 * 1024;
+
+/// Copies a song without what's in front of its audio. The copy has no tags,
+/// so it outlives tag edits, which only change the complete file
+async fn lean_copy(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
+    let Some(source) = Asset::get_by_id(asset_id, &ctx.pool).await? else {
+        return Ok(format!("skipped, asset {asset_id} is gone"));
+    };
+    if !media::has_lean_copy(&source.mime_type) {
+        return Ok(format!(
+            "skipped, nothing to trim from {}",
+            source.mime_type
+        ));
+    }
+    // Only lossy songs, a second lossless file is too big
+    let Some(codec) = &source.codec else {
+        bail!("asset {} isn't probed yet", source.id);
+    };
+    if media::is_lossless(codec) {
+        return Ok(format!("skipped, {codec} is lossless"));
+    }
+    if !source.path.starts_with("media/") {
+        // Retried once migrate_copy has run
+        bail!("asset {} isn't copied to media/ yet", source.id);
+    }
+
+    let input = work_dir.join("in");
+    download(ctx, &source, &input).await?;
+    let output = work_dir.join("lean");
+    media::lean_copy(&input, &output, &source.mime_type).await?;
+    let before = tokio::fs::metadata(&input).await?.len();
+    let after = tokio::fs::metadata(&output).await?.len();
+
+    let lean = if before.saturating_sub(after) < LEAN_MIN_SAVING {
+        None
+    } else {
+        let Some(backend) =
+            StorageBackend::get_by_name(&source.storage_backend_name, &ctx.pool).await?
+        else {
+            bail!("no backend {}", source.storage_backend_name);
+        };
+        let data = Bytes::from(tokio::fs::read(&output).await?);
+        let lean = Asset::store_new(&backend, &source.mime_type, data, &ctx.pool).await?;
+        sqlx::query!(
+            r#"
+            UPDATE assets SET (codec, container, bitrate, sample_rate, bit_depth, channels) =
+                (SELECT codec, container, bitrate, sample_rate, bit_depth, channels FROM assets WHERE id = $2)
+            WHERE id = $1
+            "#,
+            lean.id,
+            source.id
+        )
+        .execute(&ctx.pool)
+        .await?;
+        Some(lean)
+    };
+
+    let lean_id = lean.as_ref().map(|l| l.id);
+    let mut tx = crate::db::begin_write(&ctx.pool).await?;
+    // Unless it went away, or got one meanwhile
+    let linked = sqlx::query!(
+        r#"
+        INSERT INTO lean_copies (source_asset_id, asset_id)
+        SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM assets WHERE id = $1)
+        ON CONFLICT DO NOTHING
+        "#,
+        source.id,
+        lean_id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if !linked && let Some(lean) = &lean {
+        delete_blob_later(&lean.storage_backend_name, &lean.path, &mut *tx).await?;
+        sqlx::query!("DELETE FROM assets WHERE id = $1", lean.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    Ok(match (&lean, linked) {
+        (_, false) => format!("discarded, {} is gone or has one", source.path),
+        (None, _) => format!("{} has little in front of its audio", source.path),
+        (Some(lean), _) => format!(
+            "{} -> {}, {} KB smaller",
+            source.path,
+            lean.path,
+            (before - after) / 1000
+        ),
+    })
 }
 
 /// Rewrites tags in each of the track's files, uploading changed ones as a new rev
