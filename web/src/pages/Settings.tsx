@@ -1,4 +1,4 @@
-import { Tabs } from '@mantine/core';
+import { Indicator, Tabs } from '@mantine/core';
 import { useLocalStorage } from '@mantine/hooks';
 import { Sources } from '../components/Settings/Sources';
 import { Tags } from '../components/Settings/Tags';
@@ -8,9 +8,12 @@ import { Jobs } from '../components/Settings/Jobs';
 import { Playback } from '../components/Settings/Playback';
 import { Server } from '../components/Settings/Server';
 import * as classes from '../components/Library/Library.css';
+import { useJobProblems } from '../components/Layout/nav';
 
 export const Settings = () => {
-	const {} = useAuth({ admin: true });
+	const { user } = useAuth({ admin: true });
+	const { data: jobs } = useJobProblems(!!user?.admin);
+	const failed = jobs?.problems.some((p) => p.status === 'failed');
 	const [tab, setTab] = useLocalStorage({
 		key: 'settingsTab',
 		defaultValue: 'sources'
@@ -21,7 +24,11 @@ export const Settings = () => {
 			<Tabs.Tab value='users' onClick={() => setTab('users')}>Users</Tabs.Tab>
 			<Tabs.Tab value='sources' onClick={() => setTab('sources')}>Sources</Tabs.Tab>
 			<Tabs.Tab value='tags' onClick={() => setTab('tags')}>Tags</Tabs.Tab>
-			<Tabs.Tab value='jobs' onClick={() => setTab('jobs')}>Jobs</Tabs.Tab>
+			<Tabs.Tab value='jobs' onClick={() => setTab('jobs')}>
+				<Indicator size={6} offset={-4} color='red' disabled={!failed}>
+					Jobs
+				</Indicator>
+			</Tabs.Tab>
 			<Tabs.Tab value='playback' onClick={() => setTab('playback')}>Playback</Tabs.Tab>
 			<Tabs.Tab value='server' onClick={() => setTab('server')}>Server</Tabs.Tab>
 		</Tabs.List>

@@ -310,9 +310,14 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-pub async fn retry_failed(pool: &Pool<Sqlite>) -> Result<(), db::Error> {
+/// Runs failed and retrying jobs now, all of them or just `id`
+pub async fn retry(pool: &Pool<Sqlite>, id: Option<i64>) -> Result<(), db::Error> {
     sqlx::query!(
-        "UPDATE OR IGNORE jobs SET status = 'pending', attempts = 0, run_after = CURRENT_TIMESTAMP WHERE status = 'failed'"
+        r#"
+        UPDATE OR IGNORE jobs SET status = 'pending', attempts = 0, run_after = CURRENT_TIMESTAMP
+        WHERE (status = 'failed' OR (status = 'pending' AND error IS NOT NULL)) AND ($1 IS NULL OR id = $1)
+        "#,
+        id
     )
     .execute(pool)
     .await
@@ -438,7 +443,11 @@ async fn finish(pool: &Pool<Sqlite>, id: i64, attempts: i64, res: Result<()>) ->
             .await?;
             return Ok(());
         }
-        Err(err) => format!("{err:?}"),
+        Err(err) => {
+            tracing::debug!("job {id}: {err:?}");
+            // One line, causes after colons
+            format!("{err:#}")
+        }
     };
 
     if attempts >= MAX_ATTEMPTS {

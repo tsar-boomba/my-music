@@ -188,13 +188,16 @@ export const UploadWatcher = () => {
 		// Once a visit, for ones left waiting
 		const waiting = shown.filter((u) => !sessionProgress(u));
 		if (!reminded.current && waiting.length) {
+			const failed = waiting.length === 1 ? waiting[0].commitError : null;
 			notifications.show({
 				id: REMINDER,
 				title: waiting.length === 1 ? uploadTitle(waiting[0]) : `${waiting.length} uploads`,
 				autoClose: 15000,
 				message: (
 					<Stack gap={6} align='start'>
-						<Text size='sm'>Waiting to be added</Text>
+						<Text size='sm' c={failed ? 'red' : undefined}>
+							{failed ? `Couldn't add: ${failed}` : 'Waiting to be added'}
+						</Text>
 						<Button
 							size='xs'
 							variant='light'

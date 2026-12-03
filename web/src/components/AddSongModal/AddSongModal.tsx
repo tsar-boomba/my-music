@@ -248,6 +248,7 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		setLoading(true);
 		try {
 			await review(await waitForDownloads(upload, setSession));
+			if (upload.commitError) setError(`Last try failed: ${upload.commitError}`);
 		} catch (e) {
 			if (discarded.current != null) return;
 			console.error(e);
@@ -366,6 +367,10 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 													</Text>
 													<Progress size='sm' value={progress.percent ?? 100} animated={progress.percent == null} />
 												</>
+											) : upload.commitError ? (
+												<Text size='xs' c='red'>
+													Couldn't add: {upload.commitError}
+												</Text>
 											) : (
 												<Text size='xs' c='dimmed'>
 													{upload.files.filter((f) => f.status === 'ready').length} ready to add

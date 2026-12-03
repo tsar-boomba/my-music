@@ -2,6 +2,9 @@ import { ActionIcon, Indicator, RingProgress, Tooltip, useMantineColorScheme } f
 import { useMediaQuery } from '@mantine/hooks';
 import { openModal } from '@mantine/modals';
 import { ReactNode } from 'react';
+import useSWR from 'swr';
+import { apiFetcher } from '../../api';
+import { JobsStatus } from '../../types/JobsStatus';
 import { TbChartBar, TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
 import { AddSongModal } from '../AddSongModal';
 import { commitPercent, isCommitting, sessionProgress, useCommits, useUploads } from '../AddSongModal/uploadMusic';
@@ -18,12 +21,28 @@ export const useIsMobile = () =>
 
 export type NavItem = { label: string; path: string; icon: ReactNode };
 
+/** Jobs that need a look, polled slowly for admins */
+export const useJobProblems = (enabled: boolean) =>
+	useSWR<JobsStatus>(enabled ? '/jobs' : null, apiFetcher, { refreshInterval: 60_000 });
+
+/** Marked when jobs have failed for good */
+const SettingsIcon = () => {
+	const { user } = useAuth({ allowAnon: true });
+	const { data } = useJobProblems(!!user?.admin);
+	const failed = data?.problems.some((p) => p.status === 'failed');
+	return (
+		<Indicator size={8} offset={2} color='red' disabled={!failed}>
+			<TbSettings style={{ display: 'block' }} />
+		</Indicator>
+	);
+};
+
 const NAV: NavItem[] = [
 	{ label: 'Home', path: '/', icon: <TbHome2 /> },
 	{ label: 'Albums', path: '/albums', icon: <TbDisc /> },
 	{ label: 'Artists', path: '/artists', icon: <TbMicrophone2 /> },
 	{ label: 'Stats', path: '/stats', icon: <TbChartBar /> },
-	{ label: 'Settings', path: '/settings', icon: <TbSettings /> },
+	{ label: 'Settings', path: '/settings', icon: <SettingsIcon /> },
 ];
 
 /** Only admins get around the library, others just have home and their stats */

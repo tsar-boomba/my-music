@@ -11,7 +11,8 @@ use super::{State, auth::authenticate_admin};
 #[serde(rename_all = "camelCase")]
 pub struct JobsStatus {
     pub counts: Vec<JobCount>,
-    pub failed: Vec<FailedJob>,
+    /// Failed for good or retrying, newest first
+    pub problems: Vec<JobProblem>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -24,14 +25,19 @@ pub struct JobCount {
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
-#[ts(export, export_to = "../web/src/types/FailedJob.ts")]
+#[ts(export, export_to = "../web/src/types/JobProblem.ts")]
 #[serde(rename_all = "camelCase")]
-pub struct FailedJob {
+pub struct JobProblem {
     pub id: i64,
     pub kind: String,
-    pub payload: String,
+    /// failed, or pending while it waits to retry
+    pub status: String,
+    /// The song or album it's for, else the file
+    pub subject: Option<String>,
     pub attempts: i64,
-    pub error: Option<String>,
+    pub error: String,
+    /// When it tries again, UTC
+    pub run_after: String,
 }
 
 pub async fn status(
@@ -48,15 +54,28 @@ pub async fn status(
     .await
     .map_err(|e| db::Error::Select("jobs", e))?;
 
-    let failed = sqlx::query_as!(
-        FailedJob,
-        "SELECT id, kind, payload, attempts, error FROM jobs WHERE status = 'failed' ORDER BY id DESC LIMIT 50"
+    let problems = sqlx::query_as!(
+        JobProblem,
+        r#"
+        SELECT j.id, j.kind, j.status, j.attempts, j.error AS "error!", j.run_after AS "run_after!: String",
+            COALESCE(
+                (SELECT title FROM tracks WHERE id = j.payload ->> 'track_id'),
+                (SELECT t.title FROM renditions r JOIN tracks t ON t.id = r.track_id
+                    WHERE r.asset_id = j.payload ->> 'asset_id' LIMIT 1),
+                (SELECT title FROM albums WHERE cover_asset_id = j.payload ->> 'asset_id' LIMIT 1),
+                (SELECT title FROM tracks WHERE cover_asset_id = j.payload ->> 'asset_id' LIMIT 1),
+                j.payload ->> 'path'
+            ) AS "subject: String"
+        FROM jobs j
+        WHERE j.error IS NOT NULL AND j.status IN ('failed', 'pending')
+        ORDER BY j.id DESC LIMIT 100
+        "#
     )
     .fetch_all(&state.sqlite)
     .await
     .map_err(|e| db::Error::Select("jobs", e))?;
 
-    Ok(Json(JobsStatus { counts, failed }))
+    Ok(Json(JobsStatus { counts, problems }))
 }
 
 /// Queues whatever the library is missing
@@ -80,6 +99,16 @@ pub async fn retry_failed(
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    jobs::retry_failed(&state.sqlite).await?;
+    jobs::retry(&state.sqlite, None).await?;
+    Ok(())
+}
+
+pub async fn retry(
+    extract::State(state): extract::State<State>,
+    extract::Path(id): extract::Path<i64>,
+    cookies: CookieJar,
+) -> Result<(), ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    jobs::retry(&state.sqlite, Some(id)).await?;
     Ok(())
 }

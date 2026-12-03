@@ -4,10 +4,31 @@ import useSWR from 'swr';
 import { useState } from 'react';
 import { apiFetcher, apiSend } from '../../api';
 import { JobsStatus } from '../../types/JobsStatus';
+import { JobProblem } from '../../types/JobProblem';
+
+const KINDS: Record<string, string> = {
+	probe: 'Reading song details',
+	transcode: 'Making the Opus copy',
+	lean_copy: 'Making the lean copy',
+	write_tags: 'Writing tags',
+	cover_variants: 'Resizing the cover',
+	track_cover: 'Finding the song cover',
+	migrate_copy: 'Copying to storage',
+	delete_blob: 'Deleting a file',
+};
+
+const kindLabel = (kind: string) => KINDS[kind] ?? kind;
+
+/** "failed after 5 tries", "try 2 failed, again at 3:04 PM" */
+const statusText = (job: JobProblem) => {
+	if (job.status === 'failed') return `failed after ${job.attempts} ${job.attempts === 1 ? 'try' : 'tries'}`;
+	const at = new Date(`${job.runAfter.replace(' ', 'T')}Z`);
+	return `try ${job.attempts} failed, again at ${at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+};
 
 export const Jobs = () => {
 	const { data, error, mutate } = useSWR<JobsStatus>('/jobs', apiFetcher, { refreshInterval: 3000 });
-	const [running, setRunning] = useState(false);
+	const [running, setRunning] = useState<string | null>(null);
 
 	if (error) {
 		return error.toString();
@@ -22,25 +43,31 @@ export const Jobs = () => {
 	}
 
 	const run = (path: string) => async () => {
-		setRunning(true);
+		setRunning(path);
 		try {
 			await apiSend(path, 'POST');
 			await mutate();
 		} catch (e) {
 			console.error(e);
 		} finally {
-			setRunning(false);
+			setRunning(null);
 		}
 	};
 
 	return (
 		<Stack align='center' p='md'>
 			<Group>
-				<Button loading={running} onClick={run('/jobs/backfill')}>
+				<Button loading={running === '/jobs/backfill'} onClick={run('/jobs/backfill')}>
 					Backfill
 				</Button>
-				<Button loading={running} variant='light' color='gray' disabled={!data.failed.length} onClick={run('/jobs/retry-failed')}>
-					Retry Failed
+				<Button
+					loading={running === '/jobs/retry-failed'}
+					variant='light'
+					color='gray'
+					disabled={!data.problems.length}
+					onClick={run('/jobs/retry-failed')}
+				>
+					Retry All
 				</Button>
 			</Group>
 			<Table w='auto'>
@@ -54,26 +81,37 @@ export const Jobs = () => {
 				<Table.Tbody>
 					{data.counts.map(({ kind, status, count }) => (
 						<Table.Tr key={`${kind}-${status}`}>
-							<Table.Td>{kind}</Table.Td>
+							<Table.Td>{kindLabel(kind)}</Table.Td>
 							<Table.Td>{status}</Table.Td>
 							<Table.Td>{count}</Table.Td>
 						</Table.Tr>
 					))}
 				</Table.Tbody>
 			</Table>
-			{data.failed.map((job) => (
+			{data.problems.map((job) => (
 				<Box key={job.id} className={classes.item} w='100%' maw={800}>
-					<Text fw={700}>
-						{job.kind} #{job.id} after {job.attempts} attempts
-					</Text>
-					<Text size='sm' c='dimmed'>
-						{job.payload}
-					</Text>
-					{job.error && (
-						<Code block mt='xs'>
-							{job.error}
-						</Code>
-					)}
+					<Group justify='space-between' wrap='nowrap' align='start'>
+						<Stack gap={2} miw={0}>
+							<Text fw={700} truncate>
+								{job.subject ?? kindLabel(job.kind)}
+							</Text>
+							<Text size='sm' c={job.status === 'failed' ? 'red' : 'dimmed'}>
+								{job.subject && `${kindLabel(job.kind)}, `}
+								{statusText(job)}
+							</Text>
+						</Stack>
+						<Button
+							size='xs'
+							variant='light'
+							loading={running === `/jobs/${job.id}/retry`}
+							onClick={run(`/jobs/${job.id}/retry`)}
+						>
+							Retry
+						</Button>
+					</Group>
+					<Code block mt='xs' style={{ whiteSpace: 'pre-wrap' }}>
+						{job.error}
+					</Code>
 				</Box>
 			))}
 		</Stack>

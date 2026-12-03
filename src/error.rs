@@ -38,6 +38,18 @@ impl From<opendal::Error> for ApiError {
     }
 }
 
+impl ApiError {
+    /// Readable enough to show, unlike the Debug-heavy Display
+    pub fn describe(&self) -> String {
+        match self {
+            Self::BadRequest(msg) => msg.clone(),
+            Self::OpenDal(err) | Self::Db(db::Error::Storage(err)) => format!("storage: {err}"),
+            Self::Db(db::Error::Io(err)) | Self::Io(err) => err.to_string(),
+            err => err.to_string(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     /// Convert any errors in handlers into responses and log them
     fn into_response(self) -> axum::response::Response {

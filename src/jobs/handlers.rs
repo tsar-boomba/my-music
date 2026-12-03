@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use axum::body::Bytes;
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::{Result, bail, eyre};
 use futures::TryStreamExt;
 use tokio::io::AsyncWriteExt;
 
@@ -310,13 +310,6 @@ async fn lean_copy(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> 
             source.mime_type
         ));
     }
-    // Only lossy songs, a second lossless file is too big
-    let Some(codec) = &source.codec else {
-        bail!("asset {} isn't probed yet", source.id);
-    };
-    if media::is_lossless(codec) {
-        return Ok(format!("skipped, {codec} is lossless"));
-    }
     if !source.path.starts_with("media/") {
         // Retried once migrate_copy has run
         bail!("asset {} isn't copied to media/ yet", source.id);
@@ -324,6 +317,18 @@ async fn lean_copy(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> 
 
     let input = work_dir.join("in");
     download(ctx, &source, &input).await?;
+    // Only lossy songs, a second lossless file is too big. Probing
+    // usually runs alongside, so it may not be known yet
+    let codec = match source.codec {
+        Some(codec) => codec,
+        None => media::ffprobe(&input)
+            .await?
+            .codec
+            .ok_or_else(|| eyre!("no codec in asset {}", source.id))?,
+    };
+    if media::is_lossless(&codec) {
+        return Ok(format!("skipped, {codec} is lossless"));
+    }
     let output = work_dir.join("lean");
     media::lean_copy(&input, &output, &source.mime_type).await?;
     let before = tokio::fs::metadata(&input).await?.len();

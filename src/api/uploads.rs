@@ -86,6 +86,8 @@ pub struct NewUploadFile {
 pub struct UploadSession {
     id: i64,
     files: Vec<UploadFile>,
+    /// Why the last try at adding it failed
+    commit_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -543,6 +545,7 @@ fn committing(session_id: i64) -> Option<Arc<Committing>> {
 
 /// A checked file ready to store
 struct Checked {
+    name: String,
     mime: String,
     meta: UploadMeta,
     sha256: Option<String>,
@@ -569,7 +572,7 @@ pub async fn commit(
     let mut bytes_total = 0;
     for track in &commit.tracks {
         let Some(file) = sqlx::query!(
-            "SELECT mime_type, meta, sha256 FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
+            "SELECT name, mime_type, meta, sha256 FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
             track.file_id,
             session_id
         )
@@ -595,6 +598,7 @@ pub async fn commit(
             .await?
             .len() as i64;
         checked.push(Checked {
+            name: file.name,
             mime: file.mime_type.unwrap_or_default(),
             meta: serde_json::from_str(meta)?,
             sha256: file.sha256,
@@ -619,6 +623,7 @@ pub async fn commit(
         .lock()
         .unwrap()
         .insert(session_id, Arc::clone(&progress));
+    set_commit_error(session_id, None, &state.sqlite).await;
 
     let initial = progress.progress();
     tokio::spawn(async move {
@@ -635,14 +640,11 @@ pub async fn commit(
         if let Err(err) = &res {
             tracing::error!("commit of upload {session_id} failed: {err:?}");
         }
-        // Details are in the log
-        *progress.result.lock().unwrap() = Some(res.map_err(|err| match err {
-            ApiError::BadRequest(message) => message,
-            ApiError::Db(db::Error::Storage(_)) | ApiError::OpenDal(_) => {
-                "couldn't save to storage, try again".into()
-            }
-            _ => "something went wrong saving, try again".into(),
-        }));
+        let res = res.map_err(|err| err.describe());
+        if let Err(err) = &res {
+            set_commit_error(session_id, Some(err), &state.sqlite).await;
+        }
+        *progress.result.lock().unwrap() = Some(res);
 
         tokio::time::sleep(COMMIT_RESULT_TTL).await;
         let mut commits = COMMITS.lock().unwrap();
@@ -654,6 +656,19 @@ pub async fn commit(
         }
     });
     Ok(Json(initial))
+}
+
+async fn set_commit_error(session_id: i64, error: Option<&str>, pool: &Pool<Sqlite>) {
+    let res = sqlx::query!(
+        "UPDATE upload_sessions SET commit_error = $1 WHERE id = $2",
+        error,
+        session_id
+    )
+    .execute(pool)
+    .await;
+    if let Err(err) = res {
+        tracing::error!("error saving commit error for upload {session_id}: {err:?}");
+    }
 }
 
 /// Commits running or finished lately, newest first
@@ -696,7 +711,10 @@ async fn commit_tracks(
     checked: Vec<Checked>,
     progress: &Committing,
 ) -> Result<Vec<i64>, ApiError> {
-    let shas: Vec<_> = checked.iter().map(|c| c.sha256.clone()).collect();
+    let shas: Vec<_> = checked
+        .iter()
+        .map(|c| (c.name.clone(), c.sha256.clone()))
+        .collect();
     let staged: Vec<_> = commit
         .tracks
         .iter()
@@ -708,16 +726,17 @@ async fn commit_tracks(
     let files: Vec<_> = staged
         .iter()
         .zip(shas)
-        .map(|((track, mime, _), sha256)| {
+        .map(|((track, mime, _), (name, sha256))| {
             (
                 staging_path(&state.config, track.file_id),
+                name.clone(),
                 mime.clone(),
                 sha256,
             )
         })
         .collect();
     let results: Vec<Result<Asset, ApiError>> = futures::stream::iter(files)
-        .map(|(path, mime, sha256)| async move {
+        .map(|(path, name, mime, sha256)| async move {
             // Older sessions may not have the server's hash
             let sha256 = match sha256 {
                 Some(sha256) => sha256,
@@ -733,7 +752,10 @@ async fn commit_tracks(
                 progress.bytes_done.clone(),
                 &state.sqlite,
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                ApiError::BadRequest(format!("saving {name}: {}", ApiError::from(err).describe()))
+            })?;
             let done = progress.files_done.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::info!(
                 "commit {session_id}: stored {done}/{} files",
@@ -1592,9 +1614,18 @@ async fn load_session(session_id: i64, pool: &Pool<Sqlite>) -> Result<UploadSess
     if files.is_empty() {
         return Err(ApiError::NotFound);
     }
+    let commit_error = sqlx::query_scalar!(
+        "SELECT commit_error FROM upload_sessions WHERE id = $1",
+        session_id
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(sql("upload_sessions"))?
+    .flatten();
     Ok(UploadSession {
         id: session_id,
         files,
+        commit_error,
     })
 }
 
