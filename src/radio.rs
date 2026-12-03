@@ -168,6 +168,8 @@ async fn publish(origin: moq_net::origin::Producer, radio: RadioSettings, pool: 
             PublisherConfig {
                 stations,
                 voice: None,
+                // Songs go out as stored, opus where there is one, so no re-encoded copy
+                mix: false,
             },
         );
         let mut running = AbortOnDropHandle::new(tokio::spawn(publisher.run()));

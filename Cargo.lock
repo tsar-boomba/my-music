@@ -3577,7 +3577,7 @@ dependencies = [
 [[package]]
 name = "moq-radio"
 version = "0.1.0"
-source = "git+https://github.com/tsar-boomba/moq-radio#b516681353f015bbd7df579863c458414c9554db"
+source = "git+https://github.com/tsar-boomba/moq-radio#38dfd93bc23c7d7e909629e435f3820868ef06e9"
 dependencies = [
  "async-trait",
  "clap",
