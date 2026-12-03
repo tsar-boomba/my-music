@@ -4,25 +4,32 @@ import { useEffect, useRef } from 'react';
 import { useAuth } from '../utils/useAuth';
 import { mutate } from 'swr';
 import {
+	commitPercent,
+	commitText,
 	discardUpload,
 	isBusy,
+	isCommitting,
+	leftAdding,
 	sessionProgress,
 	uploadTitle,
+	useCommits,
 	useUploads,
 	watching,
 } from './AddSongModal/uploadMusic';
 import { openAddSongs } from './Layout/nav';
 import { UploadSession } from '../types/UploadSession';
+import { CommitStatus } from '../types/CommitStatus';
 
 const id = (upload: UploadSession) => `upload-${upload.id}`;
+const commitId = (commit: CommitStatus) => `commit-${commit.sessionId}`;
 const REMINDER = 'uploads-waiting';
 
-/** Progress hidden by hand, until it finishes */
-const hidden = new Set<number>();
+/** Notifications with progress hidden by hand, until it finishes */
+const hidden = new Set<string>();
 
-const hide = (upload: UploadSession) => {
-	hidden.add(upload.id);
-	notifications.hide(id(upload));
+const hide = (notification: string) => {
+	hidden.add(notification);
+	notifications.hide(notification);
 };
 
 const cancel = async (upload: UploadSession) => {
@@ -40,8 +47,75 @@ const review = (notification: string, uploadId?: number) => {
 export const UploadWatcher = () => {
 	const { user } = useAuth({ allowAnon: true });
 	const { data: uploads } = useUploads(!!user?.admin);
+	const { data: commits } = useCommits(!!user?.admin);
 	/** Seen downloading, so finishing is worth a notification */
 	const busy = useRef(new Set<number>());
+	/** Seen being added outside the dialog, likewise */
+	const adding = useRef(new Set<number>());
+
+	useEffect(() => {
+		if (!commits) return;
+		for (const commit of commits) {
+			// The dialog shows its own
+			if (watching.has(commit.sessionId)) continue;
+			const { progress } = commit;
+			if (isCommitting(progress)) {
+				const notification = {
+					id: commitId(commit),
+					title: commit.title,
+					loading: true,
+					autoClose: false as const,
+					withCloseButton: false,
+					message: (
+						<Stack gap={6}>
+							<Text size='sm' c='dimmed'>
+								{commitText(progress)}
+							</Text>
+							<Progress size='sm' value={commitPercent(progress)} />
+							<Group gap='xs'>
+								<Button size='xs' variant='light' color='gray' onClick={() => hide(commitId(commit))}>
+									Hide
+								</Button>
+							</Group>
+						</Stack>
+					),
+				};
+				if (!hidden.has(commitId(commit))) {
+					if (adding.current.has(commit.sessionId)) notifications.update(notification);
+					else notifications.show(notification);
+				}
+				adding.current.add(commit.sessionId);
+				leftAdding.delete(commit.sessionId);
+			} else if (adding.current.delete(commit.sessionId) || leftAdding.delete(commit.sessionId)) {
+				const notify = hidden.delete(commitId(commit)) ? notifications.show : notifications.update;
+				if (progress.trackIds) {
+					mutate('/library');
+					mutate('/assets');
+				} else {
+					// Back in the unfinished list to try again
+					mutate('/uploads');
+				}
+				notify({
+					id: commitId(commit),
+					title: commit.title,
+					color: progress.trackIds ? 'green' : 'red',
+					loading: false,
+					autoClose: progress.trackIds ? 8000 : 15000,
+					withCloseButton: true,
+					message: progress.trackIds ? (
+						`Added ${progress.trackIds.length} ${progress.trackIds.length === 1 ? 'song' : 'songs'}`
+					) : (
+						<Stack gap={6} align='start'>
+							<Text size='sm'>{progress.error}</Text>
+							<Button size='xs' variant='light' onClick={() => review(commitId(commit), commit.sessionId)}>
+								Try again
+							</Button>
+						</Stack>
+					),
+				});
+			}
+		}
+	}, [commits]);
 	const reminded = useRef(false);
 
 	useEffect(() => {
@@ -64,7 +138,7 @@ export const UploadWatcher = () => {
 							</Text>
 							<Progress size='sm' value={progress.percent ?? 100} animated={progress.percent == null} />
 							<Group gap='xs'>
-								<Button size='xs' variant='light' color='gray' onClick={() => hide(upload)}>
+								<Button size='xs' variant='light' color='gray' onClick={() => hide(id(upload))}>
 									Hide
 								</Button>
 								<Button size='xs' variant='light' color='gray' onClick={() => cancel(upload)}>
@@ -74,7 +148,7 @@ export const UploadWatcher = () => {
 						</Stack>
 					),
 				};
-				if (!hidden.has(upload.id)) {
+				if (!hidden.has(id(upload))) {
 					if (busy.current.has(upload.id)) notifications.update(notification);
 					else notifications.show(notification);
 				}
@@ -82,7 +156,7 @@ export const UploadWatcher = () => {
 			} else if (busy.current.delete(upload.id)) {
 				const ready = upload.files.filter((f) => f.status === 'ready' && f.meta).length;
 				// A hidden one's notification is gone, so it's shown anew
-				const notify = hidden.delete(upload.id) ? notifications.show : notifications.update;
+				const notify = hidden.delete(id(upload)) ? notifications.show : notifications.update;
 				notify({
 					id: id(upload),
 					title: uploadTitle(upload),

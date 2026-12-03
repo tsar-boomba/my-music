@@ -7,6 +7,7 @@ import { UploadFile } from '../../types/UploadFile';
 import { CommitTrack } from '../../types/CommitTrack';
 import { AlbumCoverChoice } from '../../types/AlbumCoverChoice';
 import { CommitProgress } from '../../types/CommitProgress';
+import { CommitStatus } from '../../types/CommitStatus';
 
 const PARALLEL_UPLOADS = 4;
 const COMMIT_POLL_MS = 500;
@@ -157,8 +158,18 @@ export const useUploads = (enabled: boolean) =>
 		refreshInterval: (sessions) => (sessions?.some((s) => s.files.some(isBusy)) ? 1500 : 0),
 	});
 
+export const isCommitting = (progress: CommitProgress) => !progress.trackIds && !progress.error;
+
+/** Uploads being added, and ones finished lately. Polled while any are running */
+export const useCommits = (enabled: boolean) =>
+	useSWR<CommitStatus[]>(enabled ? '/uploads/commits' : null, apiFetcher, {
+		refreshInterval: (commits) => (commits?.some((c) => isCommitting(c.progress)) ? 1500 : 0),
+	});
+
 /** Uploads the open Add Songs dialog is showing, so they don't also notify */
 export const watching = new Set<number>();
+/** Closed while being added, so finishing notifies */
+export const leftAdding = new Set<number>();
 
 const formatBytes = (bytes: number) =>
 	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
@@ -184,6 +195,12 @@ export const sessionProgress = (session: UploadSession) => {
 		percent: total ? (done / total) * 100 : null,
 	};
 };
+
+/** "saving 3 / 12 songs, 40 MB / 300 MB" */
+export const commitText = (p: CommitProgress) =>
+	`saving ${p.filesDone} / ${p.filesTotal} songs, ${formatBytes(p.bytesDone)} / ${formatBytes(p.bytesTotal)}`;
+
+export const commitPercent = (p: CommitProgress) => (p.bytesTotal ? (p.bytesDone / p.bytesTotal) * 100 : 0);
 
 /** An album name from its songs, else a file's */
 export const uploadTitle = (session: UploadSession) => {

@@ -26,14 +26,19 @@ import { useAuth } from '../../utils/useAuth';
 import { Dispatch, SetStateAction, useEffect, useRef, useState } from 'react';
 import {
 	parseYouTubeUrl,
+	commitPercent,
+	commitText,
 	commitUpload,
 	discardUpload,
+	isCommitting,
+	leftAdding,
 	handleUpload,
 	isBusy,
 	progressText,
 	sessionProgress,
 	splitNames,
 	uploadTitle,
+	useCommits,
 	useUploads,
 	waitForDownloads,
 	watching,
@@ -123,6 +128,16 @@ const statusText = (file: UploadFile, sent?: number) => {
 export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 	const { user } = useAuth({ admin: true });
 	const { data: uploads, mutate: refreshUploads } = useUploads(!!user?.admin);
+	const { data: commits } = useCommits(!!user?.admin);
+	/** Closed, so a commit finishing doesn't close other dialogs */
+	const open = useRef(true);
+	const committing = useRef(false);
+	useEffect(() => {
+		open.current = true;
+		return () => {
+			open.current = false;
+		};
+	}, []);
 	const [files, setFiles] = useState<FileWithPath[]>([]);
 	const [ytUrl, setYtUrl] = useState<string>('');
 	// Links with a video and a playlist that should be just the video
@@ -155,7 +170,9 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		watching.add(sessionId);
 		return () => {
 			watching.delete(sessionId);
+			if (committing.current) leftAdding.add(sessionId);
 			refreshUploads();
+			mutate('/uploads/commits');
 		};
 	}, [sessionId]);
 
@@ -254,6 +271,7 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		}
 		setError('');
 		setLoading(true);
+		committing.current = true;
 		try {
 			const tagIds = await resolveTags(
 				included.flatMap((d) => groupTags[d.group] ?? []),
@@ -281,11 +299,12 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 			);
 			mutate('/library');
 			mutate('/assets');
-			closeAllModals();
+			if (open.current) closeAllModals();
 		} catch (e) {
 			console.error(e);
 			setError(e instanceof Error ? e.message : String(e));
 		} finally {
+			committing.current = false;
 			setLoading(false);
 			setCommitProgress(null);
 		}
@@ -309,6 +328,7 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 	const editGroup = (group: string, change: Partial<Draft>) =>
 		setDrafts((prev) => prev.map((d) => (d.group === group ? { ...d, ...change } : d)));
 
+	const adding = commits?.filter((c) => isCommitting(c.progress)) ?? [];
 	const groups = [...new Set(drafts.map((d) => d.group))];
 	const images = session?.files.filter((f) => f.status === 'ready' && f.isImage) ?? [];
 	const skipped = session?.files.filter((f) => f.status === 'duplicate' || f.status === 'error') ?? [];
@@ -317,10 +337,21 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		<Stepper active={active} onStepClick={() => { }}>
 			<Stepper.Step label='Upload Files'>
 				<Stack align='center'>
-					{!session && !!uploads?.length && (
+					{!session && !!(uploads?.length || adding.length) && (
 						<Stack gap='xs' w='100%'>
 							<Text fw={600}>Unfinished uploads</Text>
-							{uploads.map((upload) => {
+							{adding.map(({ sessionId, title, progress }) => (
+								<Stack key={sessionId} gap={4}>
+									<Text size='sm' truncate>
+										{title}
+									</Text>
+									<Text size='xs' c='dimmed'>
+										{commitText(progress)}
+									</Text>
+									<Progress size='sm' value={commitPercent(progress)} />
+								</Stack>
+							))}
+							{uploads?.map((upload) => {
 								const progress = sessionProgress(upload);
 								return (
 									<Group key={upload.id} wrap='nowrap'>
@@ -539,6 +570,11 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 							label={`Saving ${commitProgress.filesDone} / ${commitProgress.filesTotal} songs · ${formatMb(commitProgress.bytesDone)} / ${formatMb(commitProgress.bytesTotal)} MB`}
 							value={commitProgress.bytesTotal ? (commitProgress.bytesDone / commitProgress.bytesTotal) * 100 : 0}
 						/>
+					)}
+					{commitProgress && (
+						<Text size='sm' c='dimmed'>
+							This keeps going on the server if you close this
+						</Text>
 					)}
 					{error && <Text c='red'>{error}</Text>}
 					<Group justify='center'>

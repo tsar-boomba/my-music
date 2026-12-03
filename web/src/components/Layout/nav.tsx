@@ -4,7 +4,7 @@ import { openModal } from '@mantine/modals';
 import { ReactNode } from 'react';
 import { TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
 import { AddSongModal } from '../AddSongModal';
-import { sessionProgress, useUploads } from '../AddSongModal/uploadMusic';
+import { commitPercent, isCommitting, sessionProgress, useCommits, useUploads } from '../AddSongModal/uploadMusic';
 import { useAuth } from '../../utils/useAuth';
 import { User } from '../../types/User';
 
@@ -52,17 +52,24 @@ export const ThemeButton = () => {
 /** Only while uploads are unfinished: their progress, opening them */
 export const UploadsButton = () => {
 	const { user } = useAuth({ allowAnon: true });
-	const { data: uploads } = useUploads(!!user?.admin);
-	if (!uploads?.length) return null;
+	const { data: uploads = [] } = useUploads(!!user?.admin);
+	const { data: commits = [] } = useCommits(!!user?.admin);
+	const adding = commits.filter((c) => isCommitting(c.progress));
+	if (!uploads.length && !adding.length) return null;
 
-	const progress = uploads.map(sessionProgress).filter((p) => p !== null);
+	const progress = [
+		...uploads.map(sessionProgress).filter((p) => p !== null),
+		...adding.map((c) => ({ percent: commitPercent(c.progress) })),
+	];
 	const known = progress.filter((p) => p.percent !== null);
 	const percent = known.length ? known.reduce((sum, p) => sum + p.percent!, 0) / known.length : 0;
-	const label = progress.length
-		? progress.length === 1
-			? 'Downloading'
-			: `${progress.length} downloading`
-		: `${uploads.length === 1 ? 'An upload' : `${uploads.length} uploads`} waiting to be added`;
+	const label = adding.length
+		? 'Adding songs'
+		: progress.length
+			? progress.length === 1
+				? 'Downloading'
+				: `${progress.length} downloading`
+			: `${uploads.length === 1 ? 'An upload' : `${uploads.length} uploads`} waiting to be added`;
 
 	return (
 		<Tooltip label={label}>

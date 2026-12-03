@@ -362,8 +362,8 @@ pub async fn list(
         .map_err(sql("upload_sessions"))?;
     let mut sessions = Vec::with_capacity(ids.len());
     for id in ids {
-        // Being added right now
-        if committing(id).is_some() {
+        // Being added right now. A failed one is left to try again
+        if committing(id).is_some_and(|c| c.running()) {
             continue;
         }
         match load_session(id, &state.sqlite).await {
@@ -500,8 +500,20 @@ pub struct CommitProgress {
     error: Option<String>,
 }
 
+/// A commit for the uploads list, running or finished lately
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/CommitStatus.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitStatus {
+    session_id: i64,
+    /// The album, else the song, else how many
+    title: String,
+    progress: CommitProgress,
+}
+
 /// A commit running in the background
 struct Committing {
+    title: String,
     files_done: AtomicI64,
     files_total: i64,
     /// Counted as storage accepts each part
@@ -595,7 +607,14 @@ pub async fn commit(
         });
     }
 
+    let mut albums = commit.tracks.iter().map(|t| t.album.as_deref().unwrap_or_default());
+    let title = match (albums.next(), &commit.tracks[..]) {
+        (Some(album), _) if !album.is_empty() && albums.all(|a| a == album) => album.to_string(),
+        (_, [track]) => track.title.clone(),
+        (_, tracks) => format!("{} songs", tracks.len()),
+    };
     let progress = Arc::new(Committing {
+        title,
         files_done: AtomicI64::new(0),
         files_total: checked.len() as i64,
         bytes_done: Default::default(),
@@ -641,6 +660,26 @@ pub async fn commit(
         }
     });
     Ok(Json(initial))
+}
+
+/// Commits running or finished lately, newest first
+pub async fn list_commits(
+    extract::State(state): extract::State<State>,
+    cookies: CookieJar,
+) -> Result<Json<Vec<CommitStatus>>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let mut commits: Vec<_> = COMMITS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&session_id, c)| CommitStatus {
+            session_id,
+            title: c.title.clone(),
+            progress: c.progress(),
+        })
+        .collect();
+    commits.sort_by_key(|c| std::cmp::Reverse(c.session_id));
+    Ok(Json(commits))
 }
 
 pub async fn commit_progress(
