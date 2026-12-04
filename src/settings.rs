@@ -20,6 +20,9 @@ pub struct Settings {
     pub transcode: TranscodeSettings,
     /// Rewrite tags in originals too, not just transcodes
     pub write_tags_to_originals: bool,
+    /// Other background jobs running at once, mostly reading and writing storage
+    #[ts(type = "number")]
+    pub jobs_at_once: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -53,6 +56,7 @@ impl Default for Settings {
             radio: Default::default(),
             transcode: Default::default(),
             write_tags_to_originals: true,
+            jobs_at_once: 4,
         }
     }
 }
@@ -96,6 +100,7 @@ impl Settings {
                 max_concurrent: config.transcode.max_concurrent,
             },
             write_tags_to_originals: config.write_tags_to_originals,
+            ..Default::default()
         }
     }
 
@@ -106,6 +111,9 @@ impl Settings {
         }
         if !(1..=64).contains(&self.transcode.max_concurrent) {
             return Err("transcodes at once must be 1-64".into());
+        }
+        if !(1..=64).contains(&self.jobs_at_once) {
+            return Err("other jobs at once must be 1-64".into());
         }
         let radio = &mut self.radio;
         radio.relay = radio.relay.trim().to_string();

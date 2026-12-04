@@ -8,7 +8,7 @@ use tokio::io::AsyncWriteExt;
 use super::{
     Ctx, Job, cover, delete_blob_later,
     file_tags::{self, FileTags},
-    media,
+    local, media,
 };
 use crate::db::{
     Artist, Asset, StorageBackend, Track, artist,
@@ -230,7 +230,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
     }
 
     let output = work_dir.join("out.m4a");
-    media::encode_opus_mp4(&input, &output, kbps, work_dir).await?;
+    media::encode_opus_mp4(&input, &output, kbps).await?;
     // The DB may have been edited since upload
     if let Some(tags) = load_file_tags(ctx, track_id).await? {
         write_file_tags(output.clone(), tags).await?;
@@ -287,9 +287,17 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
             "discarded, track {track_id} was deleted while encoding"
         ));
     }
-    Job::LeanCopy { asset_id: asset.id }
-        .enqueue(&ctx.pool)
-        .await?;
+    // From the file here rather than downloading it again
+    let lean = match Asset::get_by_id(asset.id, &ctx.pool).await? {
+        Some(stored) => make_lean(ctx, &stored, &output, work_dir).await,
+        None => Ok("opus is gone".into()),
+    };
+    if let Err(err) = &lean {
+        tracing::warn!("lean copy of track {track_id} opus failed, queueing it: {err:?}");
+        Job::LeanCopy { asset_id: asset.id }
+            .enqueue(&ctx.pool)
+            .await?;
+    }
     Ok(format!(
         "encoded track {track_id} {codec} {} -> {kbps}kbps opus {} ({} bytes)",
         original.path,
@@ -320,11 +328,16 @@ async fn lean_copy(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> 
 
     let input = work_dir.join("in");
     download(ctx, &source, &input).await?;
+    make_lean(ctx, &source, &input, work_dir).await
+}
+
+/// `lean_copy` once the source is on disk
+async fn make_lean(ctx: &Ctx, source: &Asset, input: &Path, work_dir: &Path) -> Result<String> {
     // Only lossy songs, a second lossless file is too big. Probing
     // usually runs alongside, so it may not be known yet
-    let codec = match source.codec {
+    let codec = match source.codec.clone() {
         Some(codec) => codec,
-        None => media::ffprobe(&input)
+        None => media::ffprobe(input)
             .await?
             .codec
             .ok_or_else(|| eyre!("no codec in asset {}", source.id))?,
@@ -333,8 +346,8 @@ async fn lean_copy(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> 
         return Ok(format!("skipped, {codec} is lossless"));
     }
     let output = work_dir.join("lean");
-    media::lean_copy(&input, &output, &source.mime_type).await?;
-    let before = tokio::fs::metadata(&input).await?.len();
+    media::lean_copy(input, &output, &source.mime_type).await?;
+    let before = tokio::fs::metadata(input).await?.len();
     let after = tokio::fs::metadata(&output).await?.len();
 
     let lean = if before.saturating_sub(after) < LEAN_MIN_SAVING {
@@ -429,6 +442,12 @@ async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String>
         }
 
         let new_path = replace_data(ctx, &asset, &file).await?;
+        // Its other jobs, like the transcode, read the new one
+        if local::get(&ctx.config, &asset).await.is_some()
+            && let Err(err) = local::keep(&ctx.config, asset.id, asset.rev + 1, &file).await
+        {
+            tracing::warn!("couldn't keep asset {} for its jobs: {err:?}", asset.id);
+        }
         written.push(format!("{} -> {new_path}", asset.path));
     }
 
@@ -636,40 +655,10 @@ async fn delete_blob(ctx: &Ctx, backend: &str, path: &str) -> Result<String> {
 
 /// What the DB says the track's files should be tagged with
 async fn load_file_tags(ctx: &Ctx, track_id: i64) -> Result<Option<FileTags>> {
-    let Some(track) = sqlx::query!(
-        r#"
-        SELECT t.title, t.track_no, t.disc_no, t.album_id, al.title AS "album?", al.year, COALESCE(t.cover_asset_id, al.cover_asset_id) AS cover_asset_id
-        FROM tracks t LEFT JOIN albums al ON al.id = t.album_id
-        WHERE t.id = $1
-        "#,
-        track_id
-    )
-    .fetch_optional(&ctx.pool)
-    .await?
-    else {
+    let Some((mut tags, cover_asset_id)) = db_file_tags(&ctx.pool, track_id).await? else {
         return Ok(None);
     };
-
-    let artists = sqlx::query_scalar!(
-        "SELECT a.name FROM track_artists ta JOIN artists a ON a.id = ta.artist_id WHERE ta.track_id = $1 ORDER BY ta.position",
-        track_id
-    )
-    .fetch_all(&ctx.pool)
-    .await?;
-    let album_artists = sqlx::query_scalar!(
-        "SELECT a.name FROM album_artists aa JOIN artists a ON a.id = aa.artist_id WHERE aa.album_id = $1 ORDER BY aa.position",
-        track.album_id
-    )
-    .fetch_all(&ctx.pool)
-    .await?;
-    let user_tags = sqlx::query_scalar!(
-        "SELECT g.name FROM track_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.track_id = $1 ORDER BY g.name",
-        track_id
-    )
-    .fetch_all(&ctx.pool)
-    .await?;
-
-    let cover = match track.cover_asset_id {
+    tags.cover = match cover_asset_id {
         Some(id) => match Asset::get_by_id(id, &ctx.pool).await? {
             Some(asset) => {
                 let data = asset.operator(&ctx.pool).await?.read(&asset.path).await?;
@@ -679,8 +668,48 @@ async fn load_file_tags(ctx: &Ctx, track_id: i64) -> Result<Option<FileTags>> {
         },
         None => None,
     };
+    Ok(Some(tags))
+}
 
-    Ok(Some(FileTags {
+/// The track's tags without the cover, and the cover's asset if it has one
+pub async fn db_file_tags(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    track_id: i64,
+) -> Result<Option<(FileTags, Option<i64>)>> {
+    let Some(track) = sqlx::query!(
+        r#"
+        SELECT t.title, t.track_no, t.disc_no, t.album_id, al.title AS "album?", al.year, COALESCE(t.cover_asset_id, al.cover_asset_id) AS cover_asset_id
+        FROM tracks t LEFT JOIN albums al ON al.id = t.album_id
+        WHERE t.id = $1
+        "#,
+        track_id
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let artists = sqlx::query_scalar!(
+        "SELECT a.name FROM track_artists ta JOIN artists a ON a.id = ta.artist_id WHERE ta.track_id = $1 ORDER BY ta.position",
+        track_id
+    )
+    .fetch_all(pool)
+    .await?;
+    let album_artists = sqlx::query_scalar!(
+        "SELECT a.name FROM album_artists aa JOIN artists a ON a.id = aa.artist_id WHERE aa.album_id = $1 ORDER BY aa.position",
+        track.album_id
+    )
+    .fetch_all(pool)
+    .await?;
+    let user_tags = sqlx::query_scalar!(
+        "SELECT g.name FROM track_tags tt JOIN tags g ON g.id = tt.tag_id WHERE tt.track_id = $1 ORDER BY g.name",
+        track_id
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let tags = FileTags {
         title: track.title,
         album: track.album,
         album_artists,
@@ -688,17 +717,23 @@ async fn load_file_tags(ctx: &Ctx, track_id: i64) -> Result<Option<FileTags>> {
         track_no: track.track_no.and_then(|n| u32::try_from(n).ok()),
         disc_no: track.disc_no.and_then(|n| u32::try_from(n).ok()),
         year: track.year.and_then(|y| u16::try_from(y).ok()),
-        cover,
+        cover: None,
         user_tags,
-    }))
+    };
+    Ok(Some((tags, track.cover_asset_id)))
 }
 
 /// lofty is blocking
-async fn write_file_tags(file: std::path::PathBuf, tags: FileTags) -> Result<bool> {
+pub async fn write_file_tags(file: std::path::PathBuf, tags: FileTags) -> Result<bool> {
     tokio::task::spawn_blocking(move || file_tags::write(&file, &tags)).await?
 }
 
 async fn download(ctx: &Ctx, asset: &Asset, dest: &Path) -> Result<()> {
+    // Just uploaded, still on disk
+    if let Some(local) = local::get(&ctx.config, asset).await {
+        tokio::fs::copy(&local, dest).await?;
+        return Ok(());
+    }
     let reader = asset.operator(&ctx.pool).await?.reader(&asset.path).await?;
     let mut stream = reader.into_bytes_stream(..).await?;
     let mut file = tokio::fs::File::create(dest).await?;

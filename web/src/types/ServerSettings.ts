@@ -6,4 +6,8 @@ export type ServerSettings = { radio: RadioSettings, transcode: TranscodeSetting
 /**
  * Rewrite tags in originals too, not just transcodes
  */
-writeTagsToOriginals: boolean, };
+writeTagsToOriginals: boolean, 
+/**
+ * Other background jobs running at once, mostly reading and writing storage
+ */
+jobsAtOnce: number, };

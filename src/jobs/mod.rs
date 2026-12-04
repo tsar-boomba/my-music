@@ -1,8 +1,11 @@
 //! Persistent job queue in SQLite, worked by two lanes: transcodes and everything else
 
 mod cover;
-mod file_tags;
+pub mod file_tags;
 mod handlers;
+
+pub use handlers::{db_file_tags, write_file_tags};
+pub mod local;
 pub mod media;
 
 use std::{
@@ -23,7 +26,6 @@ use crate::{config::Config, db};
 
 const MAX_ATTEMPTS: i64 = 5;
 const COVER_SIZE_COUNT: i64 = cover::COVER_SIZES.len() as i64;
-const GENERAL_CONCURRENCY: usize = 2;
 const IDLE_POLL: Duration = Duration::from_secs(30);
 /// Old files outlive presigned urls handed out for them
 const BLOB_GRACE: &str = "+7 days";
@@ -166,6 +168,16 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
 
     tokio::spawn(run_lane(ctx.clone(), false));
     tokio::spawn(run_lane(ctx.clone(), true));
+    let prune_ctx = ctx.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            every.tick().await;
+            if let Err(err) = local::prune(&prune_ctx).await {
+                tracing::error!("error pruning local files: {err:?}");
+            }
+        }
+    });
     Ok(())
 }
 
@@ -383,7 +395,7 @@ async fn run_lane(ctx: Ctx, transcode: bool) {
         let limit = if transcode {
             crate::settings::get().transcode.max_concurrent
         } else {
-            GENERAL_CONCURRENCY
+            crate::settings::get().jobs_at_once
         };
         if running.load(Ordering::Acquire) >= limit {
             tokio::select! {
@@ -429,7 +441,11 @@ async fn claim(pool: &Pool<Sqlite>, transcode: bool) -> Result<Option<Claimed>> 
             AND (dedupe_key IS NULL OR dedupe_key NOT IN (
                 SELECT dedupe_key FROM jobs WHERE status = 'running' AND dedupe_key IS NOT NULL
             ))
-            ORDER BY id LIMIT 1
+            -- Quick ones that fill in the library first, lean copies only start songs sooner
+            ORDER BY CASE kind
+                WHEN 'probe' THEN 0 WHEN 'cover_variants' THEN 0 WHEN 'track_cover' THEN 0
+                WHEN 'lean_copy' THEN 2 WHEN 'delete_blob' THEN 3 ELSE 1 END, id
+            LIMIT 1
         )
         RETURNING id AS "id!", payload AS "payload!", attempts AS "attempts!"
         "#,

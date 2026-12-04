@@ -91,6 +91,14 @@ export const Server = () => {
 				value={form.transcode.maxConcurrent}
 				onChange={(v) => setTranscode({ maxConcurrent: Number(v) || 0 })}
 			/>
+			<NumberInput
+				label='Other jobs at once'
+				description='Reading songs, writing tags and lean copies. Mostly limited by the link to storage'
+				min={1}
+				max={64}
+				value={form.jobsAtOnce}
+				onChange={(v) => setForm({ ...form, jobsAtOnce: Number(v) || 0 })}
+			/>
 
 			<Title order={4}>Tags</Title>
 			<Switch

@@ -1,6 +1,6 @@
 use std::{path::Path, process::Stdio};
 
-use color_eyre::eyre::{Context, Result, bail, eyre};
+use color_eyre::eyre::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -181,7 +181,6 @@ pub async fn remux_opus_to_mp4(input: &Path, output: &Path) -> Result<()> {
     .context("remux to mp4")
 }
 
-/// Encodes anything ffmpeg can decode to Opus in MP4, keeping the cover
 /// Yields the CPU to serving and the radio
 fn low_priority(program: &str) -> Command {
     let mut command = Command::new("nice");
@@ -189,73 +188,53 @@ fn low_priority(program: &str) -> Command {
     command
 }
 
-pub async fn encode_opus_mp4(
-    input: &Path,
-    output: &Path,
-    kbps: u32,
-    work_dir: &Path,
-) -> Result<()> {
-    let opus = work_dir.join("encoded.opus");
+/// soxr resamples better than ffmpeg's own, when ffmpeg has it
+async fn has_soxr() -> bool {
+    static HAS: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *HAS.get_or_init(|| async {
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100",
+                "-t",
+                "0.01",
+            ])
+            .args(["-af", "aresample=48000:resampler=soxr", "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    })
+    .await
+}
 
-    // ffmpeg decodes to flac on stdout so opusenc takes any input
-    let mut decoder = low_priority("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(input)
-        .args(["-map", "0:a", "-f", "flac", "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn ffmpeg")?;
-    let decoded: Stdio = decoder
-        .stdout
-        .take()
-        .ok_or_else(|| eyre!("no ffmpeg stdout"))?
-        .try_into()?;
-
-    let encoder = low_priority("opusenc")
-        .args([
-            "--quiet",
-            "--bitrate",
-            &kbps.to_string(),
-            "--vbr",
-            "--music",
-            "-",
-        ])
-        .arg(&opus)
-        .stdin(decoded)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-
-    let (decoded, encoded) = tokio::join!(decoder.wait_with_output(), encoder);
-    let (decoded, encoded) = (decoded?, encoded.context("failed to spawn opusenc")?);
-    if !decoded.status.success() {
-        bail!("ffmpeg decode failed: {}", last_line(&decoded.stderr));
+/// Encodes anything ffmpeg can decode to Opus in MP4 in one pass, keeping the cover
+pub async fn encode_opus_mp4(input: &Path, output: &Path, kbps: u32) -> Result<()> {
+    let mut command = low_priority("ffmpeg");
+    command.args(["-y", "-v", "error", "-i"]).arg(input).args([
+        "-map",
+        "0:a:0",
+        "-map",
+        "0:v?",
+        "-map_metadata",
+        "0",
+    ]);
+    if has_soxr().await {
+        command.args(["-af", "aresample=48000:resampler=soxr"]);
     }
-    if !encoded.status.success() {
-        bail!("opusenc failed: {}", last_line(&encoded.stderr));
-    }
-
-    run(Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i"])
-        .arg(&opus)
-        .arg("-i")
-        .arg(input)
-        .args(["-map", "0:a", "-map", "1:v?"])
-        .args([
-            "-map_metadata",
-            "0:s:0",
-            "-c",
-            "copy",
-            "-disposition:v",
-            "attached_pic",
-        ])
+    run(command
+        .args(["-c:a", "libopus", "-b:a", &format!("{kbps}k"), "-vbr", "on"])
+        .args(["-c:v", "copy", "-disposition:v", "attached_pic"])
+        // -f mp4 is required, ffmpeg picks ipod for .m4a which can't hold opus
         .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(output))
     .await
-    .context("remux to mp4")
+    .context("encode opus")
 }
 
 /// ffmpeg options for a lean copy of this type, None if it has none

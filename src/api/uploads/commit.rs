@@ -20,7 +20,7 @@ use crate::{
     ApiError,
     api::{State, auth::authenticate_admin},
     db::{self, Album, Artist, Asset, StorageBackend, Track, asset::sha256_hex, track},
-    jobs::{self, Job, media},
+    jobs::{self, Job, file_tags::FileTags, media},
 };
 
 /// Stores this many files at once, storage is the slow part on S3
@@ -209,27 +209,47 @@ async fn commit_tracks(
         .map(|(track, c)| (track, c.mime, c.meta))
         .collect();
 
+    // Edits go into the files before they're stored, instead of uploading them twice
+    let planned = if crate::settings::get().write_tags_to_originals {
+        planned_tags(&staged, &state.sqlite).await?
+    } else {
+        vec![None; staged.len()]
+    };
+
     // Owned items, borrowed ones trip up spawn's Send check
     let files: Vec<_> = staged
         .iter()
         .zip(shas)
-        .map(|((track, mime, _), (name, sha256))| {
+        .zip(planned.clone())
+        .map(|(((track, mime, _), (name, sha256)), tags)| {
             (
                 staging_path(&state.config, track.file_id),
                 name.clone(),
                 mime.clone(),
                 sha256,
+                tags,
             )
         })
         .collect();
-    let results: Vec<Result<Asset, ApiError>> = futures::stream::iter(files)
-        .map(|(path, name, mime, sha256)| async move {
+    let results: Vec<Result<(Asset, bool), ApiError>> = futures::stream::iter(files)
+        .map(|(path, name, mime, sha256, tags)| async move {
             // Older sessions may not have the server's hash
             let sha256 = match sha256 {
                 Some(sha256) => sha256,
                 None => media::sha256_file(&path)
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?,
+            };
+            // The hash stays the uploaded file's, so uploading it again is still caught
+            let tagged = match tags {
+                Some(tags) => match jobs::write_file_tags(path.clone(), tags).await {
+                    Ok(written) => written,
+                    Err(err) => {
+                        tracing::warn!("couldn't tag {name}, a job will: {err:?}");
+                        false
+                    }
+                },
+                None => false,
             };
             let asset = Asset::store_file(
                 backend,
@@ -243,22 +263,30 @@ async fn commit_tracks(
             .map_err(|err| {
                 ApiError::BadRequest(format!("saving {name}: {}", ApiError::from(err).describe()))
             })?;
+            // Its jobs read this instead of downloading it again
+            if let Err(err) = jobs::local::keep(&state.config, asset.id, asset.rev, &path).await {
+                tracing::warn!("couldn't keep {name} for its jobs: {err:?}");
+            }
             let done = progress.files_done.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::info!(
                 "commit {session_id}: stored {done}/{} files",
                 progress.files_total
             );
-            Ok(asset)
+            Ok((asset, tagged))
         })
         .buffered(COMMIT_CONCURRENCY)
         .collect()
         .await;
 
     let mut assets = Vec::with_capacity(results.len());
+    let mut tagged = Vec::with_capacity(results.len());
     let mut failed = None;
     for res in results {
         match res {
-            Ok(asset) => assets.push(asset),
+            Ok((asset, t)) => {
+                assets.push(asset);
+                tagged.push(t);
+            }
             Err(err) => failed = failed.or(Some(err)),
         }
     }
@@ -282,6 +310,21 @@ async fn commit_tracks(
     .await
     {
         tracing::error!("error storing covers: {err:?}");
+    }
+
+    // Unless the files already have what the library ended up with
+    for (i, &track_id) in track_ids.iter().enumerate() {
+        let (track, _, meta) = &staged[i];
+        if !edited(track, meta) {
+            continue;
+        }
+        let tags = tagged[i].then(|| planned[i].as_ref()).flatten();
+        if !needs_write_tags(track_id, tags, meta.has_cover, &state.sqlite).await {
+            continue;
+        }
+        if let Err(err) = (Job::WriteTags { track_id }).enqueue(&state.sqlite).await {
+            tracing::error!("error queueing tags for track {track_id}: {err:?}");
+        }
     }
 
     delete_session(&state.config, session_id, &state.sqlite).await?;
@@ -409,6 +452,121 @@ fn most_common(items: impl Iterator<Item = Bytes>) -> Option<Bytes> {
         .map(|(_, _, data)| data)
 }
 
+/// Files only change when the review did
+fn edited(track: &CommitTrack, meta: &UploadMeta) -> bool {
+    let album = track
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    track.title.trim() != meta.title
+        || album != meta.album.as_deref()
+        || track.artists != meta.artists
+        || track.album_artists != meta.album_artists
+        || track.track_no != meta.track_no
+        || track.disc_no != meta.disc_no
+        || track.year != meta.year
+        || !track.tag_ids.is_empty()
+}
+
+/// What write_tags would put in each edited file, from the review. Albums take
+/// the first artists and year given for them, as `insert_tracks` does. Existing
+/// albums may differ, which `needs_write_tags` catches
+async fn planned_tags(
+    staged: &[(&CommitTrack, String, UploadMeta)],
+    pool: &Pool<Sqlite>,
+) -> Result<Vec<Option<FileTags>>, ApiError> {
+    let tag_names: FxHashMap<i64, String> = sqlx::query!("SELECT id, name FROM tags")
+        .fetch_all(pool)
+        .await
+        .map_err(sql("tags"))?
+        .into_iter()
+        .map(|t| (t.id, t.name))
+        .collect();
+    let names = |names: &[String]| {
+        let mut out: Vec<String> = Vec::new();
+        for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            if !out.iter().any(|o| o == name) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    };
+
+    let mut albums: FxHashMap<String, (Vec<String>, Option<i64>)> = FxHashMap::default();
+    for (track, _, _) in staged {
+        let Some(album) = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let (artists, year) = albums.entry(album.to_lowercase()).or_default();
+        if artists.is_empty() {
+            *artists = names(&track.album_artists);
+        }
+        *year = year.or(track.year);
+    }
+
+    Ok(staged
+        .iter()
+        .map(|(track, _, meta)| {
+            if !edited(track, meta) {
+                return None;
+            }
+            let album = track
+                .album
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty());
+            let (album_artists, year) = album
+                .and_then(|a| albums.get(&a.to_lowercase()).cloned())
+                .unwrap_or_default();
+            let mut user_tags: Vec<String> = track
+                .tag_ids
+                .iter()
+                .filter_map(|id| tag_names.get(id).cloned())
+                .collect();
+            user_tags.sort();
+            user_tags.dedup();
+            Some(FileTags {
+                title: track.title.trim().to_string(),
+                album: album.map(str::to_string),
+                album_artists,
+                artists: names(&track.artists),
+                track_no: track.track_no.and_then(|n| u32::try_from(n).ok()),
+                disc_no: track.disc_no.and_then(|n| u32::try_from(n).ok()),
+                year: year.and_then(|y| u16::try_from(y).ok()),
+                cover: None,
+                user_tags,
+            })
+        })
+        .collect())
+}
+
+/// Whether the file needs a write_tags job, given what's already in it
+async fn needs_write_tags(
+    track_id: i64,
+    written: Option<&FileTags>,
+    has_cover: bool,
+    pool: &Pool<Sqlite>,
+) -> bool {
+    let Some(written) = written else {
+        return true;
+    };
+    match jobs::db_file_tags(pool, track_id).await {
+        // A file without art gets the cover
+        Ok(Some((tags, cover))) => tags != *written || (!has_cover && cover.is_some()),
+        Ok(None) => false,
+        Err(err) => {
+            tracing::error!("error loading tags for track {track_id}: {err:?}");
+            true
+        }
+    }
+}
+
 /// Returns track ids and each track's album id
 async fn insert_tracks(
     staged: &[(&CommitTrack, String, UploadMeta)],
@@ -421,7 +579,7 @@ async fn insert_tracks(
     let mut track_ids = Vec::with_capacity(staged.len());
     let mut album_ids = Vec::with_capacity(staged.len());
 
-    for ((track, _, meta), asset) in staged.iter().zip(assets) {
+    for ((track, _, _), asset) in staged.iter().zip(assets) {
         let title = track.title.trim();
         let album = track
             .album
@@ -510,18 +668,6 @@ async fn insert_tracks(
         Job::LeanCopy { asset_id: asset.id }
             .enqueue(&mut *tx)
             .await?;
-        // Files only change when the review did
-        let edited = title != meta.title
-            || album != meta.album.as_deref()
-            || track.artists != meta.artists
-            || track.album_artists != meta.album_artists
-            || track.track_no != meta.track_no
-            || track.disc_no != meta.disc_no
-            || track.year != meta.year
-            || !track.tag_ids.is_empty();
-        if edited {
-            Job::WriteTags { track_id }.enqueue(&mut *tx).await?;
-        }
 
         track_ids.push(track_id);
         album_ids.push(album_id);

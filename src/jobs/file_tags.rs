@@ -25,7 +25,7 @@ const ID3_KEY: &str = "MY_MUSIC_TAGS";
 const MP4_MEAN: &str = "com.my-music";
 const MP4_NAME: &str = "tags";
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct FileTags {
     pub title: String,
     pub album: Option<String>,
