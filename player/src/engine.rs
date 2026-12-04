@@ -333,10 +333,22 @@ impl Engine {
 
     /// A new play of the song at `index`
     fn start(&mut self, index: usize, position: f64, play: bool) {
+        self.start_as(index, position, play, None);
+    }
+
+    /// Like `start`, in the source `keep` if the song has it
+    fn start_as(&mut self, index: usize, position: f64, play: bool, keep: Option<SourceKind>) {
         let Some(item) = self.queue.get(index) else {
             return;
         };
-        let Some((kind, _)) = item.sources.pick(self.state.prefer_original) else {
+        let kind = keep
+            .filter(|&kind| item.sources.get(kind).is_some())
+            .or_else(|| {
+                item.sources
+                    .pick(self.state.prefer_original)
+                    .map(|(kind, _)| kind)
+            });
+        let Some(kind) = kind else {
             self.error(format!("{} has no files to play", item.title));
             return;
         };
@@ -479,7 +491,11 @@ impl Engine {
 
     fn song_ended(&mut self) {
         match self.state.loop_mode {
-            LoopMode::Song => self.start(self.state.index.unwrap_or(0), 0.0, true),
+            // Again in the source picked for it
+            LoopMode::Song => {
+                let kind = self.current.as_ref().map(|c| c.kind);
+                self.start_as(self.state.index.unwrap_or(0), 0.0, true, kind);
+            }
             LoopMode::Queue => self.step(1),
         }
     }
