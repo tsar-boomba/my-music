@@ -107,7 +107,7 @@ async fn server(config: Config) -> color_eyre::Result<()> {
         .nest(&format!("{base_path}/api"), api_router)
         .layer(
             CompressionLayer::new()
-                .quality(CompressionLevel::Best)
+                .quality(CompressionLevel::Fastest)
                 .compress_when(
                     SizeAbove::new(4 * 1024)
                         .and(NotForContentType::GRPC)
