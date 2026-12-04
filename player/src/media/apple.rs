@@ -52,6 +52,15 @@ struct Main {
     targets: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
     /// The last cover, decoded once per song
     artwork: Option<(Bytes, Retained<MPMediaItemArtwork>)>,
+    /// What was last shown
+    #[cfg(target_os = "ios")]
+    playing: bool,
+    /// An interruption paused us, play again once it ends
+    #[cfg(target_os = "ios")]
+    resume: bool,
+    #[cfg(target_os = "ios")]
+    interruptions:
+        Option<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
 }
 
 thread_local! {
@@ -66,11 +75,7 @@ pub(super) struct Apple;
 
 impl Apple {
     pub fn new(commands: Commands) -> Self {
-        on_main(move |main| {
-            #[cfg(target_os = "ios")]
-            audio_session();
-            main.register(commands);
-        });
+        on_main(move |main| main.register(commands));
         Self
     }
 }
@@ -80,6 +85,13 @@ impl Drop for Apple {
         on_main(|main| {
             for (command, target) in main.targets.drain(..) {
                 unsafe { command.removeTarget(Some(&target)) };
+            }
+            #[cfg(target_os = "ios")]
+            if let Some(observer) = main.interruptions.take() {
+                unsafe {
+                    objc2_foundation::NSNotificationCenter::defaultCenter()
+                        .removeObserver(observer.as_ref())
+                };
             }
             main.show(None);
         });
@@ -101,25 +113,68 @@ impl MediaControls for Apple {
     }
 }
 
-/// Music, so it keeps playing in the background and with the silent switch on
+/// Calls, Siri and alarms stop the audio. Pause for them, like any player,
+/// and play again after if iOS says to
 #[cfg(target_os = "ios")]
-fn audio_session() {
-    use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
-    unsafe {
-        let session = AVAudioSession::sharedInstance();
-        if let Some(category) = AVAudioSessionCategoryPlayback
-            && let Err(err) = session.setCategory_error(category)
-        {
-            tracing::warn!("couldn't set the audio session category: {err:?}");
-        }
-        if let Err(err) = session.setActive_error(true) {
-            tracing::warn!("couldn't start the audio session: {err:?}");
-        }
-    }
+fn watch_interruptions(
+    commands: Commands,
+) -> Option<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>> {
+    use objc2_avf_audio::{
+        AVAudioSessionInterruptionNotification, AVAudioSessionInterruptionOptionKey,
+        AVAudioSessionInterruptionOptions, AVAudioSessionInterruptionType,
+        AVAudioSessionInterruptionTypeKey,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber};
+
+    let number = |notification: &NSNotification, key: Option<&NSString>| {
+        let value = notification.userInfo()?.objectForKey(key?)?;
+        Some(value.downcast::<NSNumber>().ok()?.unsignedIntegerValue())
+    };
+    let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+        let notification = unsafe { notification.as_ref() };
+        let Some(kind) = number(notification, unsafe { AVAudioSessionInterruptionTypeKey }) else {
+            return;
+        };
+        let began = AVAudioSessionInterruptionType(kind) == AVAudioSessionInterruptionType::Began;
+        let options = AVAudioSessionInterruptionOptions(
+            number(notification, unsafe { AVAudioSessionInterruptionOptionKey }).unwrap_or(0),
+        );
+        let should_resume = options.contains(AVAudioSessionInterruptionOptions::ShouldResume);
+        let commands = commands.clone();
+        // Posted on any thread
+        on_main(move |main| {
+            let command = if began {
+                main.resume = main.playing;
+                tracing::info!("audio interrupted");
+                PlayerCommand::Pause
+            } else if std::mem::take(&mut main.resume) && should_resume {
+                tracing::info!("audio interruption ended, playing again");
+                PlayerCommand::Play
+            } else {
+                return;
+            };
+            if let Some(commands) = commands.upgrade() {
+                commands.send(command).ok();
+            }
+        });
+    });
+    let name = unsafe { AVAudioSessionInterruptionNotification }?;
+    Some(unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(name),
+            None,
+            None,
+            &block,
+        )
+    })
 }
 
 impl Main {
     fn register(&mut self, commands: Commands) {
+        #[cfg(target_os = "ios")]
+        {
+            self.interruptions = watch_interruptions(commands.clone());
+        }
         let center = unsafe { MPRemoteCommandCenter::sharedCommandCenter() };
         let mut on = |command: Retained<MPRemoteCommand>,
                       to: fn(&MPRemoteCommandEvent) -> PlayerCommand| {
@@ -156,6 +211,10 @@ impl Main {
     }
 
     fn show(&mut self, shown: Option<Shown>) {
+        #[cfg(target_os = "ios")]
+        {
+            self.playing = shown.as_ref().is_some_and(|s| s.playing);
+        }
         let center = unsafe { MPNowPlayingInfoCenter::defaultCenter() };
         let Some(shown) = shown else {
             unsafe {

@@ -12,6 +12,7 @@ export const commands = {
 	setTheme: (dark: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_theme", { dark }, options),
 	playerSend: (command: PlayerCommand, options?: InvokeOptions) => __TAURI_INVOKE<null>("player_send", { command }, options),
 	playerSnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<PlayerSnapshot>("player_snapshot", undefined, options),
+	nativeInfo: (options?: InvokeOptions) => __TAURI_INVOKE<NativeInfo>("native_info", undefined, options),
 };
 
 /** Events */
@@ -22,6 +23,12 @@ export const events = {
 
 /* Types */
 export type LoopMode = "queue" | "song";
+
+/**  What the page asks first. Builds before it have no such command, api 0 */
+export type NativeInfo = {
+	api: number,
+	version: string,
+};
 
 export type PlayerCommand = 
 /**  Replaces the queue and starts `index`. An empty queue stops */

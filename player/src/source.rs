@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use moq_radio::symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom};
@@ -25,10 +26,19 @@ pub const PRELOAD_AHEAD: u64 = 4 * 1024 * 1024;
 const KEEP: u64 = 32 * 1024 * 1024;
 /// Always kept, it's read again whenever the song is opened
 const HEAD: u64 = 1024 * 1024;
+/// Tries at a request in a row before giving up, phones drop connections
+const TRIES: u32 = 4;
+
+/// Waits longer each try
+async fn backoff(tries: u32) {
+    tokio::time::sleep(Duration::from_secs(u64::from(tries))).await;
+}
 
 /// One song's downloaded bytes
 pub struct Store {
     client: Client,
+    /// As asked for, to start over from when `url` stops working
+    origin: Url,
     /// After redirects, e.g. a presigned S3 url, so later requests skip the server
     url: Url,
     pub len: u64,
@@ -97,7 +107,18 @@ impl Store {
     /// Starts downloading from the beginning, which also says how long it is.
     /// Stays up to `ahead` bytes ahead of reading
     pub async fn open(client: Client, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
-        let res = request(&client, &url, 0).await?;
+        let mut tries = 1;
+        let res = loop {
+            match request(&client, &url, 0).await {
+                Ok(res) => break res,
+                Err(err) if tries < TRIES => {
+                    tracing::debug!("opening {url} failed, try {tries}: {err}");
+                    backoff(tries).await;
+                    tries += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let total = res
             .headers()
             .get(CONTENT_RANGE)
@@ -109,6 +130,7 @@ impl Store {
             .ok_or("the server didn't say how long the song is")?;
         let store = Arc::new(Self {
             client,
+            origin: url,
             url: res.url().clone(),
             len,
             ahead: AtomicU64::new(ahead),
@@ -168,7 +190,7 @@ impl Store {
             Arc::downgrade(self),
             id,
             self.client.clone(),
-            self.url.clone(),
+            [self.url.clone(), self.origin.clone()],
             self.taken.clone(),
             from,
             res,
@@ -191,15 +213,17 @@ async fn request(client: &Client, url: &Url, from: u64) -> Result<Response, Stri
 }
 
 /// Fills the store from `from` until it reaches bytes it already has or the
-/// end, waiting while it's far enough ahead of the reader
+/// end, waiting while it's far enough ahead of the reader. A dropped
+/// connection is picked up where it stopped, through the server after the
+/// first retry in case a redirect expired
 async fn download(
     store: Weak<Store>,
     id: u64,
     client: Client,
-    url: Url,
+    [url, origin]: [Url; 2],
     taken: Arc<Notify>,
     from: u64,
-    res: Option<Response>,
+    mut res: Option<Response>,
 ) {
     let fail = |err: String| {
         if let Some(store) = store.upgrade() {
@@ -213,66 +237,102 @@ async fn download(
             store.arrived.notify_one();
         }
     };
-    let mut res = match res {
-        Some(res) => res,
-        None => match request(&client, &url, from).await {
-            Ok(res) if res.status() == StatusCode::PARTIAL_CONTENT => res,
-            Ok(res) => return fail(format!("{} for a range", res.status())),
-            Err(err) => return fail(err),
-        },
+    let Some(len) = store.upgrade().map(|s| s.len) else {
+        return;
     };
     let mut at = from;
+    // Failures since bytes last came
+    let mut tries = 0;
     loop {
-        // Wait for room before taking more off the network
+        let mut body = match res.take() {
+            Some(res) => res,
+            None => {
+                let url = if tries == 0 { &url } else { &origin };
+                match request(&client, url, at).await {
+                    Ok(res)
+                        if res.status() == StatusCode::PARTIAL_CONTENT
+                            || (at == 0 && res.status() == StatusCode::OK) =>
+                    {
+                        res
+                    }
+                    Ok(res) => return fail(format!("{} for a range", res.status())),
+                    Err(err) => {
+                        tries += 1;
+                        if tries >= TRIES {
+                            return fail(err);
+                        }
+                        tracing::debug!("downloading {url} failed, try {tries}: {err}");
+                        backoff(tries).await;
+                        continue;
+                    }
+                }
+            }
+        };
         loop {
-            let room = taken.notified();
+            // Wait for room before taking more off the network
+            loop {
+                let room = taken.notified();
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                let reader = store.state.lock().unwrap().reader;
+                if at < reader + store.ahead.load(Ordering::Relaxed) {
+                    break;
+                }
+                drop(store);
+                room.await;
+            }
+            let chunk = match body.chunk().await {
+                Ok(None) if at < len => Err("the connection ended early".to_string()),
+                res => res.map_err(|e| e.to_string()),
+            };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    tries += 1;
+                    if tries >= TRIES {
+                        return fail(err);
+                    }
+                    tracing::debug!("download of {url} dropped at {at}, try {tries}: {err}");
+                    backoff(tries).await;
+                    break;
+                }
+            };
             let Some(store) = store.upgrade() else {
                 return;
             };
-            let reader = store.state.lock().unwrap().reader;
-            if at < reader + store.ahead.load(Ordering::Relaxed) {
-                break;
+            let mut state = store.state.lock().unwrap();
+            // Replaced, and about to be aborted
+            if !state.download.as_ref().is_some_and(|d| d.id == id) {
+                return;
             }
-            drop(store);
-            room.await;
-        }
-        let chunk = match res.chunk().await {
-            Ok(chunk) => chunk,
-            Err(err) => return fail(err.to_string()),
-        };
-        let Some(store) = store.upgrade() else {
-            return;
-        };
-        let mut state = store.state.lock().unwrap();
-        // Replaced, and about to be aborted
-        if !state.download.as_ref().is_some_and(|d| d.id == id) {
-            return;
-        }
-        // Stop at the end, or where downloaded bytes start
-        let next = state.chunks.range(at..).next().map(|(&start, _)| start);
-        let mut finished = chunk.is_none();
-        if let Some(mut bytes) = chunk {
-            if let Some(next) = next
-                && at + bytes.len() as u64 >= next
-            {
-                bytes.truncate((next - at) as usize);
-                finished = true;
+            // Stop at the end, or where downloaded bytes start
+            let next = state.chunks.range(at..).next().map(|(&start, _)| start);
+            let mut finished = chunk.is_none();
+            if let Some(mut bytes) = chunk {
+                if let Some(next) = next
+                    && at + bytes.len() as u64 >= next
+                {
+                    bytes.truncate((next - at) as usize);
+                    finished = true;
+                }
+                if !bytes.is_empty() {
+                    tries = 0;
+                    state.size += bytes.len() as u64;
+                    state.chunks.insert(at, bytes.clone());
+                    at += bytes.len() as u64;
+                }
             }
-            if !bytes.is_empty() {
-                state.size += bytes.len() as u64;
-                state.chunks.insert(at, bytes.clone());
-                at += bytes.len() as u64;
+            if finished {
+                std::mem::forget(state.download.take());
+            } else if let Some(download) = &mut state.download {
+                download.at = at;
             }
-        }
-        if finished {
-            std::mem::forget(state.download.take());
-        } else if let Some(download) = &mut state.download {
-            download.at = at;
-        }
-        drop(state);
-        store.arrived.notify_one();
-        if finished {
-            return;
+            drop(state);
+            store.arrived.notify_one();
+            if finished {
+                return;
+            }
         }
     }
 }

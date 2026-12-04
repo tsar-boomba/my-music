@@ -8,6 +8,7 @@ export class TauriBackend implements PlayerBackend {
 	private snapshot: PlayerSnapshot = DEFAULT_SNAPSHOT;
 	private listeners = new Set<() => void>();
 	private eventListeners = new Set<(event: PlayerEvent) => void>();
+	ready: Promise<void>;
 
 	constructor() {
 		const set = (snapshot: PlayerSnapshot) => {
@@ -19,7 +20,7 @@ export class TauriBackend implements PlayerBackend {
 			if (e.payload.type === 'error') console.warn('player:', e.payload.message);
 			this.eventListeners.forEach((listener) => listener(e.payload));
 		});
-		commands.playerSnapshot().then(set, console.error);
+		this.ready = commands.playerSnapshot().then(set, console.error);
 	}
 
 	send(command: PlayerCommand) {

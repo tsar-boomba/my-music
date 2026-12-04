@@ -4,6 +4,7 @@
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use my_music_player::PlayerEvent;
@@ -17,6 +18,17 @@ use tauri::{
 use tauri_specta::Event;
 
 const WINDOW: &str = "main";
+
+/// Bumped when commands or events change, so the server's page, which
+/// updates without the app, knows what this build understands
+const NATIVE_API: u32 = 1;
+
+/// What the page asks first. Builds before it have no such command, api 0
+#[derive(Serialize, specta::Type)]
+pub struct NativeInfo {
+    api: u32,
+    version: String,
+}
 
 /// The player's state, whenever it changes
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
@@ -33,7 +45,8 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
             set_server,
             set_theme,
             player_send,
-            player_snapshot
+            player_snapshot,
+            native_info
         ])
         .events(tauri_specta::collect_events![PlayerUpdate, PlayerNotice])
         // Ids and indexes are nowhere near 2^53
@@ -106,7 +119,8 @@ fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
             .permission("core:event:default")
             .permission("allow-set-theme")
             .permission("allow-player-send")
-            .permission("allow-player-snapshot"),
+            .permission("allow-player-snapshot")
+            .permission("allow-native-info"),
     )
     .map_err(|e| e.to_string())?;
     match app.get_webview_window(WINDOW) {
@@ -200,28 +214,98 @@ async fn player_send(
     state: tauri::State<'_, PlayerState>,
     command: PlayerCommand,
 ) -> Result<(), String> {
+    // Held across reading cookies so commands stay in order
     let mut guard = state.0.lock().await;
+    let fresh = guard.is_none();
     let native = match &mut *guard {
         Some(native) => native,
         slot => slot.insert(spawn_player(&app)?),
     };
-    // Picks up logins and logouts. Matched here since wry's
-    // cookies_for_url drops every cookie for ip hosts
-    let host = native.cookies.server.host_str().unwrap_or_default();
-    let header = window
+    // A new queue picks up logins and logouts
+    if fresh || matches!(command, PlayerCommand::Load { .. }) {
+        let host = native.cookies.server.host_str().unwrap_or_default();
+        match cookie_header(&window, host).await {
+            Ok(header) => {
+                *native.cookies.header.lock().unwrap() = HeaderValue::from_str(&header).ok()
+            }
+            Err(err) => tracing::warn!("couldn't read the login: {err}"),
+        }
+    }
+    native.player.send(command);
+    Ok(())
+}
+
+/// The webview's cookies for `host`, as a Cookie header. Matched here since
+/// wry's cookies_for_url drops every cookie for ip hosts
+async fn cookie_header(window: &WebviewWindow, host: &str) -> Result<String, String> {
+    let cookies = webview_cookies(window).await?;
+    Ok(cookies
+        .iter()
+        .filter(|(domain, _)| {
+            let domain = domain.trim_start_matches('.');
+            domain == host || host.ends_with(&format!(".{domain}"))
+        })
+        .map(|(_, pair)| pair.as_str())
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// (domain, name=value). wry's own waits by running the main loop inside
+/// tao's event handler, which crashes iOS when it isn't quick
+#[cfg(target_vendor = "apple")]
+async fn webview_cookies(window: &WebviewWindow) -> Result<Vec<(String, String)>, String> {
+    use std::{cell::Cell, ptr::NonNull};
+
+    use block2::RcBlock;
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::{NSArray, NSHTTPCookie};
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |webview| {
+            // On the main thread, where the webview lives
+            let webview = unsafe { &*webview.inner().cast::<AnyObject>() };
+            let tx = Cell::new(Some(tx));
+            let done = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+                let cookies = unsafe { cookies.as_ref() }
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.domain().to_string(),
+                            format!("{}={}", c.name(), c.value()),
+                        )
+                    })
+                    .collect();
+                if let Some(tx) = tx.take() {
+                    tx.send(cookies).ok();
+                }
+            });
+            // WKWebView's configuration.websiteDataStore.httpCookieStore
+            unsafe {
+                let config: Retained<AnyObject> = msg_send![webview, configuration];
+                let data: Retained<AnyObject> = msg_send![&*config, websiteDataStore];
+                let store: Retained<AnyObject> = msg_send![&*data, httpCookieStore];
+                let _: () = msg_send![&*store, getAllCookies: &*done];
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|_| "the webview went away".to_string())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+async fn webview_cookies(window: &WebviewWindow) -> Result<Vec<(String, String)>, String> {
+    Ok(window
         .cookies()
         .map_err(|e| e.to_string())?
         .iter()
-        .filter(|c| {
-            let domain = c.domain().unwrap_or_default().trim_start_matches('.');
-            domain == host || host.ends_with(&format!(".{domain}"))
+        .map(|c| {
+            let domain = c.domain().unwrap_or_default().to_string();
+            (domain, format!("{}={}", c.name(), c.value()))
         })
-        .map(|c| format!("{}={}", c.name(), c.value()))
-        .collect::<Vec<_>>()
-        .join("; ");
-    *native.cookies.header.lock().unwrap() = HeaderValue::from_str(&header).ok();
-    native.player.send(command);
-    Ok(())
+        .collect())
 }
 
 /// Window chrome follows the page's light or dark mode
@@ -231,6 +315,15 @@ fn set_theme(window: WebviewWindow, dark: bool) -> Result<(), String> {
     window
         .set_theme(Some(if dark { Theme::Dark } else { Theme::Light }))
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn native_info(app: AppHandle) -> NativeInfo {
+    NativeInfo {
+        api: NATIVE_API,
+        version: app.package_info().version.to_string(),
+    }
 }
 
 #[tauri::command]
@@ -248,8 +341,15 @@ fn spawn_player(app: &AppHandle) -> Result<NativePlayer, String> {
         server: server.clone(),
         header: Mutex::new(None),
     });
+    // Phones drop connections switching networks or asleep, notice soon
     let client = Client::builder()
         .cookie_provider(cookies.clone())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
     let player = Player::spawn(client, server);

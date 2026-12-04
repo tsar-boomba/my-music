@@ -6,6 +6,7 @@ fn main() {
             "set_theme",
             "player_send",
             "player_snapshot",
+            "native_info",
         ]),
     ))
     .expect("tauri build failed");

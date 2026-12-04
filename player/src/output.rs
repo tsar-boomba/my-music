@@ -1,17 +1,19 @@
 //! Plays queued stereo frames on the default device, with pause, volume and
-//! a count of what's been heard for the position
+//! a count of what's been heard for the position. The device runs only
+//! while playing, and is rebuilt when the OS breaks it
 
 use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        mpsc,
+        mpsc::{self, RecvTimeoutError},
     },
+    time::{Duration, Instant},
 };
 
 use cpal::{
-    FromSample, SampleFormat, SizedSample, StreamConfig,
+    ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use moq_radio::resample::Frame;
@@ -21,6 +23,12 @@ use tokio::sync::Notify;
 const PREBUFFER_MS: usize = 300;
 /// Most audio decoded ahead
 const QUEUE_MS: usize = 3_000;
+/// Playing with no callbacks this long means the OS stopped the device
+const STALL: Duration = Duration::from_secs(3);
+/// Restarts of a stalled device before giving up until the next play
+const RESTARTS: u32 = 2;
+/// Errors closer together than this rebuild once
+const REBUILD_GAP: Duration = Duration::from_secs(1);
 
 struct Queue {
     frames: VecDeque<Frame>,
@@ -47,10 +55,17 @@ struct Shared {
     volume: AtomicU32,
     /// Since the last flush
     played: AtomicU64,
+    /// Times the device asked for audio, to tell it's still running
+    callbacks: AtomicU64,
+    /// The headphones or speaker it played on went away
+    lost: AtomicBool,
+    /// The device stopped and restarting didn't help
+    stalled: AtomicBool,
 }
 
 impl Shared {
     fn pull<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], channels: usize) {
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
         if self.paused.load(Ordering::Relaxed) {
             out.fill(T::EQUILIBRIUM);
             return;
@@ -99,29 +114,47 @@ impl Shared {
     }
 }
 
+/// To the device thread
+enum Control {
+    Play,
+    Pause,
+    /// The OS says the stream is broken
+    Rebuild,
+    Stop,
+}
+
 pub struct Output {
     shared: Arc<Shared>,
     pub rate: u32,
-    /// Dropping it ends the device thread
-    _stop: mpsc::Sender<()>,
+    control: mpsc::Sender<Control>,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.control.send(Control::Stop).ok();
+    }
 }
 
 impl Output {
     /// Opens the default device at its own rate, paused
     pub fn new() -> Result<Self, String> {
         let (ready_tx, ready_rx) = mpsc::channel();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (control, controls) = mpsc::channel();
+        let errors = control.clone();
         std::thread::Builder::new()
             .name("audio-out".into())
-            .spawn(move || match open() {
-                Ok((stream, shared, rate)) => {
-                    ready_tx.send(Ok((shared, rate))).ok();
-                    // Until the Output is dropped
-                    stop_rx.recv().ok();
-                    drop(stream);
-                }
-                Err(err) => {
-                    ready_tx.send(Err(err)).ok();
+            .spawn(move || {
+                session::configure();
+                match Device::open(errors) {
+                    Ok(device) => {
+                        ready_tx
+                            .send(Ok((device.shared.clone(), device.config.sample_rate)))
+                            .ok();
+                        device.run(controls);
+                    }
+                    Err(err) => {
+                        ready_tx.send(Err(err)).ok();
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -131,7 +164,7 @@ impl Output {
         Ok(Self {
             shared,
             rate,
-            _stop: stop_tx,
+            control,
         })
     }
 
@@ -188,8 +221,19 @@ impl Output {
         queue.generation == generation && queue.finished
     }
 
+    /// Playing also (re)starts the device, in case the OS stopped it
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::Relaxed);
+        if !paused {
+            self.shared.stalled.store(false, Ordering::Relaxed);
+        }
+        self.control
+            .send(if paused {
+                Control::Pause
+            } else {
+                Control::Play
+            })
+            .ok();
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -213,59 +257,247 @@ impl Output {
         let queue = self.shared.queue.lock().unwrap();
         queue.buffering && !queue.ended
     }
+
+    /// Whether it went quiet since last asked: the route went away (pause,
+    /// like unplugged headphones) or the device won't run (pause and say so)
+    pub fn take_halt(&self) -> Option<Halt> {
+        if self.shared.stalled.swap(false, Ordering::Relaxed) {
+            Some(Halt::Stalled)
+        } else if self.shared.lost.swap(false, Ordering::Relaxed) {
+            Some(Halt::Lost)
+        } else {
+            None
+        }
+    }
 }
 
-fn open() -> Result<(cpal::Stream, Arc<Shared>, u32), String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("no audio output device")?;
-    let default = device.default_output_config().map_err(|e| e.to_string())?;
-    let config = StreamConfig {
-        channels: default.channels(),
-        sample_rate: default.sample_rate(),
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let per_ms = config.sample_rate as usize / 1000;
-    let shared = Arc::new(Shared {
-        queue: Mutex::new(Queue {
-            frames: VecDeque::with_capacity(QUEUE_MS * per_ms),
-            generation: 0,
-            buffering: true,
-            ended: false,
-            finished: false,
-        }),
-        prebuffer: PREBUFFER_MS * per_ms,
-        capacity: QUEUE_MS * per_ms,
-        space: Notify::new(),
-        finished: Notify::new(),
-        paused: AtomicBool::new(true),
-        volume: AtomicU32::new(1.0f32.to_bits()),
-        played: AtomicU64::new(0),
-    });
-    let stream = match default.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, config, &shared),
-        SampleFormat::I16 => build::<i16>(&device, config, &shared),
-        SampleFormat::I32 => build::<i32>(&device, config, &shared),
-        SampleFormat::U16 => build::<u16>(&device, config, &shared),
-        format => return Err(format!("unsupported output format {format}")),
-    }?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, shared, config.sample_rate))
+pub enum Halt {
+    Lost,
+    Stalled,
 }
 
-fn build<T: SizedSample + FromSample<f32>>(
-    device: &cpal::Device,
+/// The stream and what it needs to be rebuilt. Lives on its own thread since
+/// streams can't move between threads everywhere
+struct Device {
+    shared: Arc<Shared>,
     config: StreamConfig,
-    shared: &Arc<Shared>,
-) -> Result<cpal::Stream, String> {
-    let channels = usize::from(config.channels);
-    let shared = shared.clone();
-    device
-        .build_output_stream::<T, _, _>(
+    format: SampleFormat,
+    stream: Option<cpal::Stream>,
+    errors: mpsc::Sender<Control>,
+}
+
+impl Device {
+    fn open(errors: mpsc::Sender<Control>) -> Result<Self, String> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or("no audio output device")?;
+        let default = device.default_output_config().map_err(|e| e.to_string())?;
+        let config = StreamConfig {
+            channels: default.channels(),
+            sample_rate: default.sample_rate(),
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let per_ms = config.sample_rate as usize / 1000;
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                frames: VecDeque::with_capacity(QUEUE_MS * per_ms),
+                generation: 0,
+                buffering: true,
+                ended: false,
+                finished: false,
+            }),
+            prebuffer: PREBUFFER_MS * per_ms,
+            capacity: QUEUE_MS * per_ms,
+            space: Notify::new(),
+            finished: Notify::new(),
+            paused: AtomicBool::new(true),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            played: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+        });
+        let mut this = Self {
+            shared,
             config,
-            move |out: &mut [T], _| shared.pull(out, channels),
-            |err| tracing::error!("output stream error: {err}"),
-            None,
-        )
-        .map_err(|e| e.to_string())
+            format: default.sample_format(),
+            stream: None,
+            errors,
+        };
+        this.stream = Some(this.build()?);
+        Ok(this)
+    }
+
+    /// A stream on the current default device, at the rate audio is decoded to
+    fn build(&self) -> Result<cpal::Stream, String> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or("no audio output device")?;
+        let mut config = self.config;
+        if let Ok(default) = device.default_output_config() {
+            config.channels = default.channels();
+        }
+        match self.format {
+            SampleFormat::F32 => self.build_as::<f32>(&device, config),
+            SampleFormat::I16 => self.build_as::<i16>(&device, config),
+            SampleFormat::I32 => self.build_as::<i32>(&device, config),
+            SampleFormat::U16 => self.build_as::<u16>(&device, config),
+            format => Err(format!("unsupported output format {format}")),
+        }
+    }
+
+    fn build_as<T: SizedSample + FromSample<f32>>(
+        &self,
+        device: &cpal::Device,
+        config: StreamConfig,
+    ) -> Result<cpal::Stream, String> {
+        let channels = usize::from(config.channels);
+        let (shared, errors) = (self.shared.clone(), self.errors.clone());
+        let lost = self.shared.clone();
+        device
+            .build_output_stream::<T, _, _>(
+                config,
+                move |out: &mut [T], _| shared.pull(out, channels),
+                move |err| match err.kind() {
+                    ErrorKind::Xrun => tracing::debug!("output stream: {err}"),
+                    ErrorKind::StreamInvalidated | ErrorKind::DeviceNotAvailable => {
+                        tracing::warn!("output stream broke: {err}");
+                        errors.send(Control::Rebuild).ok();
+                    }
+                    // Only phones say this, and only when the route went away
+                    ErrorKind::DeviceChanged if cfg!(target_os = "ios") => {
+                        tracing::info!("output route went away: {err}");
+                        lost.lost.store(true, Ordering::Relaxed);
+                    }
+                    _ => tracing::warn!("output stream error: {err}"),
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn rebuild(&mut self) {
+        // The old one goes first, there may only be room for one
+        self.stream = None;
+        session::configure();
+        match self.build() {
+            Ok(stream) => self.stream = Some(stream),
+            Err(err) => tracing::error!("couldn't reopen the audio output: {err}"),
+        }
+    }
+
+    /// Starts the stream, rebuilding it if starting fails
+    fn play(&mut self) {
+        session::activate();
+        if self.stream.is_none() {
+            self.rebuild();
+        }
+        let Some(stream) = &self.stream else {
+            return;
+        };
+        if let Err(err) = stream.play() {
+            tracing::warn!("couldn't start the audio output, reopening it: {err}");
+            self.rebuild();
+            if let Some(stream) = &self.stream
+                && let Err(err) = stream.play()
+            {
+                tracing::error!("couldn't start the audio output: {err}");
+            }
+        }
+    }
+
+    fn pause(&self) {
+        if let Some(stream) = &self.stream
+            && let Err(err) = stream.pause()
+        {
+            tracing::warn!("couldn't pause the audio output: {err}");
+        }
+    }
+
+    /// Until `Stop`. Also watches that the device keeps running while playing
+    fn run(mut self, controls: mpsc::Receiver<Control>) {
+        let mut playing = false;
+        let mut seen = self.shared.callbacks.load(Ordering::Relaxed);
+        let mut alive_at = Instant::now();
+        let mut restarts = 0;
+        let mut rebuilt_at: Option<Instant> = None;
+        loop {
+            match controls.recv_timeout(Duration::from_secs(1)) {
+                Ok(Control::Play) => {
+                    playing = true;
+                    restarts = 0;
+                    alive_at = Instant::now();
+                    self.play();
+                }
+                Ok(Control::Pause) => {
+                    playing = false;
+                    self.pause();
+                }
+                Ok(Control::Rebuild) => {
+                    if rebuilt_at.is_some_and(|at| at.elapsed() < REBUILD_GAP) {
+                        continue;
+                    }
+                    rebuilt_at = Some(Instant::now());
+                    self.rebuild();
+                    alive_at = Instant::now();
+                    if playing {
+                        self.play();
+                    }
+                }
+                Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+
+            let callbacks = self.shared.callbacks.load(Ordering::Relaxed);
+            if callbacks != seen {
+                seen = callbacks;
+                alive_at = Instant::now();
+            } else if playing && alive_at.elapsed() > STALL {
+                alive_at = Instant::now();
+                if restarts < RESTARTS {
+                    restarts += 1;
+                    tracing::warn!("the audio output stopped, restarting it");
+                    self.rebuild();
+                    self.play();
+                } else {
+                    tracing::warn!("the audio output won't run, pausing");
+                    playing = false;
+                    self.shared.stalled.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// The phone's audio session: music, so it plays in the background and with
+/// the silent switch on
+#[cfg(target_os = "ios")]
+mod session {
+    use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
+
+    pub fn configure() {
+        unsafe {
+            let session = AVAudioSession::sharedInstance();
+            if let Some(category) = AVAudioSessionCategoryPlayback
+                && let Err(err) = session.setCategory_error(category)
+            {
+                tracing::warn!("couldn't set the audio session category: {err:?}");
+            }
+        }
+    }
+
+    /// Again before each play, an interruption leaves it inactive
+    pub fn activate() {
+        unsafe {
+            if let Err(err) = AVAudioSession::sharedInstance().setActive_error(true) {
+                tracing::warn!("couldn't start the audio session: {err:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+mod session {
+    pub fn configure() {}
+    pub fn activate() {}
 }

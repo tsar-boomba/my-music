@@ -27,7 +27,7 @@ use tokio::{
 
 use crate::{
     media::{MediaControls, NowPlaying},
-    output::Output,
+    output::{Halt, Output},
     queue::Queue,
     source::{AHEAD, PRELOAD_AHEAD, Store},
     types::{LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, SourceKind},
@@ -79,6 +79,8 @@ struct Current {
     start: f64,
     duration: Option<f64>,
     store: Option<Arc<Store>>,
+    /// Decoding stopped on an error, playing again starts it over
+    failed: bool,
     _decode: Task,
 }
 
@@ -212,6 +214,7 @@ impl Engine {
                 Wake::Tick => {}
                 Wake::Closed => break,
             }
+            self.watch_output();
             self.track_listening();
             self.observe_listens();
             self.preload();
@@ -314,6 +317,10 @@ impl Engine {
             }
             return;
         }
+        if let Some(current) = self.current.as_ref().filter(|c| playing && c.failed) {
+            let kind = current.kind;
+            return self.play_from(kind, self.position(), true);
+        }
         if let Some(output) = &self.output {
             output.set_paused(!playing);
         }
@@ -399,6 +406,7 @@ impl Engine {
             start: position,
             duration,
             store: None,
+            failed: false,
             _decode: Task(task),
         });
         self.state.source = Some(kind);
@@ -438,9 +446,24 @@ impl Engine {
             Decoded::Duration(duration) => current.duration = Some(duration),
             Decoded::Downloading(store) => current.store = Some(store),
             Decoded::Failed(err) => {
+                current.failed = true;
                 self.set_playing(false);
                 self.error(format!("couldn't play this song: {err}"));
             }
+        }
+    }
+
+    /// Pauses when the OS took the output away
+    fn watch_output(&mut self) {
+        let Some(halt) = self.output.as_ref().and_then(|o| o.take_halt()) else {
+            return;
+        };
+        if self.state.status == PlayerStatus::Paused {
+            return;
+        }
+        self.set_playing(false);
+        if let Halt::Stalled = halt {
+            self.error("the audio output stopped, press play to try again".into());
         }
     }
 

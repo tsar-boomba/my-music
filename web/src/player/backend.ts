@@ -7,6 +7,8 @@ export interface PlayerBackend {
 	getSnapshot(): PlayerSnapshot;
 	subscribe(listener: () => void): () => void;
 	onEvent(listener: (event: PlayerEvent) => void): () => void;
+	/** Once the snapshot is the player's own, which may outlive the page */
+	ready: Promise<void>;
 }
 
 export const DEFAULT_SNAPSHOT: PlayerSnapshot = {

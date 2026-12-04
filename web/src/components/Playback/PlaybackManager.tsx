@@ -123,15 +123,19 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	useEffect(() => {
 		if (restored.current || !library) return;
 		restored.current = true;
-		player.send({ type: 'setVolume', volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1) });
-		const saved: SessionTrack[] = JSON.parse(localStorage.getItem(SONGS_KEY) ?? '[]');
-		if (!saved.length) return;
-		player.send({
-			type: 'load',
-			queue: saved.map((song) => queueItem(library, song)),
-			index: Math.min(Number(localStorage.getItem(INDEX_KEY)) || 0, saved.length - 1),
-			position: Number(localStorage.getItem(POSITION_KEY)) || 0,
-			autoplay: false,
+		player.ready.then(() => {
+			// The app's player kept going while the page reloaded
+			if (player.getSnapshot().index != null) return;
+			player.send({ type: 'setVolume', volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1) });
+			const saved: SessionTrack[] = JSON.parse(localStorage.getItem(SONGS_KEY) ?? '[]');
+			if (!saved.length) return;
+			player.send({
+				type: 'load',
+				queue: saved.map((song) => queueItem(library, song)),
+				index: Math.min(Number(localStorage.getItem(INDEX_KEY)) || 0, saved.length - 1),
+				position: Number(localStorage.getItem(POSITION_KEY)) || 0,
+				autoplay: false,
+			});
 		});
 	}, [library]);
 

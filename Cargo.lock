@@ -3736,7 +3736,10 @@ dependencies = [
 name = "my-music-app"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "my-music-player",
+ "objc2",
+ "objc2-foundation",
  "reqwest",
  "serde",
  "serde_json",

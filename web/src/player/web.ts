@@ -128,6 +128,8 @@ export class WebBackend implements PlayerBackend {
 		this.emit();
 	}
 
+	ready = Promise.resolve();
+
 	getSnapshot = () => this.snapshot;
 
 	subscribe = (listener: () => void) => {
