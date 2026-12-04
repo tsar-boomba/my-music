@@ -26,7 +26,6 @@ import { player } from '../../player';
 import type { PlayerSnapshot, SourceKind } from '../../player/bindings';
 import { Rendition } from '../../types/Rendition';
 import { Queue } from './Queue';
-import { usePlayerQueue } from './PlaybackManager';
 
 const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
 /** Past this, back restarts the song instead of going back */
@@ -214,9 +213,6 @@ const SourceMenu = ({ track, rendition }: { track: LibraryTrack; rendition: Rend
 const QueueButton = ({ size = 18 }: { size?: number }) => {
 	const [open, setOpen] = useState(false);
 	const mobile = useIsMobile();
-	// Changes with the queue, older apps can't take it
-	usePlayerQueue();
-	if (!player.canQueue()) return null;
 	return (
 		<>
 			<ActionIcon size={size > 20 ? 'xl' : undefined} aria-label='Queue' onClick={() => setOpen(true)}>

@@ -7,7 +7,7 @@ import type { QueueItem } from '../../player/bindings';
 import { assetUrl, streamUrl } from '../../api';
 import { recordPlay } from '../../utils/playlists';
 import { usePreferOriginal } from '../../utils/usePreferOriginal';
-import { IN_APP, NATIVE_API } from '../../inApp';
+import { IN_APP } from '../../inApp';
 
 // Kept small since the whole session lives in localStorage
 export type SessionTrack = { id: number; title: string };
@@ -133,7 +133,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		});
 	};
 	ref.current.addToQueue = (added) => {
-		if (!library || !player.canQueue()) return;
+		if (!library) return;
 		player.send({ type: 'enqueue', items: added.map((song) => queueItem(library, song)) });
 	};
 	const playingTrack = playingId(snapshot.trackId, snapshot.index, songs);
@@ -149,7 +149,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 			// with its own saved songs (offline or online), so show what it has
 			const now = player.getSnapshot();
 			if (now.trackId != null || now.index != null) {
-				if (IN_APP && (await NATIVE_API) >= 5) {
+				if (IN_APP) {
 					const { commands } = await import('../../player/bindings');
 					const queue = await commands.playerQueue();
 					if (queue.length) setSongs(queue.map((q) => ({ id: q.trackId, title: q.title })));

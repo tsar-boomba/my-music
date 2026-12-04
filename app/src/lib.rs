@@ -23,9 +23,7 @@ const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
 /// updates without the app, knows what this build understands
-/// 2: downloads. 3: offline mode. 4: downloading single songs. 5: player_queue.
-/// 6: the user's queue and editing what's next
-const NATIVE_API: u32 = 6;
+const NATIVE_API: u32 = 0;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]

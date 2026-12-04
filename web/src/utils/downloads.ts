@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { IN_APP, NATIVE_API } from '../inApp';
+import { IN_APP } from '../inApp';
 import type { DownloadStatus, Pin } from '../player/bindings';
 import { LibraryTrack } from '../types/LibraryTrack';
 
@@ -10,11 +10,9 @@ type Downloads = {
 	status: DownloadStatus | null;
 	/** Songs on the device */
 	ids: Set<number>;
-	/** What the app understands, single songs are 4 */
-	api: number;
 };
 
-let state: Downloads = { status: null, ids: new Set(), api: 0 };
+let state: Downloads = { status: null, ids: new Set() };
 const listeners = new Set<() => void>();
 let started = false;
 
@@ -27,9 +25,7 @@ const bindings = () => import('../player/bindings');
 
 /** Listens for changes, refetching the ids when the songs on the device change */
 const start = async () => {
-	const api = await NATIVE_API;
-	if (!IN_APP || api < 2) return;
-	set({ api });
+	if (!IN_APP) return;
 	const { commands, events } = await bindings();
 	let version: number | null = null;
 	const update = async (status: DownloadStatus) => {

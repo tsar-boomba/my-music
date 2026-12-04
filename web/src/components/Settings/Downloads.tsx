@@ -1,6 +1,5 @@
 import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
-import { useEffect, useState } from 'react';
-import { NATIVE_API } from '../../inApp';
+import { useState } from 'react';
 import { TbX } from 'react-icons/tb';
 import { useLibrary } from '../../utils/maps';
 import { usePlaylists } from '../../utils/playlists';
@@ -12,9 +11,7 @@ export const Downloads = () => {
 	const { status, ids } = useDownloads();
 	const { library } = useLibrary();
 	const { data: playlists } = usePlaylists();
-	const [api, setApi] = useState(0);
 	const [offlineError, setOfflineError] = useState('');
-	useEffect(() => void NATIVE_API.then(setApi), []);
 	if (!status) return null;
 
 	const goOffline = async () => {
@@ -114,7 +111,7 @@ export const Downloads = () => {
 					Download albums and playlists from their pages to play them without a connection
 				</Text>
 			)}
-			{api >= 3 && !!status.done && (
+			{!!status.done && (
 				<Button variant='light' size='xs' onClick={goOffline}>
 					Go offline
 				</Button>

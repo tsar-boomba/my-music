@@ -1,6 +1,5 @@
 import { commands, events, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem, QueueView } from './bindings';
 import { DEFAULT_SNAPSHOT, EMPTY_QUEUE, PlayerBackend } from './backend';
-import { NATIVE_API } from '../inApp';
 
 const absolute = (url: string | null | undefined) => (url ? new URL(url, location.href).href : undefined);
 
@@ -15,7 +14,7 @@ const withAbsoluteUrls = (item: QueueItem): QueueItem => ({
 export class TauriBackend implements PlayerBackend {
 	private snapshot: PlayerSnapshot = DEFAULT_SNAPSHOT;
 	private queue: QueueView = EMPTY_QUEUE;
-	private queueing = false;
+
 	private listeners = new Set<() => void>();
 	private eventListeners = new Set<(event: PlayerEvent) => void>();
 	ready: Promise<void>;
@@ -35,12 +34,8 @@ export class TauriBackend implements PlayerBackend {
 			this.queue = queue;
 			this.listeners.forEach((listener) => listener());
 		};
-		NATIVE_API.then((api) => {
-			if (api < 6) return;
-			this.queueing = true;
-			events.queueUpdate.listen((e) => setQueue(e.payload));
-			commands.playerQueueView().then(setQueue, console.error);
-		});
+		events.queueUpdate.listen((e) => setQueue(e.payload));
+		commands.playerQueueView().then(setQueue, console.error);
 	}
 
 	send(command: PlayerCommand) {
@@ -53,7 +48,6 @@ export class TauriBackend implements PlayerBackend {
 
 	getQueue = () => this.queue;
 
-	canQueue = () => this.queueing;
 
 	subscribe = (listener: () => void) => {
 		this.listeners.add(listener);

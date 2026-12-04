@@ -161,7 +161,6 @@ export class WebBackend implements PlayerBackend {
 
 	getQueue = () => this.queueView;
 
-	canQueue = () => true;
 
 	private queueChanged() {
 		this.queueView = this.queue.view();

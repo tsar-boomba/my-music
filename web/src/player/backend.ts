@@ -7,8 +7,6 @@ export interface PlayerBackend {
 	getSnapshot(): PlayerSnapshot;
 	/** What plays next, the same object until it changes */
 	getQueue(): QueueView;
-	/** Takes the user's queue and edits to what's next. Not in older apps */
-	canQueue(): boolean;
 	subscribe(listener: () => void): () => void;
 	onEvent(listener: (event: PlayerEvent) => void): () => void;
 	/** Once the snapshot is the player's own, which may outlive the page */
