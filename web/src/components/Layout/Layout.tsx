@@ -2,6 +2,7 @@ import { ReactNode, useMemo, useRef } from 'react';
 import { DesktopLayout } from './DesktopLayout';
 import { MobileLayout } from './MobileLayout';
 import { useIsMobile } from './nav';
+import { OfflineBanner } from './OfflineBanner';
 import { PlaybackManager, PlaybackManagerProvider, PlayingManagerContext } from '../Playback/PlaybackManager';
 
 export const Layout = ({ children }: { children?: ReactNode }) => {
@@ -15,7 +16,10 @@ export const Layout = ({ children }: { children?: ReactNode }) => {
 
 	return (
 		<PlaybackManagerProvider ref={playbackRef}>
-			<Shell playbackManager={playbackManager}>{children}</Shell>
+			<Shell playbackManager={playbackManager}>
+				<OfflineBanner />
+				{children}
+			</Shell>
 		</PlaybackManagerProvider>
 	);
 };

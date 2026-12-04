@@ -4,11 +4,12 @@
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::{Client, Url};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 /// Resent this often while playing, so a killed app loses little
@@ -17,7 +18,7 @@ const SEND_EVERY_SECS: f64 = 15.0;
 const MAX_PENDING: usize = 500;
 const RETRY: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listen {
     track_id: i64,
@@ -51,10 +52,11 @@ pub(crate) struct Listens {
 }
 
 impl Listens {
-    /// Sends to `url` from a task on the current runtime
-    pub fn new(client: Client, url: Url) -> Self {
+    /// Sends to `url` from a task on the current runtime. Ones not sent yet
+    /// are kept in `file`, so they survive the app closing while offline
+    pub fn new(client: Client, url: Url, file: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(send(client, url, rx));
+        tokio::spawn(send(client, url, file, rx));
         Self { span: None, tx }
     }
 
@@ -113,18 +115,34 @@ fn unix_now() -> i64 {
 }
 
 /// Sends everything held as one batch, keeping it for later on failure
-async fn send(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<Listen>) {
+async fn send(
+    client: Client,
+    url: Url,
+    file: Option<PathBuf>,
+    mut rx: mpsc::UnboundedReceiver<Listen>,
+) {
     // Oldest first, a span resent replaces its last copy
-    let mut pending = BTreeMap::new();
+    let mut pending: BTreeMap<(i64, i64), Listen> = file
+        .as_ref()
+        .and_then(|file| std::fs::read(file).ok())
+        .and_then(|bytes| serde_json::from_slice::<Vec<Listen>>(&bytes).ok())
+        .into_iter()
+        .flatten()
+        .map(|l| ((l.started_at, l.track_id), l))
+        .collect();
+    // Ones from before the app closed are tried right away
+    let mut resend = !pending.is_empty();
     loop {
-        tokio::select! {
-            listen = rx.recv() => match listen {
-                Some(listen) => {
-                    pending.insert((listen.started_at, listen.track_id), listen);
-                }
-                None => return,
-            },
-            _ = tokio::time::sleep(RETRY), if !pending.is_empty() => {}
+        if !std::mem::take(&mut resend) {
+            tokio::select! {
+                listen = rx.recv() => match listen {
+                    Some(listen) => {
+                        pending.insert((listen.started_at, listen.track_id), listen);
+                    }
+                    None => return,
+                },
+                _ = tokio::time::sleep(RETRY), if !pending.is_empty() => {}
+            }
         }
         while let Ok(listen) = rx.try_recv() {
             pending.insert((listen.started_at, listen.track_id), listen);
@@ -143,6 +161,15 @@ async fn send(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<Listen>)
         {
             Ok(_) => pending.clear(),
             Err(err) => tracing::debug!("listens not sent, {} held: {err}", pending.len()),
+        }
+        if let Some(file) = &file {
+            let batch: Vec<_> = pending.values().collect();
+            let written = serde_json::to_vec(&batch)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| std::fs::write(file, bytes));
+            if let Err(err) = written {
+                tracing::warn!("couldn't keep listens: {err}");
+            }
         }
     }
 }

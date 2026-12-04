@@ -1,4 +1,6 @@
 import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
+import { useEffect, useState } from 'react';
+import { NATIVE_API } from '../../inApp';
 import { TbX } from 'react-icons/tb';
 import { useLibrary } from '../../utils/maps';
 import { usePlaylists } from '../../utils/playlists';
@@ -10,7 +12,20 @@ export const Downloads = () => {
 	const { status } = useDownloads();
 	const { library } = useLibrary();
 	const { data: playlists } = usePlaylists();
+	const [api, setApi] = useState(0);
+	const [offlineError, setOfflineError] = useState('');
+	useEffect(() => void NATIVE_API.then(setApi), []);
 	if (!status) return null;
+
+	const goOffline = async () => {
+		setOfflineError('');
+		try {
+			const { commands } = await import('../../player/bindings');
+			await commands.goOffline();
+		} catch (e) {
+			setOfflineError(String(e));
+		}
+	};
 
 	const wholeLibrary = isPinned(status, { type: 'library' });
 	const name = (pin: Pin) => {
@@ -81,6 +96,16 @@ export const Downloads = () => {
 			{!status.pins.length && (
 				<Text size='sm' c='dimmed' ta='center'>
 					Download albums and playlists from their pages to play them without a connection
+				</Text>
+			)}
+			{api >= 3 && !!status.done && (
+				<Button variant='light' size='xs' onClick={goOffline}>
+					Go offline
+				</Button>
+			)}
+			{offlineError && (
+				<Text size='sm' c='red'>
+					{offlineError}
 				</Text>
 			)}
 			<Button variant='light' color='gray' size='xs' loading={status.syncing} onClick={() => syncDownloads().catch(console.error)}>

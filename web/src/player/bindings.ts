@@ -20,6 +20,12 @@ export const commands = {
 	downloadsOriginals: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_originals", { on }, options),
 	/**  Ids of the songs on the device */
 	downloadedTracks: (options?: InvokeOptions) => __TAURI_INVOKE<number[]>("downloaded_tracks", undefined, options),
+	/**  What's saved for offline: library, playlists or user, as JSON */
+	offlineData: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("offline_data", { name }, options),
+	/**  Back to the server's page, if it can be reached */
+	goOnline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_online", undefined, options),
+	/**  To the bundled page, playing what's downloaded */
+	goOffline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_offline", undefined, options),
 };
 
 /** Events */

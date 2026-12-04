@@ -2,9 +2,11 @@ import { User } from '../types/User';
 import { apiUrl } from '../api';
 import useSWR from 'swr';
 import { useNavigate } from 'react-router';
+import { OFFLINE } from '../inApp';
+import { offlineFetch } from '../api/offline';
 
 const fetcher = (url: string): Promise<User | undefined> =>
-	fetch(url, { credentials: 'include' }).then(
+	OFFLINE ? offlineFetch<User>('/check-auth') : fetch(url, { credentials: 'include' }).then(
 		(res) => {
 			if (res.status === 401) throw new Error('unauthorized');
 			else if (res.ok) return res.json();

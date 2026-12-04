@@ -4,13 +4,15 @@ import react from '@vitejs/plugin-react';
 import viteCompression from 'vite-plugin-compression';
 
 // https://vitejs.dev/config/
-export default defineConfig({
+// `--mode app` is the copy bundled in the app for offline, which it serves itself uncompressed
+export default defineConfig(({ mode }) => ({
 	plugins: [
 		react(),
 		vanillaExtractPlugin(),
-		viteCompression({
-			deleteOriginFile: true,
-		})
+		mode !== 'app' &&
+			viteCompression({
+				deleteOriginFile: true,
+			}),
 	],
 	server: {
 		// Set by `tauri ios dev`, so the phone can reach this
@@ -23,4 +25,4 @@ export default defineConfig({
 			}
 		}
 	}
-});
+}));

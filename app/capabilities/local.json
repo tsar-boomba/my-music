@@ -1,0 +1,23 @@
+{
+	"$schema": "../gen/schemas/desktop-schema.json",
+	"identifier": "local",
+	"description": "Bundled pages: the setup one that asks for the server, and the offline one",
+	"windows": [
+		"main"
+	],
+	"permissions": [
+		"core:event:default",
+		"allow-set-server",
+		"allow-set-theme",
+		"allow-player-send",
+		"allow-player-snapshot",
+		"allow-native-info",
+		"allow-downloads-status",
+		"allow-downloads-pin",
+		"allow-downloads-originals",
+		"allow-downloaded-tracks",
+		"allow-offline-data",
+		"allow-go-online",
+		"allow-go-offline"
+	]
+}

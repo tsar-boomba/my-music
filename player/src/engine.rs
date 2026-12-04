@@ -168,6 +168,7 @@ impl Engine {
         let listens = Listens::new(
             client.clone(),
             base.join("/api/listens").expect("a fixed path"),
+            downloads.as_ref().map(|d| d.dir().join("listens.json")),
         );
         Self {
             listens,

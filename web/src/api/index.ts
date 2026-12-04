@@ -1,3 +1,6 @@
+import { OFFLINE } from '../inApp';
+import { offlineCoverUrl, offlineFetch } from './offline';
+
 export const HOST = location.host;
 export const BASE_URL = import.meta.env.DEV ? `http://${HOST}` : ''; // TODO: get base path from cookie?
 
@@ -7,7 +10,7 @@ export const streamUrl = (trackId: number, prefer: string) =>
 	apiUrl(`/tracks/${trackId}/stream?prefer=${prefer}`);
 /** Covers have 300 and 700 sizes, the closest one at least this big is served */
 export const assetUrl = (assetId: number, size?: number) =>
-	apiUrl(`/assets/${assetId}${size ? `?size=${size}` : ''}`);
+	OFFLINE ? offlineCoverUrl(assetId) : apiUrl(`/assets/${assetId}${size ? `?size=${size}` : ''}`);
 export const staticUrl = (path: string) => `${BASE_URL}${path}`;
 
 export const fetcher = <JSON = unknown>(url: string): Promise<JSON> =>
@@ -20,10 +23,11 @@ export const fetcher = <JSON = unknown>(url: string): Promise<JSON> =>
 	});
 
 export const apiFetcher = <JSON = unknown>(path: string): Promise<JSON> =>
-	fetcher<JSON>(apiUrl(path));
+	OFFLINE ? offlineFetch<JSON>(path) : fetcher<JSON>(apiUrl(path));
 
 /** Sends JSON with the auth cookie, throws the server's message on failure */
 export const apiSend = async <T = void>(path: string, method: string, body?: unknown): Promise<T> => {
+	if (OFFLINE) throw new Error("You're offline, changes need the server");
 	const res = await fetch(apiUrl(path), {
 		method,
 		credentials: 'include',

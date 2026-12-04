@@ -11,6 +11,9 @@ fn main() {
             "downloads_pin",
             "downloads_originals",
             "downloaded_tracks",
+            "offline_data",
+            "go_online",
+            "go_offline",
         ]),
     ))
     .expect("tauri build failed");

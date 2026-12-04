@@ -131,6 +131,11 @@ impl Downloads {
         downloads
     }
 
+    /// Where everything's kept, other offline state can go here too
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn status(&self) -> watch::Receiver<DownloadStatus> {
         self.status.subscribe()
     }
@@ -193,11 +198,9 @@ impl Downloads {
         has.then(|| self.cover_path(asset_id))
     }
 
-    /// The saved cover for an `/api/assets/{id}` url
+    /// The saved cover for an `/api/assets/{id}` url, or the offline page's `/cover/{id}`
     pub fn cover_for_url(&self, url: &str) -> Option<PathBuf> {
-        let path = url.split(['?', '#']).next()?;
-        let id = path.rsplit_once("/api/assets/")?.1.parse().ok()?;
-        self.cover(id)
+        self.cover(cover_id(url)?)
     }
 
     /// The library as last synced, cut down to what's on the device
@@ -205,6 +208,11 @@ impl Downloads {
         let library = read_json(&self.dir.join("library.json"))?;
         let keep: HashSet<i64> = self.tracks().into_iter().collect();
         Some(cut_library(library, &keep))
+    }
+
+    /// Who was logged in at the last sync
+    pub fn user(&self) -> Option<Value> {
+        read_json(&self.dir.join("user.json"))
     }
 
     /// Playlists as last synced, with only the songs on the device
@@ -275,17 +283,19 @@ impl Downloads {
         };
 
         let (wanted, covers) = if pins.is_empty() {
-            for file in ["library.json", "playlists.json"] {
+            for file in ["library.json", "playlists.json", "user.json"] {
                 std::fs::remove_file(self.dir.join(file)).ok();
             }
             Default::default()
         } else {
             let library = self.get_json("/api/library").await?;
             let playlists = self.get_json("/api/playlists").await?;
+            let user = self.get_json("/api/check-auth").await?;
             let (wanted, covers) = resolve(&library, &playlists, &pins, originals);
             let keep = wanted.keys().copied().collect();
             write_json(&self.dir.join("library.json"), &cut_library(library, &keep))?;
             write_json(&self.dir.join("playlists.json"), &playlists)?;
+            write_json(&self.dir.join("user.json"), &user)?;
             (wanted, covers)
         };
 
@@ -575,6 +585,14 @@ fn cut_library(mut library: Value, keep: &HashSet<i64>) -> Value {
     library
 }
 
+fn cover_id(url: &str) -> Option<i64> {
+    let path = url.split(['?', '#']).next()?;
+    let (_, id) = path
+        .rsplit_once("/api/assets/")
+        .or_else(|| path.rsplit_once("/cover/"))?;
+    id.parse().ok()
+}
+
 fn array(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
@@ -634,6 +652,13 @@ mod tests {
         let (wanted, _) = resolve(&library(), &playlists, &[Pin::Library], true);
         assert_eq!(wanted.len(), 3);
         assert_eq!(wanted[&1].kind, SourceKind::Original);
+    }
+
+    #[test]
+    fn cover_urls() {
+        assert_eq!(cover_id("http://h/api/assets/4?size=700"), Some(4));
+        assert_eq!(cover_id("offline://localhost/cover/9"), Some(9));
+        assert_eq!(cover_id("http://h/api/tracks/1/stream"), None);
     }
 
     #[test]

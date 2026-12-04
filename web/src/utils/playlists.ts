@@ -1,3 +1,4 @@
+import { OFFLINE } from '../inApp';
 import useSWR, { mutate } from 'swr';
 import { apiFetcher, apiSend } from '../api';
 import { Playlist } from '../types/Playlist';
@@ -55,6 +56,8 @@ export const deletePlaylist = async (id: number) => {
 };
 
 export const recordPlay = async (trackId: number) => {
+	// The native player's listens are kept for later, these are only for the recent list
+	if (OFFLINE) return;
 	await apiSend('/plays', 'POST', { trackId });
 	await mutate('/plays/recent');
 };

@@ -23,8 +23,8 @@ const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
 /// updates without the app, knows what this build understands
-/// 2: downloads
-const NATIVE_API: u32 = 2;
+/// 2: downloads. 3: offline mode
+const NATIVE_API: u32 = 3;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -57,7 +57,10 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
             downloads_status,
             downloads_pin,
             downloads_originals,
-            downloaded_tracks
+            downloaded_tracks,
+            offline_data,
+            go_online,
+            go_offline
         ])
         .events(tauri_specta::collect_events![
             PlayerUpdate,
@@ -161,12 +164,12 @@ async fn native<'a>(
     Ok(native)
 }
 
-/// Starts the server's web app, letting it use the player
-fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
+/// Lets pages from `server`'s origin use the native side. Again is harmless
+fn allow_remote(app: &AppHandle, server: &Url) {
     let mut origin = server.clone();
     origin.set_path("/*");
     origin.set_query(None);
-    app.add_capability(
+    let added = app.add_capability(
         CapabilityBuilder::new("server")
             .remote(origin.to_string())
             .window(WINDOW)
@@ -178,9 +181,19 @@ fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
             .permission("allow-downloads-status")
             .permission("allow-downloads-pin")
             .permission("allow-downloads-originals")
-            .permission("allow-downloaded-tracks"),
-    )
-    .map_err(|e| e.to_string())?;
+            .permission("allow-downloaded-tracks")
+            .permission("allow-offline-data")
+            .permission("allow-go-online")
+            .permission("allow-go-offline"),
+    );
+    if let Err(err) = added {
+        tracing::warn!("couldn't allow {origin}: {err}");
+    }
+}
+
+/// Starts the server's web app, letting it use the player
+fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
+    allow_remote(app, server);
     match app.get_webview_window(WINDOW) {
         Some(window) => window.navigate(server.clone()).map_err(|e| e.to_string()),
         None => window(app, WebviewUrl::External(server.clone())),
@@ -432,6 +445,143 @@ async fn player_snapshot(state: tauri::State<'_, PlayerState>) -> Result<PlayerS
     })
 }
 
+fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        // Dev servers' ids aren't the real one's
+        .join(if tauri::is_dev() { "downloads-dev" } else { "downloads" }))
+}
+
+/// Something's downloaded, so there's something to show offline
+fn can_go_offline(app: &AppHandle) -> bool {
+    downloads_dir(app).is_ok_and(|dir| dir.join("library.json").exists())
+}
+
+/// The bundled web app, which runs from what's downloaded
+fn offline_url(app: &AppHandle) -> Url {
+    let base = match &app.config().build.dev_url {
+        Some(dev) if tauri::is_dev() => dev.clone(),
+        _ if cfg!(any(windows, target_os = "android")) => {
+            Url::parse("http://tauri.localhost/").expect("a fixed url")
+        }
+        _ => Url::parse("tauri://localhost/").expect("a fixed url"),
+    };
+    base.join("/?offline").expect("a fixed path")
+}
+
+fn open_offline(app: &AppHandle) -> Result<(), String> {
+    let url = offline_url(app);
+    // In dev it's the Vite server, not bundled
+    if tauri::is_dev() {
+        allow_remote(app, &url);
+    }
+    match app.get_webview_window(WINDOW) {
+        Some(window) => window.navigate(url).map_err(|e| e.to_string()),
+        None if tauri::is_dev() => window(app, WebviewUrl::External(url)),
+        None => window(app, WebviewUrl::App("index.html".into())),
+    }
+}
+
+/// Answers at all within a few seconds, even with a 401
+async fn reachable(server: &Url) -> bool {
+    let Ok(url) = server.join("/api/check-auth") else {
+        return false;
+    };
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("a plain client");
+    client.get(url).send().await.is_ok()
+}
+
+/// The server's page, or the offline one when it can't be reached and
+/// something's downloaded
+fn open_start(app: &AppHandle, server: Url) -> Result<(), String> {
+    if !can_go_offline(app) {
+        return open_server(app, &server);
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let opened = if std::env::var_os("MY_MUSIC_OFFLINE").is_none() && reachable(&server).await {
+            open_server(&app, &server)
+        } else {
+            tracing::info!("server unreachable, opening offline");
+            open_offline(&app)
+        };
+        if let Err(err) = opened {
+            tracing::error!("couldn't open the window: {err}");
+        }
+    });
+    Ok(())
+}
+
+/// What's saved for offline: library, playlists or user, as JSON
+#[tauri::command]
+#[specta::specta]
+async fn offline_data(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+    name: String,
+) -> Result<Option<String>, String> {
+    let native = native(&app, &window, &state, false).await?;
+    let data = match name.as_str() {
+        "library" => native.downloads.library(),
+        "playlists" => native.downloads.playlists(),
+        "user" => native.downloads.user(),
+        _ => return Err(format!("nothing saved called {name}")),
+    };
+    Ok(data.map(|data| data.to_string()))
+}
+
+/// Back to the server's page, if it can be reached
+#[tauri::command]
+#[specta::specta]
+async fn go_online(app: AppHandle) -> Result<(), String> {
+    let server = server(&app).ok_or("no server set")?;
+    if !reachable(&server).await {
+        return Err("can't reach the server".into());
+    }
+    open_server(&app, &server)
+}
+
+/// To the bundled page, playing what's downloaded
+#[tauri::command]
+#[specta::specta]
+fn go_offline(app: AppHandle) -> Result<(), String> {
+    if !can_go_offline(&app) {
+        return Err("nothing's downloaded yet".into());
+    }
+    open_offline(&app)
+}
+
+/// Saved covers for the offline page, at offline://localhost/cover/{asset id}
+fn serve_offline(app: &AppHandle, path: &str) -> tauri::http::Response<Vec<u8>> {
+    let file = path
+        .strip_prefix("/cover/")
+        .and_then(|id| id.parse::<i64>().ok())
+        .and_then(|id| Some(downloads_dir(app).ok()?.join("covers").join(id.to_string())))
+        .and_then(|path| std::fs::read(path).ok());
+    let Some(bytes) = file else {
+        return tauri::http::Response::builder()
+            .status(404)
+            .body(Vec::new())
+            .expect("a plain response");
+    };
+    let mime = match bytes.get(..4) {
+        Some([0x89, b'P', b'N', b'G']) => "image/png",
+        Some([b'R', b'I', b'F', b'F']) => "image/webp",
+        _ => "image/jpeg",
+    };
+    tauri::http::Response::builder()
+        .header("content-type", mime)
+        .header("cache-control", "max-age=31536000, immutable")
+        .body(bytes)
+        .expect("a plain response")
+}
+
 fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     let server = server(app).ok_or("no server set")?;
     let cookies = Arc::new(ServerCookies {
@@ -449,12 +599,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        // Dev servers' ids aren't the real one's
-        .join(if tauri::is_dev() { "downloads-dev" } else { "downloads" });
+    let dir = downloads_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
@@ -515,12 +660,17 @@ pub fn run() {
     let ipc = ipc();
     tauri::Builder::default()
         .manage(PlayerState::default())
+        .register_asynchronous_uri_scheme_protocol("offline", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
+            std::thread::spawn(move || responder.respond(serve_offline(&app, &path)));
+        })
         .invoke_handler(ipc.invoke_handler())
         .setup(move |app| {
             ipc.mount_events(app);
             let handle = app.handle();
             match server(handle) {
-                Some(server) => open_server(handle, &server)?,
+                Some(server) => open_start(handle, server)?,
                 None => window(handle, WebviewUrl::App("setup.html".into()))?,
             }
             Ok(())

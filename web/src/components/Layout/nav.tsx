@@ -10,6 +10,7 @@ import { AddSongModal } from '../AddSongModal';
 import { commitPercent, sessionProgress, useUploads } from '../AddSongModal/uploadMusic';
 import { useAuth } from '../../utils/useAuth';
 import { User } from '../../types/User';
+import { OFFLINE } from '../../inApp';
 
 export const MOBILE_WIDTH = 600;
 
@@ -47,7 +48,12 @@ const NAV: NavItem[] = [
 
 /** Only admins get around the library, others just have home and their stats */
 export const navItems = (user: User | undefined): NavItem[] =>
-	!user || user.admin ? NAV : NAV.filter((item) => item.path === '/' || item.path === '/stats');
+	// Offline is browsing what's downloaded
+	OFFLINE
+		? NAV.filter((item) => ['/', '/albums', '/artists'].includes(item.path))
+		: !user || user.admin
+			? NAV
+			: NAV.filter((item) => item.path === '/' || item.path === '/stats');
 
 /** Albums/1 is under albums, tags and playlists are under home */
 export const isActive = (item: NavItem, pathname: string) =>
