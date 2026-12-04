@@ -1,4 +1,4 @@
-use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
+use std::{io::IsTerminal, net::SocketAddr, sync::Arc, time::Duration};
 
 use api::api_router;
 use axum::{Router, extract};
@@ -7,7 +7,7 @@ use config::Config;
 use db::{StorageBackend, User};
 pub use error::ApiError;
 use http::{HeaderValue, Method, header::SET_COOKIE};
-use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use static_files::handle_static;
 use tokio::{net::TcpListener, signal};
 use tower_http::{
@@ -30,6 +30,9 @@ mod radio;
 mod settings;
 mod static_files;
 mod yt_dlp;
+
+#[global_allocator]
+static GLOCAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() -> color_eyre::Result<()> {
     let config = Config::from_json(&std::fs::read_to_string("./my-music-config.json")?)?;
@@ -78,7 +81,16 @@ async fn server(config: Config) -> color_eyre::Result<()> {
 
     let sqlite_options = SqliteConnectOptions::new()
         .filename(config.data_dir.join("db"))
-        .create_if_missing(true);
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal) // readers don't block the writer
+        .synchronous(SqliteSynchronous::Normal) // safe with WAL, far fewer fsyncs
+        .busy_timeout(Duration::from_secs(5)) // wait instead of failing with SQLITE_BUSY
+        .foreign_keys(true)
+        .statement_cache_capacity(512)
+        .pragma("cache_size", "-64000") // ~64 MB page cache
+        .pragma("temp_store", "memory")
+        .pragma("mmap_size", "268435456") // 256 MB memory-mapped I/O
+        .optimize_on_close(true, None); // runs PRAGMA optimize
     let sqlite = sqlx::SqlitePool::connect_with(sqlite_options).await?;
     sqlx::migrate!().run(&sqlite).await?;
     StorageBackend::try_insert_new("init", &config.init_storage_backend, &sqlite).await?;
