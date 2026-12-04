@@ -86,6 +86,8 @@ pub struct UploadSession {
     files: Vec<UploadFile>,
     /// Why the last try at adding it failed
     commit_error: Option<String>,
+    /// While it's being added. Gone from the list once it's in the library
+    adding: Option<CommitProgress>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -340,10 +342,6 @@ pub async fn list(
         .map_err(sql("upload_sessions"))?;
     let mut sessions = Vec::with_capacity(ids.len());
     for id in ids {
-        // Being added right now. A failed one is left to try again
-        if committing(id).is_some_and(|c| c.running()) {
-            continue;
-        }
         match load_session(id, &state.sqlite).await {
             Ok(session) => sessions.push(session),
             Err(ApiError::NotFound) => {}
@@ -445,40 +443,25 @@ pub async fn delete(
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
-    if committing(session_id).is_some_and(|c| c.running()) {
-        return Err(ApiError::BadRequest("it's being committed".into()));
+    if committing(session_id).is_some() {
+        return Err(ApiError::BadRequest("it's being added".into()));
     }
     delete_session(&state.config, session_id, &state.sqlite).await
 }
 
 /// Stores this many files at once, storage is the slow part on S3
 const COMMIT_CONCURRENCY: usize = 8;
-/// Finished commits stay readable this long
-const COMMIT_RESULT_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../web/src/types/CommitProgress.ts")]
 #[serde(rename_all = "camelCase")]
 pub struct CommitProgress {
+    /// The album, else the song, else how many
+    title: String,
     files_done: i64,
     files_total: i64,
     bytes_done: i64,
     bytes_total: i64,
-    /// Set once it worked
-    track_ids: Option<Vec<i64>>,
-    /// Set once it failed
-    error: Option<String>,
-}
-
-/// A commit for the uploads list, running or finished lately
-#[derive(Debug, Serialize, ts_rs::TS)]
-#[ts(export, export_to = "../web/src/types/CommitStatus.ts")]
-#[serde(rename_all = "camelCase")]
-pub struct CommitStatus {
-    session_id: i64,
-    /// The album, else the song, else how many
-    title: String,
-    progress: CommitProgress,
 }
 
 /// A commit running in the background
@@ -489,27 +472,21 @@ struct Committing {
     /// Counted as storage accepts each part
     bytes_done: Arc<AtomicI64>,
     bytes_total: i64,
-    result: StdMutex<Option<Result<Vec<i64>, String>>>,
 }
 
 impl Committing {
     fn progress(&self) -> CommitProgress {
-        let result = self.result.lock().unwrap();
         CommitProgress {
+            title: self.title.clone(),
             files_done: self.files_done.load(Ordering::Relaxed),
             files_total: self.files_total,
             bytes_done: self.bytes_done.load(Ordering::Relaxed),
             bytes_total: self.bytes_total,
-            track_ids: result.as_ref().and_then(|r| r.as_ref().ok().cloned()),
-            error: result.as_ref().and_then(|r| r.as_ref().err().cloned()),
         }
-    }
-
-    fn running(&self) -> bool {
-        self.result.lock().unwrap().is_none()
     }
 }
 
+/// Only while running: done ones are out of the list, failed ones have `commit_error`
 static COMMITS: LazyLock<StdMutex<FxHashMap<i64, Arc<Committing>>>> =
     LazyLock::new(Default::default);
 
@@ -526,19 +503,19 @@ struct Checked {
 }
 
 /// Checks everything, then stores and creates tracks in the background.
-/// Poll `commit_progress` for how it's going
+/// The session shows how it's going until it's gone, or has a `commit_error`
 pub async fn commit(
     extract::State(state): extract::State<State>,
     extract::Path(session_id): extract::Path<i64>,
     cookies: CookieJar,
     Json(commit): Json<CommitUpload>,
-) -> Result<Json<CommitProgress>, ApiError> {
+) -> Result<Json<UploadSession>, ApiError> {
     authenticate_admin(&state, &cookies).await?;
     let backend = StorageBackend::get_by_name(DEFAULT_BACKEND, &state.sqlite)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if committing(session_id).is_some_and(|c| c.running()) {
-        return Err(ApiError::BadRequest("already committing".into()));
+    if committing(session_id).is_some() {
+        return Err(ApiError::BadRequest("it's already being added".into()));
     }
 
     // Check everything before storing anything
@@ -591,7 +568,6 @@ pub async fn commit(
         files_total: checked.len() as i64,
         bytes_done: Default::default(),
         bytes_total,
-        result: StdMutex::new(None),
     });
     COMMITS
         .lock()
@@ -599,7 +575,7 @@ pub async fn commit(
         .insert(session_id, Arc::clone(&progress));
     set_commit_error(session_id, None, &state.sqlite).await;
 
-    let initial = progress.progress();
+    let session = load_session(session_id, &state.sqlite).await?;
     tokio::spawn(async move {
         tracing::info!(
             "commit {session_id}: storing {} files, {} MB",
@@ -614,22 +590,13 @@ pub async fn commit(
         if let Err(err) = &res {
             tracing::error!("commit of upload {session_id} failed: {err:?}");
         }
-        let res = res.map_err(|err| err.describe());
-        if let Err(err) = &res {
-            set_commit_error(session_id, Some(err), &state.sqlite).await;
+        // The error first, so it's never neither running nor failed
+        if let Err(err) = res {
+            set_commit_error(session_id, Some(&err.describe()), &state.sqlite).await;
         }
-        *progress.result.lock().unwrap() = Some(res);
-
-        tokio::time::sleep(COMMIT_RESULT_TTL).await;
-        let mut commits = COMMITS.lock().unwrap();
-        if commits
-            .get(&session_id)
-            .is_some_and(|c| Arc::ptr_eq(c, &progress))
-        {
-            commits.remove(&session_id);
-        }
+        COMMITS.lock().unwrap().remove(&session_id);
     });
-    Ok(Json(initial))
+    Ok(Json(session))
 }
 
 async fn set_commit_error(session_id: i64, error: Option<&str>, pool: &Pool<Sqlite>) {
@@ -643,37 +610,6 @@ async fn set_commit_error(session_id: i64, error: Option<&str>, pool: &Pool<Sqli
     if let Err(err) = res {
         tracing::error!("error saving commit error for upload {session_id}: {err:?}");
     }
-}
-
-/// Commits running or finished lately, newest first
-pub async fn list_commits(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-) -> Result<Json<Vec<CommitStatus>>, ApiError> {
-    authenticate_admin(&state, &cookies).await?;
-    let mut commits: Vec<_> = COMMITS
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(&session_id, c)| CommitStatus {
-            session_id,
-            title: c.title.clone(),
-            progress: c.progress(),
-        })
-        .collect();
-    commits.sort_by_key(|c| std::cmp::Reverse(c.session_id));
-    Ok(Json(commits))
-}
-
-pub async fn commit_progress(
-    extract::State(state): extract::State<State>,
-    extract::Path(session_id): extract::Path<i64>,
-    cookies: CookieJar,
-) -> Result<Json<CommitProgress>, ApiError> {
-    authenticate_admin(&state, &cookies).await?;
-    committing(session_id)
-        .map(|c| Json(c.progress()))
-        .ok_or(ApiError::NotFound)
 }
 
 /// Stores files concurrently, then creates tracks in one transaction and drops the session
@@ -1588,6 +1524,7 @@ async fn load_session(session_id: i64, pool: &Pool<Sqlite>) -> Result<UploadSess
         id: session_id,
         files,
         commit_error,
+        adding: committing(session_id).map(|c| c.progress()),
     })
 }
 

@@ -30,17 +30,15 @@ import {
 	commitText,
 	commitUpload,
 	discardUpload,
-	isCommitting,
-	leftAdding,
 	handleUpload,
 	progressText,
 	sessionProgress,
 	splitNames,
 	uploadTitle,
-	useCommits,
 	useUploads,
 	waitForDownloads,
 	watching,
+	followed,
 	UploadProgress,
 } from './uploadMusic';
 import { CommitProgress } from '../../types/CommitProgress';
@@ -126,10 +124,8 @@ const statusText = (file: UploadFile, sent?: number) => {
 export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 	const { user } = useAuth({ admin: true });
 	const { data: uploads, mutate: refreshUploads } = useUploads(!!user?.admin);
-	const { data: commits } = useCommits(!!user?.admin);
 	/** Closed, so a commit finishing doesn't close other dialogs */
 	const open = useRef(true);
-	const committing = useRef(false);
 	useEffect(() => {
 		open.current = true;
 		return () => {
@@ -157,6 +153,8 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 	const [error, setError] = useState('');
 	const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
 	const [commitProgress, setCommitProgress] = useState<CommitProgress | null>(null);
+	/** While adding, so closing hands it to the notifications */
+	const adding = useRef<CommitProgress | null>(null);
 	const resumed = useRef(false);
 	/** Discarded while it was downloading, so the wait ending isn't an error */
 	const discarded = useRef<number | null>(null);
@@ -168,9 +166,8 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		watching.add(sessionId);
 		return () => {
 			watching.delete(sessionId);
-			if (committing.current) leftAdding.add(sessionId);
+			if (adding.current) followed.set(sessionId, adding.current);
 			refreshUploads();
-			mutate('/uploads/commits');
 		};
 	}, [sessionId]);
 
@@ -279,7 +276,6 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		}
 		setError('');
 		setLoading(true);
-		committing.current = true;
 		try {
 			const tagIds = await resolveTags(
 				included.flatMap((d) => groupTags[d.group] ?? []),
@@ -303,7 +299,10 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 					const album = drafts.find((d) => d.group === group)?.album.trim();
 					return fileId != null && album ? [{ album, fileId }] : [];
 				}),
-				setCommitProgress,
+				(progress) => {
+					adding.current = progress;
+					setCommitProgress(progress);
+				},
 			);
 			mutate('/library');
 			mutate('/assets');
@@ -312,7 +311,7 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 			console.error(e);
 			setError(e instanceof Error ? e.message : String(e));
 		} finally {
-			committing.current = false;
+			adding.current = null;
 			setLoading(false);
 			setCommitProgress(null);
 		}
@@ -336,7 +335,8 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 	const editGroup = (group: string, change: Partial<Draft>) =>
 		setDrafts((prev) => prev.map((d) => (d.group === group ? { ...d, ...change } : d)));
 
-	const adding = commits?.filter((c) => isCommitting(c.progress)) ?? [];
+	const beingAdded = uploads?.filter((u) => u.adding) ?? [];
+	const waiting = uploads?.filter((u) => !u.adding) ?? [];
 	const groups = [...new Set(drafts.map((d) => d.group))];
 	const images = session?.files.filter((f) => f.status === 'ready' && f.isImage) ?? [];
 	const skipped = session?.files.filter((f) => f.status === 'duplicate' || f.status === 'error') ?? [];
@@ -345,21 +345,21 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		<Stepper active={active} onStepClick={() => { }}>
 			<Stepper.Step label='Upload Files'>
 				<Stack align='center'>
-					{!session && !!(uploads?.length || adding.length) && (
+					{!session && !!uploads?.length && (
 						<Stack gap='xs' w='100%'>
 							<Text fw={600}>Unfinished uploads</Text>
-							{adding.map(({ sessionId, title, progress }) => (
-								<Stack key={sessionId} gap={4}>
+							{beingAdded.map(({ id, adding }) => (
+								<Stack key={id} gap={4}>
 									<Text size='sm' truncate>
-										{title}
+										{adding!.title}
 									</Text>
 									<Text size='xs' c='dimmed'>
-										{commitText(progress)}
+										{commitText(adding!)}
 									</Text>
-									<Progress size='sm' value={commitPercent(progress)} />
+									<Progress size='sm' value={commitPercent(adding!)} />
 								</Stack>
 							))}
-							{uploads?.map((upload) => {
+							{waiting.map((upload) => {
 								const progress = sessionProgress(upload);
 								return (
 									<Group key={upload.id} wrap='nowrap'>

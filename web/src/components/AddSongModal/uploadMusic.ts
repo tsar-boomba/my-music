@@ -7,7 +7,6 @@ import { UploadFile } from '../../types/UploadFile';
 import { CommitTrack } from '../../types/CommitTrack';
 import { AlbumCoverChoice } from '../../types/AlbumCoverChoice';
 import { CommitProgress } from '../../types/CommitProgress';
-import { CommitStatus } from '../../types/CommitStatus';
 
 const PARALLEL_UPLOADS = 4;
 const COMMIT_POLL_MS = 500;
@@ -146,24 +145,18 @@ export const waitForDownloads = async (
 	return session;
 };
 
-/** Uploads on the server not added yet, polled while any are downloading */
+/** Uploads on the server not in the library yet, polled while any are
+ * downloading or being added. Added ones leave the list */
 export const useUploads = (enabled: boolean) =>
 	useSWR<UploadSession[]>(enabled ? '/uploads' : null, apiFetcher, {
-		refreshInterval: (sessions) => (sessions?.some((s) => s.files.some(isBusy)) ? 1500 : 0),
-	});
-
-export const isCommitting = (progress: CommitProgress) => !progress.trackIds && !progress.error;
-
-/** Uploads being added, and ones finished lately. Polled while any are running */
-export const useCommits = (enabled: boolean) =>
-	useSWR<CommitStatus[]>(enabled ? '/uploads/commits' : null, apiFetcher, {
-		refreshInterval: (commits) => (commits?.some((c) => isCommitting(c.progress)) ? 1500 : 0),
+		refreshInterval: (sessions) => (sessions?.some((s) => s.adding || s.files.some(isBusy)) ? 1500 : 0),
 	});
 
 /** Uploads the open Add Songs dialog is showing, so they don't also notify */
 export const watching = new Set<number>();
-/** Closed while being added, so finishing notifies */
-export const leftAdding = new Set<number>();
+/** Being added with no dialog showing it, with the last progress seen. Notified
+ * about once it's gone from the list, which means it's in the library */
+export const followed = new Map<number, CommitProgress>();
 
 const formatBytes = (bytes: number) =>
 	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
@@ -205,22 +198,24 @@ export const uploadTitle = (session: UploadSession) => {
 	return rest.length ? `${first.name} and ${rest.length} more` : first.name;
 };
 
-/** Commit runs on the server, this polls it until it's done */
+/** Adding runs on the server, this polls the upload until it's gone, which
+ * means it's in the library */
 export const commitUpload = async (
 	sessionId: number,
 	tracks: CommitTrack[],
 	albumCovers: AlbumCoverChoice[],
 	onProgress: (progress: CommitProgress) => void = () => {},
-): Promise<number[]> => {
-	let progress = await apiSend<CommitProgress>(`/uploads/${sessionId}/commit`, 'POST', { tracks, albumCovers });
-	onProgress(progress);
-	while (!progress.trackIds && !progress.error) {
+): Promise<void> => {
+	let session = await apiSend<UploadSession>(`/uploads/${sessionId}/commit`, 'POST', { tracks, albumCovers });
+	while (session.adding) {
+		onProgress(session.adding);
 		await new Promise((resolve) => setTimeout(resolve, COMMIT_POLL_MS));
-		progress = await apiSend<CommitProgress>(`/uploads/${sessionId}/commit`, 'GET');
-		onProgress(progress);
+		const res = await fetch(apiUrl(`/uploads/${sessionId}`), { credentials: 'include' });
+		if (res.status === 404) return;
+		if (!res.ok) throw new Error((await res.text()) || `Bad response ${res.status}`);
+		session = await res.json();
 	}
-	if (progress.error) throw new Error(progress.error);
-	return progress.trackIds!;
+	throw new Error(session.commitError ?? 'stopped, try again');
 };
 
 export const discardUpload = (sessionId: number) => apiSend(`/uploads/${sessionId}`, 'DELETE');

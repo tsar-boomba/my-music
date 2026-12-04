@@ -55,12 +55,8 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/check-auth", get(auth::check_auth))
         .route("/library", get(crud::get_library))
         .route("/uploads", get(uploads::list).post(uploads::create))
-        .route("/uploads/commits", get(uploads::list_commits))
         .route("/uploads/{id}", get(uploads::get).delete(uploads::delete))
-        .route(
-            "/uploads/{id}/commit",
-            post(uploads::commit).get(uploads::commit_progress),
-        )
+        .route("/uploads/{id}/commit", post(uploads::commit))
         .route(
             "/uploads/{id}/files/{file_id}",
             // Streamed to disk, no need for a limit
