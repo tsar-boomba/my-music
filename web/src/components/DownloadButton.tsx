@@ -2,7 +2,8 @@ import { Button, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { useState } from 'react';
 import { TbCircleCheck, TbDownload } from 'react-icons/tb';
-import { Pin, isPinned, setPinned, useDownloads } from '../utils/downloads';
+import { Pin, downloadSize, formatSize, isPinned, setPinned, useDownloads } from '../utils/downloads';
+import { useLibrary } from '../utils/maps';
 
 /** Asks before deleting what's downloaded, it takes a while to get back */
 export const confirmRemoveDownload = (name: string, remove: () => Promise<void>) =>
@@ -23,6 +24,7 @@ export const confirmRemoveDownload = (name: string, remove: () => Promise<void>)
 /** Keeps an album or playlist on the device. Only in the app */
 export const DownloadButton = ({ pin, name, trackIds }: { pin: Pin; name: string; trackIds: number[] }) => {
 	const { status, ids } = useDownloads();
+	const { library } = useLibrary();
 	const [busy, setBusy] = useState(false);
 	if (!status || !trackIds.length) return null;
 
@@ -31,7 +33,14 @@ export const DownloadButton = ({ pin, name, trackIds }: { pin: Pin; name: string
 	const have = new Set(trackIds.filter((id) => ids.has(id))).size;
 	const total = new Set(trackIds).size;
 	const on = pinned || wholeLibrary;
-	const label = !on ? 'Download' : have < total ? `Downloading ${have} / ${total}` : 'Downloaded';
+	// What it'd take, before downloading
+	const tracks = trackIds.flatMap((id) => library?.tracks.get(id) ?? []);
+	const size = downloadSize(tracks, status.originals, ids);
+	const label = !on
+		? `Download${size ? ` · ${formatSize(size)}` : ''}`
+		: have < total
+			? `Downloading ${have} / ${total}`
+			: 'Downloaded';
 
 	const set = async (on: boolean) => {
 		setBusy(true);

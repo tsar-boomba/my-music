@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { IN_APP, NATIVE_API } from '../inApp';
 import type { DownloadStatus, Pin } from '../player/bindings';
+import { LibraryTrack } from '../types/LibraryTrack';
 
 export type { Pin } from '../player/bindings';
 
@@ -69,4 +70,17 @@ export const syncDownloads = async () => {
 };
 
 export const formatSize = (bytes: number) =>
-	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
+	// A tiny one isn't nothing
+	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${bytes > 0 ? Math.max(1, Math.round(bytes / 1e6)) : 0} MB`;
+
+/** Opus unless originals are asked for, whichever there is otherwise. As the app picks */
+const downloadedAs = (track: LibraryTrack, originals: boolean) => {
+	const find = (kind: string) => track.renditions.find((r) => r.kind === kind);
+	return originals ? (find('original') ?? find('opus')) : (find('opus') ?? find('original'));
+};
+
+/** Bytes these songs take downloaded, leaving out ones in `skip` */
+export const downloadSize = (tracks: LibraryTrack[], originals: boolean, skip = new Set<number>()) =>
+	[...new Map(tracks.map((t) => [t.id, t])).values()]
+		.filter((t) => !skip.has(t.id))
+		.reduce((sum, t) => sum + (downloadedAs(t, originals)?.size ?? 0), 0);

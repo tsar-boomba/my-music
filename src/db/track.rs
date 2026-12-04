@@ -39,6 +39,8 @@ pub struct Rendition {
     pub sample_rate: Option<i64>,
     /// Lossless only
     pub bit_depth: Option<i64>,
+    /// Bytes, for how much downloading takes
+    pub size: Option<i64>,
 }
 
 pub const ORIGINAL: &str = "original";
@@ -119,7 +121,7 @@ impl Track {
             r#"
             SELECT r.asset_id, r.kind, a.mime_type, a.codec, a.container,
                 COALESCE(r.bitrate_kbps, a.bitrate / 1000) AS bitrate_kbps,
-                a.sample_rate, a.bit_depth
+                a.sample_rate, a.bit_depth, a.size
             FROM renditions r JOIN assets a ON a.id = r.asset_id
             WHERE r.track_id = $1
             "#,

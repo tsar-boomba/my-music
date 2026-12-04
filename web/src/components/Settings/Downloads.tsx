@@ -5,11 +5,11 @@ import { TbX } from 'react-icons/tb';
 import { useLibrary } from '../../utils/maps';
 import { usePlaylists } from '../../utils/playlists';
 import { confirmRemoveDownload } from '../DownloadButton';
-import { Pin, formatSize, isPinned, setOriginals, setPinned, syncDownloads, useDownloads } from '../../utils/downloads';
+import { Pin, downloadSize, formatSize, isPinned, setOriginals, setPinned, syncDownloads, useDownloads } from '../../utils/downloads';
 
 /** What's kept on this device. Only in the app */
 export const Downloads = () => {
-	const { status } = useDownloads();
+	const { status, ids } = useDownloads();
 	const { library } = useLibrary();
 	const { data: playlists } = usePlaylists();
 	const [api, setApi] = useState(0);
@@ -35,6 +35,18 @@ export const Downloads = () => {
 	};
 	const kept = status.pins.filter((p) => p.type !== 'library');
 
+	// Sizes, so it's clear what downloading takes
+	const all = library?.tracksArray ?? [];
+	const tracksOf = (pin: Pin) =>
+		pin.type === 'library'
+			? all
+			: pin.type === 'album'
+				? all.filter((t) => t.albumId === pin.id)
+				: (playlists?.find((p) => p.id === pin.id)?.trackIds ?? []).flatMap((id) => library?.tracks.get(id) ?? []);
+	const keptTracks = status.pins.flatMap(tracksOf);
+	const libraryLeft = downloadSize(all, status.originals, ids);
+	const keptAs = (originals: boolean) => (keptTracks.length ? ` · ${formatSize(downloadSize(keptTracks, originals))}` : '');
+
 	return (
 		<Stack align='center' p='md' maw={500} mx='auto'>
 			<Group gap='xs'>
@@ -50,6 +62,7 @@ export const Downloads = () => {
 			)}
 			<Switch
 				label='Download the whole library'
+				description={!wholeLibrary && libraryLeft ? `About ${formatSize(libraryLeft)} more` : undefined}
 				checked={wholeLibrary}
 				onChange={(e) =>
 					e.currentTarget.checked
@@ -62,12 +75,12 @@ export const Downloads = () => {
 				value={status.originals ? 'original' : 'opus'}
 				onChange={(v) => setOriginals(v === 'original').catch(console.error)}
 				data={[
-					{ value: 'opus', label: 'Opus' },
-					{ value: 'original', label: 'Original' },
+					{ value: 'opus', label: `Opus${keptAs(false)}` },
+					{ value: 'original', label: `Original${keptAs(true)}` },
 				]}
 			/>
 			<Text size='sm' c='dimmed' ta='center'>
-				Opus is much smaller. Originals are lossless when uploaded that way, songs without opus are always
+				Sizes are for what's kept. Opus is much smaller. Originals are lossless when uploaded that way, songs without opus are always
 				downloaded as originals
 			</Text>
 			{!!kept.length && (
@@ -78,7 +91,7 @@ export const Downloads = () => {
 							<Text truncate>
 								{name(pin)}{' '}
 								<Text span size='sm' c='dimmed'>
-									{pin.type}
+									{pin.type} · {formatSize(downloadSize(tracksOf(pin), status.originals))}
 								</Text>
 							</Text>
 							<ActionIcon

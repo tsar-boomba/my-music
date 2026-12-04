@@ -15,4 +15,8 @@ bitrateKbps: number | null, sampleRate: number | null,
 /**
  * Lossless only
  */
-bitDepth: number | null, };
+bitDepth: number | null, 
+/**
+ * Bytes, for how much downloading takes
+ */
+size: number | null, };
