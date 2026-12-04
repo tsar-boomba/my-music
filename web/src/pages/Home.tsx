@@ -1,9 +1,10 @@
-import { Button, Center, Group, Loader, Stack, Text, TextInput, Title, UnstyledButton } from '@mantine/core';
-import { Tag } from '../components/Tag';
+import { Button, Center, Group, Loader, Stack, Text, Title, UnstyledButton } from '@mantine/core';
 import { useState } from 'react';
 import { Link } from 'react-router';
-import { TbPlus, TbSearch } from 'react-icons/tb';
-import { LibraryMaps, artistNames, matches, useLibrary } from '../utils/maps';
+import { TbPlus } from 'react-icons/tb';
+import { LibraryMaps, artistNames, useLibrary } from '../utils/maps';
+import { searchTracks } from '../utils/search';
+import { SearchBar } from '../components/SearchBar';
 import { useAuth } from '../utils/useAuth';
 import { usePlaylists, useRecentPlays } from '../utils/playlists';
 import { usePlayback } from '../components/Playback';
@@ -16,7 +17,7 @@ export const Home = () => {
 	const { library, error } = useLibrary();
 	const { user } = useAuth();
 	const [query, setQuery] = useState('');
-	const [tagIds, setTagIds] = useState<string[]>([]);
+	const [tagIds, setTagIds] = useState<number[]>([]);
 
 	if (error) {
 		return error.toString();
@@ -34,39 +35,19 @@ export const Home = () => {
 	const songs = [...library.tracksArray].sort(
 		(a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id,
 	);
-	const search = query.trim().toLowerCase();
-	const filtering = !!search || !!tagIds.length;
-	const shown = songs.filter(
-		(song) =>
-			(!search || matches(song, search, library)) && tagIds.every((id) => song.tagIds.includes(Number(id))),
-	);
+	const filtering = !!query.trim() || !!tagIds.length;
+	// Best first
+	const shown = searchTracks(songs, library, query, tagIds);
 
 	return (
 		<Stack p='md' gap='lg'>
-			<TextInput
-				variant='filled'
-				size='md'
-				leftSection={<TbSearch />}
-				placeholder='Search songs, artists and albums'
-				value={query}
-				onChange={(e) => setQuery(e.target.value)}
+			<SearchBar
+				query={query}
+				onQuery={setQuery}
+				tagIds={tagIds}
+				onTagIds={setTagIds}
+				tags={library.tagsArray}
 			/>
-			{!!library.tagsArray.length && (
-				<Group gap='xs'>
-					{library.tagsArray.map((tag) => {
-						const id = String(tag.id);
-						const on = tagIds.includes(id);
-						return (
-							<Tag
-								key={tag.id}
-								tag={tag}
-								selected={on}
-								onClick={() => setTagIds(on ? tagIds.filter((t) => t !== id) : [...tagIds, id])}
-							/>
-						);
-					})}
-				</Group>
-			)}
 			{!filtering && <Playlists />}
 			{!filtering && <RecentlyPlayed library={library} />}
 			<Stack gap='xs'>

@@ -1,9 +1,10 @@
-import { Button, Center, Checkbox, Group, Loader, ScrollArea, Stack, Text, TextInput } from '@mantine/core';
+import { Button, Center, Checkbox, Group, Loader, ScrollArea, Stack, Text } from '@mantine/core';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useState } from 'react';
-import { TbSearch } from 'react-icons/tb';
 import { Playlist } from '../../types/Playlist';
-import { matches, useLibrary } from '../../utils/maps';
+import { useLibrary } from '../../utils/maps';
+import { searchTracks } from '../../utils/search';
+import { SearchBar } from '../SearchBar';
 import { addToPlaylist } from '../../utils/playlists';
 
 /** Keeps the list quick on big libraries, search narrows it */
@@ -12,6 +13,7 @@ const MAX_SHOWN = 200;
 const AddSongsModal = ({ playlist }: { playlist: Playlist }) => {
 	const { library } = useLibrary();
 	const [query, setQuery] = useState('');
+	const [tagIds, setTagIds] = useState<number[]>([]);
 	const [picked, setPicked] = useState<number[]>([]);
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState('');
@@ -24,11 +26,14 @@ const AddSongsModal = ({ playlist }: { playlist: Playlist }) => {
 		);
 	}
 
-	const search = query.trim().toLowerCase();
 	const inPlaylist = new Set(playlist.trackIds);
-	const results = library.tracksArray
-		.filter((t) => !search || matches(t, search, library))
-		.sort((a, b) => a.title.localeCompare(b.title));
+	// Best first, by title with nothing typed
+	const results = searchTracks(
+		[...library.tracksArray].sort((a, b) => a.title.localeCompare(b.title)),
+		library,
+		query,
+		tagIds,
+	);
 	const toggle = (id: number) =>
 		setPicked((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
 
@@ -48,12 +53,13 @@ const AddSongsModal = ({ playlist }: { playlist: Playlist }) => {
 
 	return (
 		<Stack gap='xs'>
-			<TextInput
-				data-autofocus
-				leftSection={<TbSearch />}
-				placeholder='Search songs, artists and albums'
-				value={query}
-				onChange={(e) => setQuery(e.target.value)}
+			<SearchBar
+				size='sm'
+				query={query}
+				onQuery={setQuery}
+				tagIds={tagIds}
+				onTagIds={setTagIds}
+				tags={library.tagsArray}
 			/>
 			<ScrollArea.Autosize mah='50vh'>
 				<Stack gap='xs'>

@@ -1,7 +1,10 @@
 import { Anchor, Button, Center, Loader, Stack } from '@mantine/core';
 import { TbPlayerPlayFilled } from 'react-icons/tb';
 import { Link, useParams } from 'react-router';
+import { useState } from 'react';
 import { useLibrary } from '../utils/maps';
+import { searchTracks, tagsOf } from '../utils/search';
+import { SearchBar } from '../components/SearchBar';
 import { AlbumCover } from '../components/Playback/AlbumCover';
 import { TrackList } from '../components/Library/TrackList';
 import { openEditAlbumModal } from '../components/Library/EditAlbumModal';
@@ -14,6 +17,8 @@ export const Album = () => {
 	const { library, error } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
 	const { startSession } = usePlayback();
+	const [query, setQuery] = useState('');
+	const [tagIds, setTagIds] = useState<number[]>([]);
 
 	if (error) {
 		return error.toString();
@@ -76,7 +81,18 @@ export const Album = () => {
 					</Button>
 				)}
 			</PageHeader>
-			<TrackList tracks={tracks} numbered />
+			{tracks.length > 1 && (
+				<SearchBar
+					size='sm'
+					placeholder='Search this album'
+					query={query}
+					onQuery={setQuery}
+					tagIds={tagIds}
+					onTagIds={setTagIds}
+					tags={tagsOf(tracks, library)}
+				/>
+			)}
+			<TrackList tracks={searchTracks(tracks, library, query, tagIds, true)} numbered />
 		</Stack>
 	);
 };

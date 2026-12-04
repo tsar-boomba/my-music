@@ -18,6 +18,8 @@ import { TbDots, TbPencil, TbPlayerPlayFilled, TbPlus, TbTrash } from 'react-ico
 import { PageHeader } from '../components/Library/PageHeader';
 import { openAddSongs } from '../components/Playlists/AddSongsModal';
 import { useLibrary } from '../utils/maps';
+import { searchTracks, tagsOf } from '../utils/search';
+import { SearchBar } from '../components/SearchBar';
 import { deletePlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
 import { ListActions, TrackList } from '../components/Library/TrackList';
 import { usePlayback } from '../components/Playback';
@@ -29,6 +31,8 @@ export const Playlist = () => {
 	const { startSession } = usePlayback();
 	const navigate = useNavigate();
 	const [renaming, setRenaming] = useState<string | null>(null);
+	const [query, setQuery] = useState('');
+	const [tagIds, setTagIds] = useState<number[]>([]);
 
 	if (error || playlistsError) {
 		return (error ?? playlistsError).toString();
@@ -158,7 +162,23 @@ export const Playlist = () => {
 					)}
 				</Group>
 			)}
-			<TrackList tracks={tracks} actions={actions} />
+			{tracks.length > 1 && (
+				<SearchBar
+					size='sm'
+					placeholder='Search this playlist'
+					query={query}
+					onQuery={setQuery}
+					tagIds={tagIds}
+					onTagIds={setTagIds}
+					tags={tagsOf(tracks, library)}
+				/>
+			)}
+			{/* Moving and removing go by place in the whole list */}
+			{query.trim() || tagIds.length ? (
+				<TrackList tracks={searchTracks(tracks, library, query, tagIds, true)} />
+			) : (
+				<TrackList tracks={tracks} actions={actions} />
+			)}
 		</Stack>
 	);
 };

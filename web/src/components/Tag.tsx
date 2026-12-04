@@ -18,14 +18,11 @@ export const Tag = ({
 	size,
 	onRemove,
 	onClick,
-	selected,
 }: {
 	tag: TagLike;
 	size?: MantineSize;
 	onRemove?: () => void;
 	onClick?: () => void;
-	/** Ringed, e.g. a filter that's on */
-	selected?: boolean;
 }) => {
 	return (
 		<Pill
@@ -41,8 +38,6 @@ export const Tag = ({
 				textTransform: 'uppercase',
 				border: tag.borderColor ? `1px solid ${tag.borderColor}` : '1px solid var(--mantine-color-gray-8)',
 				cursor: onClick ? 'pointer' : undefined,
-				outline: selected ? '2px solid var(--mantine-primary-color-filled)' : undefined,
-				outlineOffset: 2,
 			}}
 			withRemoveButton={!!onRemove}
 			onRemove={onRemove}
