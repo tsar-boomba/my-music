@@ -184,8 +184,17 @@ const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: b
 	);
 };
 
-const SourceMenu = ({ track, rendition }: { track: LibraryTrack; rendition: Rendition }) => (
-	<Menu position='top'>
+const SourceMenu = ({
+	track,
+	rendition,
+	below,
+}: {
+	track: LibraryTrack;
+	rendition: Rendition;
+	/** At the top of the screen, opening up would go under the status bar */
+	below?: boolean;
+}) => (
+	<Menu position={below ? 'bottom-end' : 'top'}>
 		<Menu.Target>
 			<Badge component='button' variant='light' className={classes.source}>
 				{rendition.codec ?? fileTypeFromMime(rendition.mimeType)}
@@ -320,7 +329,7 @@ const NowPlaying = ({ track, album, artist, snapshot, rendition, close }: Shown 
 				<TbChevronDown size={28} />
 			</ActionIcon>
 			<Group gap='xs'>
-				{rendition && <SourceMenu track={track} rendition={rendition} />}
+				{rendition && <SourceMenu track={track} rendition={rendition} below />}
 				<QueueButton size={24} />
 			</Group>
 		</Group>
