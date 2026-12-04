@@ -48,7 +48,14 @@ pub async fn status(
 
     let counts = sqlx::query_as!(
         JobCount,
-        r#"SELECT kind, status, COUNT(*) AS "count!: i64" FROM jobs GROUP BY kind, status ORDER BY kind, status"#
+        // Waiting for a time, like deletes a week out, aren't stuck
+        r#"
+        SELECT kind,
+            CASE WHEN status = 'pending' AND error IS NULL AND run_after > CURRENT_TIMESTAMP
+                THEN 'scheduled' ELSE status END AS "status!: String",
+            COUNT(*) AS "count!: i64"
+        FROM jobs GROUP BY 1, 2 ORDER BY 1, 2
+        "#
     )
     .fetch_all(&state.sqlite)
     .await
