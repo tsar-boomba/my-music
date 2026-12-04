@@ -207,8 +207,11 @@ impl Downloads {
     /// The library as last synced, cut down to what's on the device
     pub fn library(&self) -> Option<Value> {
         let library = read_json(&self.dir.join("library.json"))?;
-        let keep: HashSet<i64> = self.tracks().into_iter().collect();
-        Some(cut_library(library, &keep))
+        let kinds: HashMap<i64, SourceKind> = {
+            let index = self.index.lock().unwrap();
+            index.tracks.iter().map(|(id, t)| (*id, t.kind)).collect()
+        };
+        Some(only_downloaded(library, &kinds))
     }
 
     /// Who was logged in at the last sync
@@ -232,10 +235,7 @@ impl Downloads {
     }
 
     fn track_path(&self, track_id: i64, kind: SourceKind) -> PathBuf {
-        let kind = match kind {
-            SourceKind::Original => "original",
-            SourceKind::Opus => "opus",
-        };
+        let kind = kind_name(kind);
         self.dir.join("tracks").join(format!("{track_id}-{kind}"))
     }
 
@@ -436,10 +436,7 @@ impl Downloads {
     }
 
     async fn download_track(&self, id: i64, want: &Want) -> Result<u64, String> {
-        let prefer = match want.kind {
-            SourceKind::Original => "original",
-            SourceKind::Opus => "opus",
-        };
+        let prefer = kind_name(want.kind);
         let path = format!("/api/tracks/{id}/stream?prefer={prefer}");
         self.download(&path, &self.track_path(id, want.kind)).await
     }
@@ -555,6 +552,25 @@ fn resolve(
         covers.extend(album.and_then(|a| a["coverAssetId"].as_i64()));
     }
     (wanted, covers)
+}
+
+fn kind_name(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Original => "original",
+        SourceKind::Opus => "opus",
+    }
+}
+
+/// The songs on the device, each with only the version that's there
+fn only_downloaded(library: Value, kinds: &HashMap<i64, SourceKind>) -> Value {
+    let mut library = cut_library(library, &kinds.keys().copied().collect());
+    for track in library["tracks"].as_array_mut().into_iter().flatten() {
+        let kind = track["id"].as_i64().and_then(|id| kinds.get(&id)).copied();
+        if let (Some(kind), Some(renditions)) = (kind, track["renditions"].as_array_mut()) {
+            renditions.retain(|r| r["kind"] == kind_name(kind));
+        }
+    }
+    library
 }
 
 /// The library with only `keep`'s tracks, and the albums and artists they need
@@ -673,7 +689,7 @@ mod tests {
 
     #[test]
     fn cut_keeps_what_tracks_need() {
-        let cut = cut_library(library(), &HashSet::from([1]));
+        let cut = only_downloaded(library(), &HashMap::from([(1, SourceKind::Opus)]));
         let ids = |key: &str| {
             array(&cut[key])
                 .map(|v| v["id"].as_i64().unwrap())
@@ -683,5 +699,10 @@ mod tests {
         assert_eq!(ids("albums"), [10]);
         assert_eq!(ids("artists"), [100, 102]);
         assert_eq!(ids("tags"), [1]);
+        // The original isn't on the device
+        assert_eq!(
+            cut["tracks"][0]["renditions"],
+            json!([{ "kind": "opus", "assetId": 6 }])
+        );
     }
 }
