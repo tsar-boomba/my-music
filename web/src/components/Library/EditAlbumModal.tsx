@@ -29,7 +29,24 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState('');
 	const [confirming, setConfirming] = useState(false);
+	const [cover, setCover] = useState('');
 	const navigate = useNavigate();
+
+	const findCover = async () => {
+		setSaving(true);
+		setError('');
+		setCover('');
+		try {
+			const found = await apiSend<boolean>(`/albums/${album.id}/find-cover`, 'POST');
+			setCover(found ? 'Found the cover in its songs.' : 'None of its songs have art.');
+			if (found) await mutate();
+		} catch (e) {
+			console.error(e);
+			setError(String(e));
+		} finally {
+			setSaving(false);
+		}
+	};
 
 	const save = async () => {
 		setSaving(true);
@@ -96,6 +113,12 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				value={tags}
 				onChange={setTags}
 			/>
+			<Group gap='xs'>
+				<Button variant='light' color='gray' size='xs' loading={saving} onClick={findCover}>
+					Find Cover
+				</Button>
+				{cover && <Text size='sm'>{cover}</Text>}
+			</Group>
 			{error && <Text c='red'>{error}</Text>}
 			{confirming && <Text size='sm'>Its songs stay in the library without an album.</Text>}
 			<Group justify='center'>

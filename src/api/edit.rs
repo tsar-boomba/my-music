@@ -6,8 +6,8 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     ApiError,
-    db::{self, Album, Artist, Conn, Tag, Track},
-    jobs::Job,
+    db::{self, Album, Artist, Asset, Conn, StorageBackend, Tag, Track},
+    jobs::{Job, media},
 };
 
 use super::{State, auth::authenticate_admin};
@@ -337,6 +337,95 @@ pub async fn delete_album(
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
     Ok(())
+}
+
+/// Takes the album's cover from its songs again, the first embedded art in
+/// track order, whatever it's marked as. False when none of them have any
+pub async fn find_album_cover(
+    extract::State(state): extract::State<State>,
+    extract::Path(album_id): extract::Path<i64>,
+    cookies: CookieJar,
+) -> Result<Json<bool>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let Some(album) = Album::get_by_id(album_id, &state.sqlite).await? else {
+        return Err(ApiError::NotFound);
+    };
+    let track_ids = sqlx::query_scalar!(
+        "SELECT id FROM tracks WHERE album_id = $1 ORDER BY disc_no, track_no, id",
+        album_id
+    )
+    .fetch_all(&state.sqlite)
+    .await
+    .map_err(select("tracks"))?;
+
+    let dir = state.config.work_dir();
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(format!("album-cover-{album_id}"));
+    let mut found = None;
+    for &track_id in &track_ids {
+        let Some(original) = Track::original_asset(track_id, &state.sqlite).await? else {
+            continue;
+        };
+        let art = async {
+            let data = original
+                .operator(&state.sqlite)
+                .await?
+                .read(&original.path)
+                .await?;
+            tokio::fs::write(&path, data.to_bytes()).await?;
+            media::extract_cover(&path)
+                .await
+                .map_err(|e| ApiError::BadRequest(format!("reading the art: {e}")))
+        }
+        .await;
+        tokio::fs::remove_file(&path).await.ok();
+        match art {
+            Ok(Some(data)) => {
+                found = Some((original, data));
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!("no art from track {track_id}: {}", err.describe()),
+        }
+    }
+    let Some((original, data)) = found else {
+        return Ok(Json(false));
+    };
+
+    let Some(backend) =
+        StorageBackend::get_by_name(&original.storage_backend_name, &state.sqlite).await?
+    else {
+        return Err(ApiError::BadRequest(format!(
+            "no storage named {}",
+            original.storage_backend_name
+        )));
+    };
+    let cover = Asset::find_or_store_cover(&backend, data.into(), &state.sqlite).await?;
+    if album.cover_asset_id == Some(cover.id) {
+        return Ok(Json(true));
+    }
+
+    let mut tx = db::begin_write(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Transaction("albums", e))?;
+    Album::set_cover(album_id, cover.id, &mut *tx).await?;
+    // Songs with this art show the album's now
+    sqlx::query!(
+        "UPDATE tracks SET cover_asset_id = NULL WHERE album_id = $1 AND cover_asset_id = $2",
+        album_id,
+        cover.id
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(update("tracks"))?;
+    if let Some(old) = album.cover_asset_id {
+        forget_unused_cover(old, &mut tx).await?;
+    }
+    write_tags_for(&track_ids, &mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|e| db::Error::Transaction("albums", e))?;
+    Ok(Json(true))
 }
 
 /// Deletes a cover and its sizes once nothing shows it

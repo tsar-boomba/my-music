@@ -79,6 +79,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
             "/albums/{id}",
             patch(edit::patch_album).delete(edit::delete_album),
         )
+        .route("/albums/{id}/find-cover", post(edit::find_album_cover))
         .route(
             "/albums/populate-covers",
             get(audio::try_populate_album_covers),
