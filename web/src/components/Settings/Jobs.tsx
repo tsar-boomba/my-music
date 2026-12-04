@@ -6,7 +6,7 @@ import { apiFetcher, apiSend } from '../../api';
 import { JobsStatus } from '../../types/JobsStatus';
 import { JobProblem } from '../../types/JobProblem';
 
-const KINDS: Record<string, string> = {
+export const KINDS: Record<string, string> = {
 	probe: 'Reading song details',
 	transcode: 'Making the Opus copy',
 	lean_copy: 'Making the lean copy',

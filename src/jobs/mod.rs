@@ -1,4 +1,4 @@
-//! Persistent job queue in SQLite, worked by two lanes: transcodes and everything else
+//! Persistent job queue in SQLite, each kind of job with its own limit of how many run at once
 
 mod cover;
 pub mod file_tags;
@@ -10,14 +10,12 @@ pub mod media;
 
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
 use color_eyre::eyre::Result;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, Pool, Sqlite};
 use tokio::sync::Notify;
@@ -30,8 +28,19 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 /// Old files outlive presigned urls handed out for them
 const BLOB_GRACE: &str = "+7 days";
 
-static GENERAL_READY: Notify = Notify::const_new();
-static TRANSCODE_READY: Notify = Notify::const_new();
+static READY: Notify = Notify::const_new();
+
+/// Every kind, as the jobs table names them
+const KINDS: [&str; 8] = [
+    "probe",
+    "transcode",
+    "lean_copy",
+    "write_tags",
+    "cover_variants",
+    "track_cover",
+    "migrate_copy",
+    "delete_blob",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -85,10 +94,6 @@ impl Job {
         }
     }
 
-    fn is_transcode(&self) -> bool {
-        matches!(self, Job::Transcode { .. })
-    }
-
     /// Queues the job unless an identical one is already pending
     pub async fn enqueue(
         &self,
@@ -117,11 +122,7 @@ impl Job {
         .await
         .map_err(|e| db::Error::Insert("jobs", e))?;
 
-        if self.is_transcode() {
-            TRANSCODE_READY.notify_one();
-        } else {
-            GENERAL_READY.notify_one();
-        }
+        READY.notify_one();
         Ok(())
     }
 }
@@ -166,8 +167,7 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
     forget_unstored(&ctx).await?;
     backfill(&ctx).await?;
 
-    tokio::spawn(run_lane(ctx.clone(), false));
-    tokio::spawn(run_lane(ctx.clone(), true));
+    tokio::spawn(run_jobs(ctx.clone()));
     let prune_ctx = ctx.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(60));
@@ -376,48 +376,48 @@ pub async fn retry(pool: &Pool<Sqlite>, id: Option<i64>) -> Result<(), db::Error
     .execute(pool)
     .await
     .map_err(|e| db::Error::Update("jobs", e))?;
-    GENERAL_READY.notify_one();
-    TRANSCODE_READY.notify_one();
+    READY.notify_one();
     Ok(())
 }
 
-async fn run_lane(ctx: Ctx, transcode: bool) {
-    let ready = if transcode {
-        &TRANSCODE_READY
-    } else {
-        &GENERAL_READY
-    };
-    let running = Arc::new(AtomicUsize::new(0));
+async fn run_jobs(ctx: Ctx) {
+    let running = Arc::new(StdMutex::new(FxHashMap::<&'static str, usize>::default()));
     let finished = Arc::new(Notify::new());
 
     loop {
-        // Checked every time so a new transcode limit applies right away
-        let limit = if transcode {
-            crate::settings::get().transcode.max_concurrent
-        } else {
-            crate::settings::get().jobs_at_once
+        // Checked every time so new limits apply right away
+        let limits = crate::settings::get().jobs.clone();
+        let free: Vec<&str> = {
+            let running = running.lock().unwrap();
+            KINDS
+                .into_iter()
+                .filter(|kind| running.get(kind).copied().unwrap_or(0) < limits.get(kind))
+                .collect()
         };
-        if running.load(Ordering::Acquire) >= limit {
+        if free.is_empty() {
             tokio::select! {
                 _ = finished.notified() => {}
                 _ = tokio::time::sleep(IDLE_POLL) => {}
             }
             continue;
         }
-        match claim(&ctx.pool, transcode).await {
+        match claim(&ctx.pool, &free).await {
             Ok(Some(claimed)) => {
+                let kind = claimed.job.kind();
+                *running.lock().unwrap().entry(kind).or_default() += 1;
                 let ctx = ctx.clone();
                 let (running, finished) = (running.clone(), finished.clone());
-                running.fetch_add(1, Ordering::AcqRel);
                 tokio::spawn(async move {
                     run_job(&ctx, claimed).await;
-                    running.fetch_sub(1, Ordering::AcqRel);
+                    *running.lock().unwrap().entry(kind).or_default() -= 1;
                     finished.notify_one();
                 });
             }
+            // Nothing of the kinds with room, a busy kind may get room
             Ok(None) => {
                 tokio::select! {
-                    _ = ready.notified() => {}
+                    _ = READY.notified() => {}
+                    _ = finished.notified() => {}
                     _ = tokio::time::sleep(IDLE_POLL) => {}
                 }
             }
@@ -429,14 +429,16 @@ async fn run_lane(ctx: Ctx, transcode: bool) {
     }
 }
 
-async fn claim(pool: &Pool<Sqlite>, transcode: bool) -> Result<Option<Claimed>> {
+/// The next job of one of these kinds
+async fn claim(pool: &Pool<Sqlite>, kinds: &[&str]) -> Result<Option<Claimed>> {
+    let kinds = serde_json::to_string(kinds)?;
     let Some(row) = sqlx::query!(
         r#"
         UPDATE jobs SET status = 'running', attempts = attempts + 1
         WHERE id = (
             SELECT id FROM jobs
             WHERE status = 'pending' AND run_after <= CURRENT_TIMESTAMP
-            AND (kind = 'transcode') = $1
+            AND kind IN (SELECT value FROM json_each($1))
             -- One at a time per key, e.g. two write_tags on a track would race
             AND (dedupe_key IS NULL OR dedupe_key NOT IN (
                 SELECT dedupe_key FROM jobs WHERE status = 'running' AND dedupe_key IS NOT NULL
@@ -449,7 +451,7 @@ async fn claim(pool: &Pool<Sqlite>, transcode: bool) -> Result<Option<Claimed>> 
         )
         RETURNING id AS "id!", payload AS "payload!", attempts AS "attempts!"
         "#,
-        transcode
+        kinds
     )
     .fetch_optional(pool)
     .await?
@@ -538,4 +540,40 @@ async fn finish(pool: &Pool<Sqlite>, id: i64, attempts: i64, res: Result<()>) ->
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_a_limit() {
+        let jobs = [
+            Job::MigrateCopy { asset_id: 1 },
+            Job::Probe { asset_id: 1 },
+            Job::Transcode { track_id: 1 },
+            Job::WriteTags { track_id: 1 },
+            Job::DeleteBlob {
+                backend: String::new(),
+                path: String::new(),
+            },
+            Job::CoverVariants { asset_id: 1 },
+            Job::TrackCover { track_id: 1 },
+            Job::LeanCopy { asset_id: 1 },
+        ];
+        let limits = crate::settings::JobLimits {
+            probe: 11,
+            transcode: 12,
+            lean_copy: 13,
+            write_tags: 14,
+            cover_variants: 15,
+            track_cover: 16,
+            migrate_copy: 17,
+            delete_blob: 18,
+        };
+        let mut seen: Vec<usize> = jobs.iter().map(|j| limits.get(j.kind())).collect();
+        seen.sort();
+        assert_eq!(seen, (11..=18).collect::<Vec<_>>());
+        assert!(jobs.iter().all(|j| KINDS.contains(&j.kind())));
+    }
 }

@@ -4,6 +4,20 @@ import useSWR, { mutate } from 'swr';
 import { apiFetcher, apiSend } from '../../api';
 import { ServerSettings } from '../../types/ServerSettings';
 import { YouTube } from './YouTube';
+import { KINDS } from './Jobs';
+import { JobLimits } from '../../types/JobLimits';
+
+/** By the jobs table's kind */
+const LIMITS: [keyof JobLimits, string][] = [
+	['probe', 'probe'],
+	['transcode', 'transcode'],
+	['leanCopy', 'lean_copy'],
+	['writeTags', 'write_tags'],
+	['trackCover', 'track_cover'],
+	['coverVariants', 'cover_variants'],
+	['migrateCopy', 'migrate_copy'],
+	['deleteBlob', 'delete_blob'],
+];
 
 export const Server = () => {
 	const { data, error } = useSWR<ServerSettings>('/settings', apiFetcher);
@@ -84,21 +98,21 @@ export const Server = () => {
 				value={form.transcode.opusBitrateKbps}
 				onChange={(v) => setTranscode({ opusBitrateKbps: Number(v) || 0 })}
 			/>
-			<NumberInput
-				label='Transcodes at once'
-				min={1}
-				max={64}
-				value={form.transcode.maxConcurrent}
-				onChange={(v) => setTranscode({ maxConcurrent: Number(v) || 0 })}
-			/>
-			<NumberInput
-				label='Other jobs at once'
-				description='Reading songs, writing tags and lean copies. Mostly limited by the link to storage'
-				min={1}
-				max={64}
-				value={form.jobsAtOnce}
-				onChange={(v) => setForm({ ...form, jobsAtOnce: Number(v) || 0 })}
-			/>
+
+			<Title order={4}>Jobs at once</Title>
+			<Text size='sm' c='dimmed'>
+				Ones that upload whole originals, like writing tags, share the link to storage
+			</Text>
+			{LIMITS.map(([key, kind]) => (
+				<NumberInput
+					key={key}
+					label={KINDS[kind]}
+					min={1}
+					max={64}
+					value={form.jobs[key]}
+					onChange={(v) => setForm({ ...form, jobs: { ...form.jobs, [key]: Number(v) || 0 } })}
+				/>
+			))}
 
 			<Title order={4}>Tags</Title>
 			<Switch

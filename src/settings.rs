@@ -20,9 +20,76 @@ pub struct Settings {
     pub transcode: TranscodeSettings,
     /// Rewrite tags in originals too, not just transcodes
     pub write_tags_to_originals: bool,
-    /// Other background jobs running at once, mostly reading and writing storage
+    pub jobs: JobLimits,
+}
+
+/// How many of each background job run at once
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/JobLimits.ts")]
+#[serde(rename_all = "camelCase", default)]
+pub struct JobLimits {
     #[ts(type = "number")]
-    pub jobs_at_once: usize,
+    pub probe: usize,
+    #[ts(type = "number")]
+    pub transcode: usize,
+    #[ts(type = "number")]
+    pub lean_copy: usize,
+    #[ts(type = "number")]
+    pub write_tags: usize,
+    #[ts(type = "number")]
+    pub cover_variants: usize,
+    #[ts(type = "number")]
+    pub track_cover: usize,
+    #[ts(type = "number")]
+    pub migrate_copy: usize,
+    #[ts(type = "number")]
+    pub delete_blob: usize,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        // Ones uploading whole originals share the uplink, the rest mostly download
+        Self {
+            probe: 4,
+            transcode: 4,
+            lean_copy: 8,
+            write_tags: 2,
+            cover_variants: 4,
+            track_cover: 4,
+            migrate_copy: 2,
+            delete_blob: 8,
+        }
+    }
+}
+
+impl JobLimits {
+    /// By the job's kind, as the jobs table has it
+    pub fn get(&self, kind: &str) -> usize {
+        match kind {
+            "probe" => self.probe,
+            "transcode" => self.transcode,
+            "lean_copy" => self.lean_copy,
+            "write_tags" => self.write_tags,
+            "cover_variants" => self.cover_variants,
+            "track_cover" => self.track_cover,
+            "migrate_copy" => self.migrate_copy,
+            "delete_blob" => self.delete_blob,
+            _ => 1,
+        }
+    }
+
+    fn all(&self) -> [usize; 8] {
+        [
+            self.probe,
+            self.transcode,
+            self.lean_copy,
+            self.write_tags,
+            self.cover_variants,
+            self.track_cover,
+            self.migrate_copy,
+            self.delete_blob,
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -45,9 +112,6 @@ pub struct RadioSettings {
 pub struct TranscodeSettings {
     /// 6-510, 192 should be transparent to pretty much anyone
     pub opus_bitrate_kbps: u32,
-    /// Max transcodes running at once
-    #[ts(type = "number")]
-    pub max_concurrent: usize,
 }
 
 impl Default for Settings {
@@ -56,7 +120,7 @@ impl Default for Settings {
             radio: Default::default(),
             transcode: Default::default(),
             write_tags_to_originals: true,
-            jobs_at_once: 4,
+            jobs: Default::default(),
         }
     }
 }
@@ -76,7 +140,6 @@ impl Default for TranscodeSettings {
     fn default() -> Self {
         Self {
             opus_bitrate_kbps: 192,
-            max_concurrent: 4,
         }
     }
 }
@@ -97,10 +160,12 @@ impl Settings {
                 .unwrap_or_default(),
             transcode: TranscodeSettings {
                 opus_bitrate_kbps: config.transcode.opus_bitrate_kbps,
-                max_concurrent: config.transcode.max_concurrent,
             },
             write_tags_to_originals: config.write_tags_to_originals,
-            ..Default::default()
+            jobs: JobLimits {
+                transcode: config.transcode.max_concurrent,
+                ..Default::default()
+            },
         }
     }
 
@@ -109,11 +174,8 @@ impl Settings {
         if !(6..=510).contains(&kbps) {
             return Err(format!("opus bitrate must be 6-510, got {kbps}"));
         }
-        if !(1..=64).contains(&self.transcode.max_concurrent) {
-            return Err("transcodes at once must be 1-64".into());
-        }
-        if !(1..=64).contains(&self.jobs_at_once) {
-            return Err("other jobs at once must be 1-64".into());
+        if !self.jobs.all().iter().all(|n| (1..=64).contains(n)) {
+            return Err("jobs at once must be 1-64".into());
         }
         let radio = &mut self.radio;
         radio.relay = radio.relay.trim().to_string();

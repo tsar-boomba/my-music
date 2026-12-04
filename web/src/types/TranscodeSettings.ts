@@ -4,8 +4,4 @@ export type TranscodeSettings = {
 /**
  * 6-510, 192 should be transparent to pretty much anyone
  */
-opusBitrateKbps: number, 
-/**
- * Max transcodes running at once
- */
-maxConcurrent: number, };
+opusBitrateKbps: number, };
