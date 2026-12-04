@@ -12,6 +12,7 @@ import {
 	TbPlayerPlayFilled,
 	TbPlayerSkipBackFilled,
 	TbPlayerSkipForwardFilled,
+	TbPlaylist,
 	TbRepeat,
 	TbRepeatOnce,
 	TbVolume,
@@ -24,6 +25,8 @@ import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { player } from '../../player';
 import type { PlayerSnapshot, SourceKind } from '../../player/bindings';
 import { Rendition } from '../../types/Rendition';
+import { Queue } from './Queue';
+import { usePlayerQueue } from './PlaybackManager';
 
 const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
 /** Past this, back restarts the song instead of going back */
@@ -207,6 +210,31 @@ const SourceMenu = ({ track, rendition }: { track: LibraryTrack; rendition: Rend
 	</Menu>
 );
 
+/** Opens what's next */
+const QueueButton = ({ size = 18 }: { size?: number }) => {
+	const [open, setOpen] = useState(false);
+	const mobile = useIsMobile();
+	// Changes with the queue, older apps can't take it
+	usePlayerQueue();
+	if (!player.canQueue()) return null;
+	return (
+		<>
+			<ActionIcon size={size > 20 ? 'xl' : undefined} aria-label='Queue' onClick={() => setOpen(true)}>
+				<TbPlaylist size={size} />
+			</ActionIcon>
+			<Drawer
+				opened={open}
+				onClose={() => setOpen(false)}
+				position={mobile ? 'bottom' : 'right'}
+				size={mobile ? '90%' : 'md'}
+				title='Queue'
+			>
+				<Queue />
+			</Drawer>
+		</>
+	);
+};
+
 const Titles = ({ track, artist, size = 'sm' }: { track: LibraryTrack; artist: string; size?: string }) => (
 	<Box miw={0}>
 		<Text size={size} fw={600} truncate>
@@ -232,6 +260,7 @@ const PlayerBar = ({ track, album, artist, snapshot, rendition }: Shown) => {
 			</Stack>
 			<Group gap='xs' justify='flex-end' wrap='nowrap'>
 				{rendition && <SourceMenu track={track} rendition={rendition} />}
+				<QueueButton />
 				<ActionIcon aria-label='Mute' onClick={() => player.send({ type: 'setMuted', muted: !muted })}>
 					{muted ? <TbVolumeOff size={18} /> : <TbVolume size={18} />}
 				</ActionIcon>
@@ -294,7 +323,10 @@ const NowPlaying = ({ track, album, artist, snapshot, rendition, close }: Shown 
 			<ActionIcon size='xl' aria-label='Close' onClick={close}>
 				<TbChevronDown size={28} />
 			</ActionIcon>
-			{rendition && <SourceMenu track={track} rendition={rendition} />}
+			<Group gap='xs'>
+				{rendition && <SourceMenu track={track} rendition={rendition} />}
+				<QueueButton size={24} />
+			</Group>
 		</Group>
 		<div className={classes.sheetCover}>
 			<AlbumCover track={track} album={album} w='min(100cqw, 100cqh)' size={700} radius='lg' />

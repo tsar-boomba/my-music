@@ -19,10 +19,13 @@ export type SessionInit = {
 
 export type PlayingManagerContext = {
 	startSession: (session: SessionInit) => void;
+	addToQueue: (songs: SessionTrack[]) => void;
 	playing: SessionTrack | null;
 };
 
 const SONGS_KEY = 'session.songs';
+/** The user's queue, put back when the page reloads */
+const QUEUED_KEY = 'session.queued';
 const INDEX_KEY = 'session.playing';
 const POSITION_KEY = 'player.secondsPlayed';
 const VOLUME_KEY = 'playback.volume';
@@ -30,24 +33,38 @@ const VOLUME_KEY = 'playback.volume';
 const playbackContext = createContext<{
 	playing: () => SessionTrack | null;
 	startSession: (session: SessionInit) => void;
+	addToQueue: (songs: SessionTrack[]) => void;
 }>({
 	playing: () => null,
 	startSession: (_) => console.log('default setPlaying unreachable'),
+	addToQueue: (_) => console.log('default addToQueue unreachable'),
 });
 
 export const usePlayback = () => useContext(playbackContext);
 
-/** Only changes with the song, not every position update */
-export const usePlayingTrackId = (): number | undefined => {
-	const index = useSyncExternalStore(player.subscribe, () => player.getSnapshot().index);
-	const [songs] = useLocalStorage<SessionTrack[]>({
+/** The loaded songs, which the player's indexes point into */
+export const useSessionSongs = () =>
+	useLocalStorage<SessionTrack[]>({
 		key: SONGS_KEY,
 		defaultValue: [],
 		serialize: JSON.stringify,
 		deserialize: (v) => JSON.parse(v ?? '[]'),
 	});
-	return index != null ? songs[index]?.id : undefined;
+
+/** Older apps only say which loaded song is playing */
+const playingId = (trackId: number | null | undefined, index: number | null, songs: SessionTrack[]) =>
+	trackId ?? (index != null ? songs[index]?.id : undefined);
+
+/** Only changes with the song, not every position update */
+export const usePlayingTrackId = (): number | undefined => {
+	const trackId = useSyncExternalStore(player.subscribe, () => player.getSnapshot().trackId);
+	const index = useSyncExternalStore(player.subscribe, () => player.getSnapshot().index);
+	const [songs] = useSessionSongs();
+	return playingId(trackId, index, songs);
 };
+
+/** What plays next */
+export const usePlayerQueue = () => useSyncExternalStore(player.subscribe, player.getQueue);
 
 export const PlaybackManagerProvider = ({
 	children,
@@ -61,6 +78,7 @@ export const PlaybackManagerProvider = ({
 			value={{
 				playing: () => ref.current.playing,
 				startSession: (session: SessionInit) => ref.current.startSession(session),
+				addToQueue: (songs: SessionTrack[]) => ref.current.addToQueue(songs),
 			}}
 		>
 			{children}
@@ -92,12 +110,8 @@ const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
 };
 
 export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext> }) => {
-	const [songs, setSongs] = useLocalStorage<SessionTrack[]>({
-		key: SONGS_KEY,
-		defaultValue: [],
-		serialize: JSON.stringify,
-		deserialize: (v) => JSON.parse(v ?? '[]'),
-	});
+	const [songs, setSongs] = useSessionSongs();
+	const queue = usePlayerQueue();
 	const [, setIndex] = useLocalStorage({ key: INDEX_KEY, defaultValue: 0 });
 	const { library } = useLibrary();
 	const [preferOriginal] = usePreferOriginal();
@@ -118,7 +132,13 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 			autoplay: true,
 		});
 	};
-	ref.current.playing = snapshot.index != null ? (songs[snapshot.index] ?? null) : null;
+	ref.current.addToQueue = (added) => {
+		if (!library || !player.canQueue()) return;
+		player.send({ type: 'enqueue', items: added.map((song) => queueItem(library, song)) });
+	};
+	const playingTrack = playingId(snapshot.trackId, snapshot.index, songs);
+	ref.current.playing =
+		playingTrack != null ? { id: playingTrack, title: library?.tracks.get(playingTrack)?.title ?? '' } : null;
 
 	// The last session comes back paused where it was
 	useEffect(() => {
@@ -127,7 +147,8 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		player.ready.then(async () => {
 			// The app's player kept going while the page reloaded, maybe a page
 			// with its own saved songs (offline or online), so show what it has
-			if (player.getSnapshot().index != null) {
+			const now = player.getSnapshot();
+			if (now.trackId != null || now.index != null) {
 				if (IN_APP && (await NATIVE_API) >= 5) {
 					const { commands } = await import('../../player/bindings');
 					const queue = await commands.playerQueue();
@@ -136,6 +157,8 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 				return;
 			}
 			player.send({ type: 'setVolume', volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1) });
+			const queued: SessionTrack[] = JSON.parse(localStorage.getItem(QUEUED_KEY) ?? '[]');
+			if (queued.length) player.send({ type: 'enqueue', items: queued.map((song) => queueItem(library, song)) });
 			const saved: SessionTrack[] = JSON.parse(localStorage.getItem(SONGS_KEY) ?? '[]');
 			if (!saved.length) return;
 			player.send({
@@ -153,6 +176,12 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		if (snapshot.index != null) setIndex(snapshot.index);
 	}, [snapshot.index]);
 	useEffect(() => localStorage.setItem(VOLUME_KEY, String(snapshot.volume)), [snapshot.volume]);
+	useEffect(() => {
+		// Only once the saved one is back, else an empty queue would replace it
+		if (!restored.current) return;
+		const kept = queue.queued.map((q) => ({ id: q.item.trackId, title: q.item.title }));
+		localStorage.setItem(QUEUED_KEY, JSON.stringify(kept));
+	}, [queue]);
 	useInterval(
 		() => {
 			const { index, position } = player.getSnapshot();
@@ -169,8 +198,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		[],
 	);
 
-	const song = snapshot.index != null ? songs[snapshot.index] : undefined;
-	const track = song && library?.tracks.get(song.id);
+	const track = playingTrack != null ? library?.tracks.get(playingTrack) : undefined;
 	if (!library || !track) {
 		return null;
 	}

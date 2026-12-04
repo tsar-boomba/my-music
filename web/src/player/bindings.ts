@@ -14,6 +14,7 @@ export const commands = {
 	playerSnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<PlayerSnapshot>("player_snapshot", undefined, options),
 	/**  The songs loaded, which another page (offline or online) may have chosen */
 	playerQueue: (options?: InvokeOptions) => __TAURI_INVOKE<QueueItem[]>("player_queue", undefined, options),
+	playerQueueView: (options?: InvokeOptions) => __TAURI_INVOKE<QueueView>("player_queue_view", undefined, options),
 	nativeInfo: (options?: InvokeOptions) => __TAURI_INVOKE<NativeInfo>("native_info", undefined, options),
 	/**  Also checks the server for changes to what's kept, so opening the app syncs */
 	downloadsStatus: (options?: InvokeOptions) => __TAURI_INVOKE<DownloadStatus>("downloads_status", undefined, options),
@@ -35,6 +36,7 @@ export const events = {
 	downloadsUpdate: makeEvent<DownloadsUpdate, DownloadsUpdate>("downloads-update"),
 	playerNotice: makeEvent<PlayerNotice, PlayerNotice>("player-notice"),
 	playerUpdate: makeEvent<PlayerUpdate, PlayerUpdate>("player-update"),
+	queueUpdate: makeEvent<QueueUpdate, QueueUpdate>("queue-update"),
 };
 
 /* Types */
@@ -78,7 +80,18 @@ position: number; autoplay: boolean } | { type: "play" } | { type: "pause" } | {
 /**  Swaps the playing file, keeping the position */
 { type: "setSource"; kind: SourceKind } | 
 /**  For songs that start after this */
-{ type: "setPreferOriginal"; prefer: boolean };
+{ type: "setPreferOriginal"; prefer: boolean } | 
+/**  To the back of the user's queue */
+{ type: "enqueue"; items: QueueItem[] } | 
+/**
+ *  Within the user's queue or the loaded songs left, as `QueueView`
+ *  lists them. Never between the two
+ */
+{ type: "moveQueued"; queued: boolean; from: number; to: number } | { type: "removeQueued"; queued: boolean; index: number } | 
+/**  Plays one from `QueueView`, skipping the user's songs before it */
+{ type: "playQueued"; queued: boolean; index: number } | 
+/**  Empties the user's queue */
+{ type: "clearQueued" };
 
 export type PlayerEvent = 
 /**  Heard for 30s or half the song, seeks don't count. Once per play */
@@ -89,8 +102,12 @@ export type PlayerNotice = PlayerEvent;
 
 /**  Everything the ui shows, sent whenever it changes */
 export type PlayerSnapshot = {
-	/**  Into the loaded queue */
+	/**  Into the loaded queue, the song playing or the last one before queued ones */
 	index: number | null,
+	/**  What's playing, loaded or queued */
+	trackId: number | null,
+	/**  Playing a song the user queued */
+	queued: boolean,
 	status: PlayerStatus,
 	/**  Seconds */
 	position: number,
@@ -124,6 +141,23 @@ export type QueueItem = {
 	album: string,
 	artwork?: string | null,
 	sources: Sources,
+};
+
+/**  What plays next, whenever it changes */
+export type QueueUpdate = QueueView;
+
+/**  What plays after the current song, sent when it changes */
+export type QueueView = {
+	/**  Queued by the user, these play first */
+	queued: QueuedItem[],
+	/**  Then the loaded songs left, by index, in the order they'll play */
+	next: number[],
+};
+
+/**  A song the user queued, `id` tells repeats apart */
+export type QueuedItem = {
+	id: number,
+	item: QueueItem,
 };
 
 export type SourceKind = "original" | "opus";

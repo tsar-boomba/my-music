@@ -1,5 +1,5 @@
-import type { PlayerCommand, PlayerEvent, PlayerSnapshot, SourceKind, Sources } from './bindings';
-import { DEFAULT_SNAPSHOT, PlayerBackend } from './backend';
+import type { PlayerCommand, PlayerEvent, PlayerSnapshot, QueueView, SourceKind, Sources } from './bindings';
+import { DEFAULT_SNAPSHOT, EMPTY_QUEUE, PlayerBackend } from './backend';
 import { Queue } from './queue';
 import { ListenTracker } from './listens';
 
@@ -19,7 +19,8 @@ export const pickSource = (sources: Sources, preferOriginal: boolean): SourceKin
 /** Plays through an audio element, with the OS controls from the media session */
 export class WebBackend implements PlayerBackend {
 	private audio = new Audio();
-	private queue = new Queue([]);
+	private queue = new Queue();
+	private queueView: QueueView = EMPTY_QUEUE;
 	/** Settings and status, the rest comes from the audio element */
 	private state: PlayerSnapshot = { ...DEFAULT_SNAPSHOT };
 	private snapshot: PlayerSnapshot = { ...DEFAULT_SNAPSHOT };
@@ -76,9 +77,10 @@ export class WebBackend implements PlayerBackend {
 		const audio = this.audio;
 		switch (command.type) {
 			case 'load':
-				this.queue = new Queue(command.queue);
-				if (command.queue.length) {
-					this.start(command.index, command.position, command.autoplay);
+				this.queue.load(command.queue, command.index, this.state.shuffle);
+				this.queueChanged();
+				if (this.queue.current()) {
+					this.start(command.position, command.autoplay);
 				} else {
 					this.stop();
 				}
@@ -93,13 +95,16 @@ export class WebBackend implements PlayerBackend {
 				this.setPlaying(audio.paused);
 				break;
 			case 'next':
-				this.step(1);
+				this.next();
 				break;
 			case 'prev':
-				this.step(-1);
+				if (this.queue.prev()) {
+					this.queueChanged();
+					this.start(0, true);
+				}
 				break;
 			case 'seek':
-				if (this.state.index != null) {
+				if (this.state.trackId != null) {
 					audio.currentTime = Math.max(0, command.seconds);
 					this.listened.last = audio.currentTime;
 				}
@@ -115,6 +120,8 @@ export class WebBackend implements PlayerBackend {
 				break;
 			case 'setShuffle':
 				this.state.shuffle = command.shuffle;
+				this.queue.setShuffle(command.shuffle);
+				this.queueChanged();
 				break;
 			case 'setPreferOriginal':
 				this.state.preferOriginal = command.prefer;
@@ -124,6 +131,26 @@ export class WebBackend implements PlayerBackend {
 					this.playFrom(command.kind, audio.currentTime, !audio.paused);
 				}
 				break;
+			case 'enqueue':
+				this.queue.enqueue(command.items);
+				this.queueChanged();
+				break;
+			case 'moveQueued':
+				if (this.queue.move(command.queued, command.from, command.to)) this.queueChanged();
+				break;
+			case 'removeQueued':
+				if (this.queue.remove(command.queued, command.index)) this.queueChanged();
+				break;
+			case 'playQueued':
+				if (this.queue.play(command.queued, command.index)) {
+					this.queueChanged();
+					this.start(0, true);
+				}
+				break;
+			case 'clearQueued':
+				this.queue.clearQueued();
+				this.queueChanged();
+				break;
 		}
 		this.emit();
 	}
@@ -131,6 +158,14 @@ export class WebBackend implements PlayerBackend {
 	ready = Promise.resolve();
 
 	getSnapshot = () => this.snapshot;
+
+	getQueue = () => this.queueView;
+
+	canQueue = () => true;
+
+	private queueChanged() {
+		this.queueView = this.queue.view();
+	}
 
 	subscribe = (listener: () => void) => {
 		this.listeners.add(listener);
@@ -147,18 +182,22 @@ export class WebBackend implements PlayerBackend {
 		this.audio.pause();
 		this.audio.removeAttribute('src');
 		this.audio.load();
-		this.state = { ...this.state, index: null, source: null, status: 'idle' };
+		this.state = { ...this.state, index: null, trackId: null, queued: false, source: null, status: 'idle' };
 		if (MEDIA_SESSION) navigator.mediaSession.metadata = null;
 	}
 
-	private step(by: number) {
-		const next = this.queue.step(this.state.index ?? 0, this.state.shuffle, by);
-		if (next != null) this.start(next, 0, true);
+	private next() {
+		if (this.queue.next(this.state.shuffle)) {
+			this.queueChanged();
+			this.start(0, true);
+		}
 	}
 
 	private setPlaying(playing: boolean) {
-		if (this.state.index == null) {
-			if (playing && this.queue.items.length) this.start(0, 0, true);
+		if (this.state.trackId == null) {
+			if (!playing) return;
+			if (this.queue.current()) this.start(0, true);
+			else this.next();
 			return;
 		}
 		if (playing) this.play();
@@ -175,16 +214,18 @@ export class WebBackend implements PlayerBackend {
 		});
 	}
 
-	/** A new play of the song at `index` */
-	private start(index: number, position: number, play: boolean) {
-		const item = this.queue.items[index];
+	/** A new play of the queue's current song */
+	private start(position: number, play: boolean) {
+		const item = this.queue.current();
 		if (!item) return;
 		const kind = pickSource(item.sources, this.state.preferOriginal);
 		if (!kind) {
 			this.error(`${item.title} has no files to play`);
 			return;
 		}
-		this.state.index = index;
+		this.state.index = this.queue.index();
+		this.state.trackId = item.trackId;
+		this.state.queued = this.queue.playingQueued();
 		this.state.playId += 1;
 		this.listened = { last: position, heard: 0, sent: false };
 		this.playFrom(kind, position, play);
@@ -203,8 +244,7 @@ export class WebBackend implements PlayerBackend {
 
 	/** Loads the current song's `kind` file at `position`, for a start or a new file */
 	private playFrom(kind: SourceKind, position: number, play: boolean) {
-		const item = this.state.index != null ? this.queue.items[this.state.index] : undefined;
-		const url = item?.sources[kind];
+		const url = this.queue.current()?.sources[kind];
 		if (!url) return;
 		const audio = this.audio;
 		this.state.source = kind;
@@ -226,7 +266,7 @@ export class WebBackend implements PlayerBackend {
 			this.audio.currentTime = 0;
 			this.play();
 		} else {
-			this.step(1);
+			this.next();
 		}
 		this.emit();
 	}
@@ -238,7 +278,7 @@ export class WebBackend implements PlayerBackend {
 		this.listened.last = position;
 		if (delta > 0 && delta < 2) this.listened.heard += delta;
 		const needed = Math.min(LISTEN_SECS, (this.audio.duration || Infinity) / 2);
-		const item = this.state.index != null ? this.queue.items[this.state.index] : undefined;
+		const item = this.queue.current();
 		if (this.listened.heard >= needed && item) {
 			this.listened.sent = true;
 			this.dispatch({ type: 'listened', trackId: item.trackId });
@@ -272,7 +312,7 @@ export class WebBackend implements PlayerBackend {
 			volume: audio.volume,
 			muted: audio.muted,
 		};
-		const item = this.state.index != null ? this.queue.items[this.state.index] : undefined;
+		const item = (this.state.trackId != null && this.queue.current()) || undefined;
 		this.listens.observe(
 			item && {
 				trackId: item.trackId,
@@ -283,7 +323,7 @@ export class WebBackend implements PlayerBackend {
 		);
 		if (MEDIA_SESSION) {
 			navigator.mediaSession.playbackState =
-				this.state.status === 'paused' ? 'paused' : this.state.index != null ? 'playing' : 'none';
+				this.state.status === 'paused' ? 'paused' : this.state.trackId != null ? 'playing' : 'none';
 			if (duration != null) {
 				navigator.mediaSession.setPositionState({
 					duration,

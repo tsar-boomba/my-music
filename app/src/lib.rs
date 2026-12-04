@@ -8,7 +8,7 @@ use std::{
 };
 
 use my_music_player::{
-    Player, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem,
+    Player, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem, QueueView,
     downloads::{DownloadStatus, Downloads, Pin},
 };
 use reqwest::{Client, cookie::CookieStore, header::HeaderValue};
@@ -23,8 +23,9 @@ const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
 /// updates without the app, knows what this build understands
-/// 2: downloads. 3: offline mode. 4: downloading single songs. 5: player_queue
-const NATIVE_API: u32 = 5;
+/// 2: downloads. 3: offline mode. 4: downloading single songs. 5: player_queue.
+/// 6: the user's queue and editing what's next
+const NATIVE_API: u32 = 6;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -36,6 +37,10 @@ pub struct NativeInfo {
 /// The player's state, whenever it changes
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
 pub struct PlayerUpdate(PlayerSnapshot);
+
+/// What plays next, whenever it changes
+#[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
+pub struct QueueUpdate(QueueView);
 
 /// Plays to count and errors to show
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
@@ -54,6 +59,7 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
             player_send,
             player_snapshot,
             player_queue,
+            player_queue_view,
             native_info,
             downloads_status,
             downloads_pin,
@@ -65,6 +71,7 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
         ])
         .events(tauri_specta::collect_events![
             PlayerUpdate,
+            QueueUpdate,
             PlayerNotice,
             DownloadsUpdate
         ])
@@ -179,6 +186,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
             .permission("allow-player-send")
             .permission("allow-player-snapshot")
             .permission("allow-player-queue")
+            .permission("allow-player-queue-view")
             .permission("allow-native-info")
             .permission("allow-downloads-status")
             .permission("allow-downloads-pin")
@@ -450,6 +458,15 @@ async fn player_queue(state: tauri::State<'_, PlayerState>) -> Result<Vec<QueueI
 
 #[tauri::command]
 #[specta::specta]
+async fn player_queue_view(state: tauri::State<'_, PlayerState>) -> Result<QueueView, String> {
+    Ok(match &*state.0.lock().await {
+        Some(native) => native.player.queue_view().borrow().clone(),
+        None => QueueView::default(),
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
 async fn player_snapshot(state: tauri::State<'_, PlayerState>) -> Result<PlayerSnapshot, String> {
     Ok(match &*state.0.lock().await {
         Some(native) => native.player.snapshots().borrow().clone(),
@@ -629,6 +646,13 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         while snapshots.changed().await.is_ok() {
             let snapshot = snapshots.borrow_and_update().clone();
             PlayerUpdate(snapshot).emit(&app_snapshots).ok();
+        }
+    });
+    let (app_views, mut views) = (app.clone(), player.queue_view());
+    tauri::async_runtime::spawn(async move {
+        while views.changed().await.is_ok() {
+            let view = views.borrow_and_update().clone();
+            QueueUpdate(view).emit(&app_views).ok();
         }
     });
     let mut events = player.events();

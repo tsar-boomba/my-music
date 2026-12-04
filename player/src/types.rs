@@ -18,6 +18,24 @@ pub struct QueueItem {
     pub sources: Sources,
 }
 
+/// A song the user queued, `id` tells repeats apart
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedItem {
+    pub id: u32,
+    pub item: QueueItem,
+}
+
+/// What plays after the current song, sent when it changes
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueView {
+    /// Queued by the user, these play first
+    pub queued: Vec<QueuedItem>,
+    /// Then the loaded songs left, by index, in the order they'll play
+    pub next: Vec<usize>,
+}
+
 /// Stream urls, relative ones are against the server
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
 pub struct Sources {
@@ -82,8 +100,12 @@ pub enum LoopMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSnapshot {
-    /// Into the loaded queue
+    /// Into the loaded queue, the song playing or the last one before queued ones
     pub index: Option<usize>,
+    /// What's playing, loaded or queued
+    pub track_id: Option<i64>,
+    /// Playing a song the user queued
+    pub queued: bool,
     pub status: PlayerStatus,
     /// Seconds
     pub position: f64,
@@ -106,6 +128,8 @@ impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
             index: None,
+            track_id: None,
+            queued: false,
             status: PlayerStatus::Idle,
             position: 0.0,
             duration: None,
@@ -164,6 +188,28 @@ pub enum PlayerCommand {
     SetPreferOriginal {
         prefer: bool,
     },
+    /// To the back of the user's queue
+    Enqueue {
+        items: Vec<QueueItem>,
+    },
+    /// Within the user's queue or the loaded songs left, as `QueueView`
+    /// lists them. Never between the two
+    MoveQueued {
+        queued: bool,
+        from: usize,
+        to: usize,
+    },
+    RemoveQueued {
+        queued: bool,
+        index: usize,
+    },
+    /// Plays one from `QueueView`, skipping the user's songs before it
+    PlayQueued {
+        queued: bool,
+        index: usize,
+    },
+    /// Empties the user's queue
+    ClearQueued,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]

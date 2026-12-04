@@ -7,6 +7,7 @@ fn main() {
             "player_send",
             "player_snapshot",
             "player_queue",
+            "player_queue_view",
             "native_info",
             "downloads_status",
             "downloads_pin",

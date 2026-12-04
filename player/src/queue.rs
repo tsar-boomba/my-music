@@ -1,47 +1,203 @@
-//! Which song comes next, in order or shuffled. Both orders wrap around
+//! What plays next: songs the user queued first, then the loaded ones in
+//! order or shuffled. Edits to the loaded order last until it wraps around
 
-use crate::types::QueueItem;
+use crate::types::{QueueItem, QueueView, QueuedItem};
 
 #[derive(Debug, Default)]
 pub struct Queue {
     items: Vec<QueueItem>,
-    /// Made once per queue, so toggling shuffle keeps its order
+    /// Made once per load, so toggling shuffle keeps its order
     shuffled: Vec<usize>,
+    /// Indexes into `items` in play order, edits change this
+    order: Vec<usize>,
+    /// In `order`, the loaded song playing or last played
+    position: usize,
+    user: Vec<QueuedItem>,
+    /// The user's song playing, if one is
+    playing: Option<QueuedItem>,
+    next_id: u32,
 }
 
 impl Queue {
-    pub fn new(items: Vec<QueueItem>) -> Self {
+    /// Replaces the loaded songs, the user's queue stays
+    pub fn load(&mut self, items: Vec<QueueItem>, index: usize, shuffle: bool) {
         let mut shuffled: Vec<usize> = (0..items.len()).collect();
         fastrand::shuffle(&mut shuffled);
-        Self { items, shuffled }
+        self.items = items;
+        self.shuffled = shuffled;
+        self.order = self.original(shuffle);
+        self.position = self.order.iter().position(|&i| i == index).unwrap_or(0);
+        self.playing = None;
     }
 
-    pub fn get(&self, index: usize) -> Option<&QueueItem> {
+    fn original(&self, shuffle: bool) -> Vec<usize> {
+        if shuffle {
+            self.shuffled.clone()
+        } else {
+            (0..self.items.len()).collect()
+        }
+    }
+
+    /// The loaded song playing or last played
+    pub fn index(&self) -> Option<usize> {
+        self.order.get(self.position).copied()
+    }
+
+    pub fn current(&self) -> Option<&QueueItem> {
+        match &self.playing {
+            Some(queued) => Some(&queued.item),
+            None => self.index().and_then(|i| self.items.get(i)),
+        }
+    }
+
+    pub fn playing_queued(&self) -> bool {
+        self.playing.is_some()
+    }
+
+    /// The user's next song, else the next loaded one. Past the end, the
+    /// loaded songs go back to how they were. False when there's nothing
+    pub fn next(&mut self, shuffle: bool) -> bool {
+        if !self.user.is_empty() {
+            self.playing = Some(self.user.remove(0));
+            return true;
+        }
+        if self.order.is_empty() {
+            return false;
+        }
+        self.playing = None;
+        self.position += 1;
+        if self.position >= self.order.len() {
+            self.order = self.original(shuffle);
+            self.position = 0;
+        }
+        true
+    }
+
+    /// What `next` would play
+    pub fn peek_next(&self, shuffle: bool) -> Option<&QueueItem> {
+        if let Some(queued) = self.user.first() {
+            return Some(&queued.item);
+        }
+        let index = match self.order.get(self.position + 1) {
+            Some(&i) => i,
+            None => *self.original(shuffle).first()?,
+        };
         self.items.get(index)
     }
 
-    pub fn len(&self) -> usize {
-        self.items.len()
+    /// From the user's song back to the loaded one before it, else the
+    /// loaded one before this
+    pub fn prev(&mut self) -> bool {
+        if self.order.is_empty() {
+            return false;
+        }
+        if self.playing.take().is_none() {
+            self.position = (self.position + self.order.len() - 1) % self.order.len();
+        }
+        true
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// `by` steps from `index` in the chosen order
-    pub fn step(&self, index: usize, shuffle: bool, by: isize) -> Option<usize> {
-        if self.items.is_empty() {
+    pub fn peek_prev(&self) -> Option<&QueueItem> {
+        if self.order.is_empty() {
             return None;
         }
-        let position = if shuffle {
-            self.shuffled.iter().position(|&i| i == index)
+        let position = if self.playing.is_some() {
+            self.position
         } else {
-            (index < self.items.len()).then_some(index)
+            (self.position + self.order.len() - 1) % self.order.len()
+        };
+        self.items.get(self.order[position])
+    }
+
+    /// Back to the plain or shuffled order, from the song playing
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        let index = self.index();
+        self.order = self.original(shuffle);
+        self.position = index
+            .and_then(|index| self.order.iter().position(|&i| i == index))
+            .unwrap_or(0);
+    }
+
+    pub fn enqueue(&mut self, items: Vec<QueueItem>) {
+        for item in items {
+            self.next_id = self.next_id.wrapping_add(1);
+            self.user.push(QueuedItem {
+                id: self.next_id,
+                item,
+            });
         }
-        .unwrap_or(0) as isize;
-        let len = self.items.len() as isize;
-        let next = (position + by).rem_euclid(len) as usize;
-        Some(if shuffle { self.shuffled[next] } else { next })
+    }
+
+    pub fn clear_queued(&mut self) {
+        self.user.clear();
+    }
+
+    /// Where the loaded songs left start in `order`
+    fn upcoming(&self) -> usize {
+        (self.position + 1).min(self.order.len())
+    }
+
+    /// False if either is out of range
+    pub fn move_item(&mut self, queued: bool, from: usize, to: usize) -> bool {
+        let start = self.upcoming();
+        let len = if queued {
+            self.user.len()
+        } else {
+            self.order.len() - start
+        };
+        if from >= len || to >= len {
+            return false;
+        }
+        if queued {
+            let item = self.user.remove(from);
+            self.user.insert(to, item);
+        } else {
+            let index = self.order.remove(start + from);
+            self.order.insert(start + to, index);
+        }
+        true
+    }
+
+    pub fn remove(&mut self, queued: bool, index: usize) -> bool {
+        let start = self.upcoming();
+        if queued {
+            if index >= self.user.len() {
+                return false;
+            }
+            self.user.remove(index);
+        } else {
+            if start + index >= self.order.len() {
+                return false;
+            }
+            self.order.remove(start + index);
+        }
+        true
+    }
+
+    /// Jumps to one, the user's songs before it are skipped
+    pub fn play(&mut self, queued: bool, index: usize) -> bool {
+        if queued {
+            if index >= self.user.len() {
+                return false;
+            }
+            self.user.drain(..index);
+            self.playing = Some(self.user.remove(0));
+        } else {
+            let start = self.upcoming();
+            if start + index >= self.order.len() {
+                return false;
+            }
+            self.position = start + index;
+            self.playing = None;
+        }
+        true
+    }
+
+    pub fn view(&self) -> QueueView {
+        QueueView {
+            queued: self.user.clone(),
+            next: self.order[self.upcoming()..].to_vec(),
+        }
     }
 }
 
@@ -50,41 +206,117 @@ mod tests {
     use super::*;
     use crate::types::Sources;
 
-    fn queue(len: usize) -> Queue {
-        Queue::new(
-            (0..len)
-                .map(|i| QueueItem {
-                    track_id: i as i64,
-                    title: String::new(),
-                    artist: String::new(),
-                    album: String::new(),
-                    artwork: None,
-                    sources: Sources::default(),
-                })
-                .collect(),
-        )
+    fn item(id: i64) -> QueueItem {
+        QueueItem {
+            track_id: id,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            artwork: None,
+            sources: Sources::default(),
+        }
+    }
+
+    fn queue(len: usize, index: usize, shuffle: bool) -> Queue {
+        let mut q = Queue::default();
+        q.load((0..len as i64).map(item).collect(), index, shuffle);
+        q
+    }
+
+    fn playing(q: &Queue) -> i64 {
+        q.current().unwrap().track_id
     }
 
     #[test]
     fn in_order_wraps() {
-        let q = queue(3);
-        assert_eq!(q.step(0, false, 1), Some(1));
-        assert_eq!(q.step(2, false, 1), Some(0));
-        assert_eq!(q.step(0, false, -1), Some(2));
-        assert_eq!(queue(0).step(0, false, 1), None);
+        let mut q = queue(3, 2, false);
+        assert!(q.next(false));
+        assert_eq!(playing(&q), 0);
+        assert!(q.prev());
+        assert_eq!(playing(&q), 2);
+        assert!(!queue(0, 0, false).next(false));
     }
 
     #[test]
     fn shuffled_visits_everything_once() {
-        let q = queue(10);
-        let mut seen = vec![q.step(4, true, 0).unwrap()];
-        for _ in 0..9 {
-            seen.push(q.step(*seen.last().unwrap(), true, 1).unwrap());
+        let mut q = queue(10, 4, true);
+        // Starting mid shuffle it wraps early, after that each round plays all
+        for _ in 0..10 {
+            q.next(true);
         }
-        seen.sort();
-        assert_eq!(seen, (0..10).collect::<Vec<_>>());
-        // And back again
-        let next = q.step(4, true, 1).unwrap();
-        assert_eq!(q.step(next, true, -1), Some(4));
+        let mut round = vec![playing(&q)];
+        for _ in 0..9 {
+            q.next(true);
+            round.push(playing(&q));
+        }
+        round.sort();
+        assert_eq!(round, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn queued_songs_go_first_then_back_where_it_was() {
+        let mut q = queue(4, 1, false);
+        q.enqueue(vec![item(10), item(11)]);
+        assert_eq!(q.peek_next(false).unwrap().track_id, 10);
+        q.next(false);
+        assert_eq!(playing(&q), 10);
+        assert!(q.playing_queued());
+        assert_eq!(q.index(), Some(1));
+        q.next(false);
+        assert_eq!(playing(&q), 11);
+        q.next(false);
+        assert_eq!(playing(&q), 2);
+        assert!(!q.playing_queued());
+    }
+
+    #[test]
+    fn back_from_a_queued_song_is_the_loaded_one() {
+        let mut q = queue(3, 1, false);
+        q.enqueue(vec![item(10)]);
+        q.next(false);
+        assert_eq!(q.peek_prev().unwrap().track_id, 1);
+        q.prev();
+        assert_eq!(playing(&q), 1);
+    }
+
+    #[test]
+    fn edits_last_until_it_wraps() {
+        let mut q = queue(4, 0, false);
+        assert!(q.move_item(false, 2, 0));
+        assert_eq!(q.view().next, [3, 1, 2]);
+        assert!(q.remove(false, 1));
+        assert_eq!(q.view().next, [3, 2]);
+        q.next(false);
+        assert_eq!(playing(&q), 3);
+        q.next(false);
+        q.next(false);
+        // Around again, as loaded
+        assert_eq!(playing(&q), 0);
+        assert_eq!(q.view().next, [1, 2, 3]);
+    }
+
+    #[test]
+    fn moves_stay_in_their_list() {
+        let mut q = queue(3, 0, false);
+        q.enqueue(vec![item(10), item(11)]);
+        assert!(q.move_item(true, 1, 0));
+        let ids: Vec<i64> = q.view().queued.iter().map(|q| q.item.track_id).collect();
+        assert_eq!(ids, [11, 10]);
+        assert!(!q.move_item(true, 0, 2));
+        assert!(!q.move_item(false, 0, 2));
+    }
+
+    #[test]
+    fn playing_a_queued_one_skips_those_before() {
+        let mut q = queue(3, 0, false);
+        q.enqueue(vec![item(10), item(11), item(12)]);
+        assert!(q.play(true, 1));
+        assert_eq!(playing(&q), 11);
+        let ids: Vec<i64> = q.view().queued.iter().map(|q| q.item.track_id).collect();
+        assert_eq!(ids, [12]);
+        assert!(q.play(false, 1));
+        assert_eq!(playing(&q), 2);
+        // The user's queue still goes first
+        assert_eq!(q.peek_next(false).unwrap().track_id, 12);
     }
 }

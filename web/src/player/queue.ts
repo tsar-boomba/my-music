@@ -1,26 +1,136 @@
-import type { QueueItem } from './bindings';
+import type { QueueItem, QueueView, QueuedItem } from './bindings';
 
-/** Which song comes next, like the Rust player's queue. Both orders wrap around */
+/**
+ * What plays next, like the Rust player's queue: songs the user queued first,
+ * then the loaded ones in order or shuffled. Edits to the loaded order last
+ * until it wraps around
+ */
 export class Queue {
-	readonly items: QueueItem[];
-	/** Made once per queue, so toggling shuffle keeps its order */
-	private shuffled: number[];
+	private items: QueueItem[] = [];
+	/** Made once per load, so toggling shuffle keeps its order */
+	private shuffled: number[] = [];
+	/** Indexes into `items` in play order, edits change this */
+	private order: number[] = [];
+	/** In `order`, the loaded song playing or last played */
+	private position = 0;
+	private user: QueuedItem[] = [];
+	/** The user's song playing, if one is */
+	private playing: QueuedItem | null = null;
+	private nextId = 0;
 
-	constructor(items: QueueItem[]) {
+	/** Replaces the loaded songs, the user's queue stays */
+	load(items: QueueItem[], index: number, shuffle: boolean) {
 		this.items = items;
 		this.shuffled = items.map((_, i) => i);
 		for (let i = this.shuffled.length - 1; i > 0; i--) {
 			const j = Math.floor(Math.random() * (i + 1));
 			[this.shuffled[i], this.shuffled[j]] = [this.shuffled[j], this.shuffled[i]];
 		}
+		this.order = this.original(shuffle);
+		this.position = Math.max(this.order.indexOf(index), 0);
+		this.playing = null;
 	}
 
-	/** `by` steps from `index` in the chosen order */
-	step(index: number, shuffle: boolean, by: number): number | null {
-		const len = this.items.length;
-		if (!len) return null;
-		const position = shuffle ? Math.max(this.shuffled.indexOf(index), 0) : index < len ? index : 0;
-		const next = (((position + by) % len) + len) % len;
-		return shuffle ? this.shuffled[next] : next;
+	private original(shuffle: boolean) {
+		return shuffle ? [...this.shuffled] : this.items.map((_, i) => i);
+	}
+
+	/** The loaded song playing or last played */
+	index(): number | null {
+		return this.order[this.position] ?? null;
+	}
+
+	current(): QueueItem | null {
+		if (this.playing) return this.playing.item;
+		const index = this.index();
+		return index != null ? (this.items[index] ?? null) : null;
+	}
+
+	playingQueued() {
+		return this.playing != null;
+	}
+
+	/** The user's next song, else the next loaded one. Past the end, the loaded songs go back to how they were */
+	next(shuffle: boolean): boolean {
+		const queued = this.user.shift();
+		if (queued) {
+			this.playing = queued;
+			return true;
+		}
+		if (!this.order.length) return false;
+		this.playing = null;
+		this.position += 1;
+		if (this.position >= this.order.length) {
+			this.order = this.original(shuffle);
+			this.position = 0;
+		}
+		return true;
+	}
+
+	/** From the user's song back to the loaded one before it, else the loaded one before this */
+	prev(): boolean {
+		if (!this.order.length) return false;
+		if (this.playing) {
+			this.playing = null;
+		} else {
+			this.position = (this.position + this.order.length - 1) % this.order.length;
+		}
+		return true;
+	}
+
+	/** Back to the plain or shuffled order, from the song playing */
+	setShuffle(shuffle: boolean) {
+		const index = this.index();
+		this.order = this.original(shuffle);
+		this.position = index != null ? Math.max(this.order.indexOf(index), 0) : 0;
+	}
+
+	enqueue(items: QueueItem[]) {
+		for (const item of items) this.user.push({ id: ++this.nextId, item });
+	}
+
+	clearQueued() {
+		this.user = [];
+	}
+
+	/** Where the loaded songs left start in `order` */
+	private upcoming() {
+		return Math.min(this.position + 1, this.order.length);
+	}
+
+	move(queued: boolean, from: number, to: number): boolean {
+		const list = queued ? this.user : this.order;
+		const start = queued ? 0 : this.upcoming();
+		const len = list.length - start;
+		if (from < 0 || to < 0 || from >= len || to >= len) return false;
+		const [moved] = list.splice(start + from, 1);
+		(list as unknown[]).splice(start + to, 0, moved);
+		return true;
+	}
+
+	remove(queued: boolean, index: number): boolean {
+		const list = queued ? this.user : this.order;
+		const at = (queued ? 0 : this.upcoming()) + index;
+		if (index < 0 || at >= list.length) return false;
+		list.splice(at, 1);
+		return true;
+	}
+
+	/** Jumps to one, the user's songs before it are skipped */
+	play(queued: boolean, index: number): boolean {
+		if (queued) {
+			if (index < 0 || index >= this.user.length) return false;
+			this.playing = this.user.splice(0, index + 1)[index];
+		} else {
+			const at = this.upcoming() + index;
+			if (index < 0 || at >= this.order.length) return false;
+			this.position = at;
+			this.playing = null;
+		}
+		return true;
+	}
+
+	view(): QueueView {
+		return { queued: [...this.user], next: this.order.slice(this.upcoming()) };
 	}
 }

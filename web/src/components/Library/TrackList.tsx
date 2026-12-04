@@ -2,8 +2,9 @@ import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
-import { TbCircleCheckFilled, TbDots, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
+import { TbCircleCheckFilled, TbDots, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
 import { usePlayback, usePlayingTrackId } from '../Playback';
+import { player } from '../../player';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { apiSend } from '../../api';
@@ -204,7 +205,7 @@ const TrackMenu = (props: MenuProps) => {
 const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 	const { library, mutate } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
-	const { startSession } = usePlayback();
+	const { startSession, addToQueue } = usePlayback();
 	const { status, ids, api } = useDownloads();
 	const album = track.albumId != null ? library?.albums.get(track.albumId) : undefined;
 	const pin = { type: 'track' as const, id: track.id };
@@ -244,6 +245,8 @@ const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 			</Menu.Target>
 			<Menu.Dropdown onClick={(e) => e.stopPropagation()}>
 				{item(<TbInfoCircle />, 'Details', () => openSongDetailModal({ track, album }))}
+				{player.canQueue() &&
+					item(<TbPlaylist />, 'Add to Queue', () => addToQueue([{ id: track.id, title: track.title }]))}
 				{item(<TbPlaylistAdd />, 'Add to Playlist', () => openAddToPlaylist([track.id]))}
 				{/* Kept some other way, an album or playlist, says nothing here */}
 				{status &&

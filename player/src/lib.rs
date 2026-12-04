@@ -23,6 +23,7 @@ pub struct Player {
     commands: mpsc::UnboundedSender<PlayerCommand>,
     snapshots: watch::Receiver<PlayerSnapshot>,
     queue: watch::Receiver<Arc<Vec<QueueItem>>>,
+    view: watch::Receiver<QueueView>,
     events: broadcast::Sender<PlayerEvent>,
 }
 
@@ -33,6 +34,7 @@ impl Player {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (queue_tx, queue) = watch::channel(Arc::default());
+        let (view_tx, view) = watch::channel(QueueView::default());
         let (events, _) = broadcast::channel(32);
         let media = media::controls(commands.downgrade());
         let engine = engine::Engine::new(
@@ -42,6 +44,7 @@ impl Player {
             commands_rx,
             snapshots_tx,
             queue_tx,
+            view_tx,
             events.clone(),
             media,
         );
@@ -50,6 +53,7 @@ impl Player {
             commands,
             snapshots,
             queue,
+            view,
             events,
         }
     }
@@ -65,6 +69,11 @@ impl Player {
     /// What's loaded, for a page that didn't load it
     pub fn queue(&self) -> Arc<Vec<QueueItem>> {
         self.queue.borrow().clone()
+    }
+
+    /// What plays next, changes as songs play
+    pub fn queue_view(&self) -> watch::Receiver<QueueView> {
+        self.view.clone()
     }
 
     pub fn events(&self) -> broadcast::Receiver<PlayerEvent> {

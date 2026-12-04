@@ -34,7 +34,8 @@ use crate::{
     queue::Queue,
     source::{AHEAD, PRELOAD_AHEAD, Store},
     types::{
-        LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, QueueItem, SourceKind,
+        LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, QueueItem, QueueView,
+        SourceKind,
     },
 };
 
@@ -77,7 +78,7 @@ impl Drop for Task {
 }
 
 struct Current {
-    index: usize,
+    play_id: u32,
     kind: SourceKind,
     generation: u64,
     /// Seconds into the song the output was flushed at
@@ -105,6 +106,7 @@ pub(crate) struct Engine {
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
     snapshots: watch::Sender<PlayerSnapshot>,
     queue_tx: watch::Sender<Arc<Vec<QueueItem>>>,
+    view_tx: watch::Sender<QueueView>,
     events: broadcast::Sender<PlayerEvent>,
     decoded_tx: mpsc::UnboundedSender<(u64, Decoded)>,
     decoded_rx: mpsc::UnboundedReceiver<(u64, Decoded)>,
@@ -163,6 +165,7 @@ impl Engine {
         commands: mpsc::UnboundedReceiver<PlayerCommand>,
         snapshots: watch::Sender<PlayerSnapshot>,
         queue_tx: watch::Sender<Arc<Vec<QueueItem>>>,
+        view_tx: watch::Sender<QueueView>,
         events: broadcast::Sender<PlayerEvent>,
         media: Box<dyn MediaControls>,
     ) -> Self {
@@ -181,6 +184,7 @@ impl Engine {
             commands,
             snapshots,
             queue_tx,
+            view_tx,
             events,
             decoded_tx,
             decoded_rx,
@@ -248,12 +252,12 @@ impl Engine {
                 autoplay,
             } => {
                 self.queue_tx.send_replace(Arc::new(queue.clone()));
-                self.queue = Queue::new(queue);
-                self.preloaded_for = None;
-                if self.queue.is_empty() {
+                self.queue.load(queue, index, self.state.shuffle);
+                self.queue_changed();
+                if self.queue.current().is_none() {
                     self.stop();
                 } else {
-                    self.start(index, position, autoplay);
+                    self.start(position, autoplay);
                 }
             }
             PlayerCommand::Play => self.set_playing(true),
@@ -265,8 +269,13 @@ impl Engine {
                 );
                 self.set_playing(!playing);
             }
-            PlayerCommand::Next => self.step(1),
-            PlayerCommand::Prev => self.step(-1),
+            PlayerCommand::Next => self.next(),
+            PlayerCommand::Prev => {
+                if self.queue.prev() {
+                    self.queue_changed();
+                    self.start(0.0, true);
+                }
+            }
             PlayerCommand::Seek { seconds } => {
                 if let Some(current) = &self.current {
                     let end = current.duration.unwrap_or(f64::MAX);
@@ -291,7 +300,8 @@ impl Engine {
             PlayerCommand::SetLoop { mode } => self.state.loop_mode = mode,
             PlayerCommand::SetShuffle { shuffle } => {
                 self.state.shuffle = shuffle;
-                self.preloaded_for = None;
+                self.queue.set_shuffle(shuffle);
+                self.queue_changed();
             }
             PlayerCommand::SetPreferOriginal { prefer } => {
                 self.state.prefer_original = prefer;
@@ -303,7 +313,42 @@ impl Engine {
                     self.play_from(kind, self.position(), playing);
                 }
             }
+            PlayerCommand::Enqueue { items } => {
+                self.queue.enqueue(items);
+                self.queue_changed();
+            }
+            PlayerCommand::MoveQueued { queued, from, to } => {
+                if self.queue.move_item(queued, from, to) {
+                    self.queue_changed();
+                }
+            }
+            PlayerCommand::RemoveQueued { queued, index } => {
+                if self.queue.remove(queued, index) {
+                    self.queue_changed();
+                }
+            }
+            PlayerCommand::PlayQueued { queued, index } => {
+                if self.queue.play(queued, index) {
+                    self.queue_changed();
+                    self.start(0.0, true);
+                }
+            }
+            PlayerCommand::ClearQueued => {
+                self.queue.clear_queued();
+                self.queue_changed();
+            }
         }
+    }
+
+    /// The ui shows what's next, and preloading follows it
+    fn queue_changed(&mut self) {
+        self.preloaded_for = None;
+        self.view_tx.send_if_modified(|view| {
+            let new = self.queue.view();
+            let changed = *view != new;
+            *view = new;
+            changed
+        });
     }
 
     /// Nothing loaded, like a fresh player
@@ -314,22 +359,28 @@ impl Engine {
             output.set_paused(true);
         }
         self.state.index = None;
+        self.state.track_id = None;
+        self.state.queued = false;
         self.state.source = None;
         self.state.status = PlayerStatus::Idle;
     }
 
-    fn step(&mut self, by: isize) {
-        let index = self.state.index.unwrap_or(0);
-        if let Some(next) = self.queue.step(index, self.state.shuffle, by) {
-            self.start(next, 0.0, true);
+    fn next(&mut self) {
+        if self.queue.next(self.state.shuffle) {
+            self.queue_changed();
+            self.start(0.0, true);
         }
     }
 
     fn set_playing(&mut self, playing: bool) {
         if self.current.is_none() {
-            // Nothing loaded yet, start the queue
-            if playing && !self.queue.is_empty() {
-                self.start(self.state.index.unwrap_or(0), 0.0, true);
+            // Nothing playing yet, start the queue
+            if playing {
+                if self.queue.current().is_some() {
+                    self.start(0.0, true);
+                } else {
+                    self.next();
+                }
             }
             return;
         }
@@ -347,21 +398,23 @@ impl Engine {
         };
     }
 
-    /// A new play of the song at `index`
-    fn start(&mut self, index: usize, position: f64, play: bool) {
-        self.start_as(index, position, play, None);
+    /// A new play of the queue's current song
+    fn start(&mut self, position: f64, play: bool) {
+        self.start_as(position, play, None);
     }
 
     /// Like `start`, in the source `keep` if the song has it
-    fn start_as(&mut self, index: usize, position: f64, play: bool, keep: Option<SourceKind>) {
-        let Some(item) = self.queue.get(index) else {
+    fn start_as(&mut self, position: f64, play: bool, keep: Option<SourceKind>) {
+        let Some(item) = self.queue.current() else {
             return;
         };
         let Some(kind) = self.choose(item, keep) else {
             self.error(format!("{} has no files to play", item.title));
             return;
         };
-        self.state.index = Some(index);
+        self.state.index = self.queue.index();
+        self.state.track_id = Some(item.track_id);
+        self.state.queued = self.queue.playing_queued();
         self.state.play_id = self.state.play_id.wrapping_add(1);
         self.started = Instant::now();
         self.current = None;
@@ -393,10 +446,8 @@ impl Engine {
 
     /// (Re)starts the current song's audio from `position`, for a start, seek or new file
     fn play_from(&mut self, kind: SourceKind, position: f64, play: bool) {
-        let Some(index) = self.state.index else {
-            return;
-        };
-        let Some(item) = self.queue.get(index) else {
+        let play_id = self.state.play_id;
+        let Some(item) = self.queue.current() else {
             return;
         };
         let Some(url) = item.sources.get(kind) else {
@@ -446,10 +497,10 @@ impl Engine {
         let duration = self
             .current
             .as_ref()
-            .filter(|c| c.index == index)
+            .filter(|c| c.play_id == play_id)
             .and_then(|c| c.duration);
         self.current = Some(Current {
-            index,
+            play_id,
             kind,
             generation,
             start: position,
@@ -532,9 +583,9 @@ impl Engine {
             // Again in the source picked for it
             LoopMode::Song => {
                 let kind = self.current.as_ref().map(|c| c.kind);
-                self.start_as(self.state.index.unwrap_or(0), 0.0, true, kind);
+                self.start_as(0.0, true, kind);
             }
-            LoopMode::Queue => self.step(1),
+            LoopMode::Queue => self.next(),
         }
     }
 
@@ -583,21 +634,20 @@ impl Engine {
         }
         self.preloaded_for = Some(self.state.play_id);
 
-        let index = current.index;
         let playing = self
             .queue
-            .get(index)
+            .current()
             .filter(|_| !current.local)
             .and_then(|item| item.sources.get(current.kind))
             .and_then(|url| self.base.join(url).ok());
         let mut wanted: Vec<Url> = playing.clone().into_iter().collect();
-        for by in [1, -1] {
+        let neighbours = [
+            self.queue.peek_next(self.state.shuffle),
+            self.queue.peek_prev(),
+        ];
+        for item in neighbours {
             // Downloaded ones need no head start
-            let url = self
-                .queue
-                .step(index, self.state.shuffle, by)
-                .filter(|&i| i != index)
-                .and_then(|i| self.queue.get(i))
+            let url = item
                 .and_then(|item| {
                     let kind = self.choose(item, None)?;
                     if self.local_file(item.track_id, kind).is_some() {
@@ -660,7 +710,7 @@ impl Engine {
         let duration = self.current.as_ref().and_then(|c| c.duration);
         let needed = LISTEN_SECS.min(duration.map_or(f64::MAX, |d| d / 2.0));
         if self.listened.heard >= needed
-            && let Some(item) = self.state.index.and_then(|i| self.queue.get(i))
+            && let Some(item) = self.queue.current()
         {
             self.listened.sent = true;
             self.events
@@ -672,7 +722,7 @@ impl Engine {
     }
 
     fn observe_listens(&mut self) {
-        let item = self.state.index.and_then(|i| self.queue.get(i));
+        let item = self.queue.current();
         let observed = item.map(|item| Observed {
             track_id: item.track_id,
             play_id: self.state.play_id,
@@ -704,7 +754,7 @@ impl Engine {
     /// Tells the OS what's playing when that changes, it keeps time itself
     fn show(&mut self) {
         let snapshot = self.snapshots.borrow().clone();
-        let Some(item) = snapshot.index.and_then(|i| self.queue.get(i)) else {
+        let Some(item) = self.queue.current().filter(|_| snapshot.track_id.is_some()) else {
             if self.shown.take().is_some() {
                 self.media.update(None);
             }

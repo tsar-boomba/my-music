@@ -12,6 +12,7 @@
 		"allow-player-send",
 		"allow-player-snapshot",
 		"allow-player-queue",
+		"allow-player-queue-view",
 		"allow-native-info",
 		"allow-downloads-status",
 		"allow-downloads-pin",
