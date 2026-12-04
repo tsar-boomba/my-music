@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useLibrary } from '../utils/maps';
 import { searchTracks, tagsOf } from '../utils/search';
 import { SearchBar } from '../components/SearchBar';
+import { DownloadButton } from '../components/DownloadButton';
 import { AlbumCover } from '../components/Playback/AlbumCover';
 import { TrackList } from '../components/Library/TrackList';
 import { openEditAlbumModal } from '../components/Library/EditAlbumModal';
@@ -75,6 +76,7 @@ export const Album = () => {
 				>
 					Play
 				</Button>
+				<DownloadButton pin={{ type: 'album', id: album.id }} name={album.title} trackIds={tracks.map((t) => t.id)} />
 				{user?.admin && (
 					<Button variant='light' color='gray' onClick={() => openEditAlbumModal(album)}>
 						Edit

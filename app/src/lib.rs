@@ -7,8 +7,10 @@ use std::{
     time::Duration,
 };
 
-use my_music_player::PlayerEvent;
-use my_music_player::{Player, PlayerCommand, PlayerSnapshot};
+use my_music_player::{
+    Player, PlayerCommand, PlayerEvent, PlayerSnapshot,
+    downloads::{DownloadStatus, Downloads, Pin},
+};
 use reqwest::{Client, cookie::CookieStore, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -21,7 +23,8 @@ const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
 /// updates without the app, knows what this build understands
-const NATIVE_API: u32 = 1;
+/// 2: downloads
+const NATIVE_API: u32 = 2;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -38,6 +41,10 @@ pub struct PlayerUpdate(PlayerSnapshot);
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
 pub struct PlayerNotice(PlayerEvent);
 
+/// What's downloaded and how syncing is going, whenever it changes
+#[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
+pub struct DownloadsUpdate(DownloadStatus);
+
 /// Commands and events, also what the TypeScript bindings are made from
 fn ipc() -> tauri_specta::Builder<tauri::Wry> {
     tauri_specta::Builder::<tauri::Wry>::new()
@@ -46,9 +53,17 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
             set_theme,
             player_send,
             player_snapshot,
-            native_info
+            native_info,
+            downloads_status,
+            downloads_pin,
+            downloads_originals,
+            downloaded_tracks
         ])
-        .events(tauri_specta::collect_events![PlayerUpdate, PlayerNotice])
+        .events(tauri_specta::collect_events![
+            PlayerUpdate,
+            PlayerNotice,
+            DownloadsUpdate
+        ])
         // Ids and indexes are nowhere near 2^53
         .dangerously_cast_bigints_to_number()
         // Positions and volumes are never NaN, so just `number`
@@ -75,6 +90,15 @@ fn load_saved(app: &AppHandle) -> Saved {
         .unwrap_or_default()
 }
 
+/// `tauri dev` uses the Vite dev server, which proxies the api to the
+/// local server. Otherwise the one set up
+fn server(app: &AppHandle) -> Option<Url> {
+    match &app.config().build.dev_url {
+        Some(dev) if tauri::is_dev() => Some(dev.clone()),
+        _ => load_saved(app).server,
+    }
+}
+
 fn save(app: &AppHandle, saved: &Saved) -> Result<(), String> {
     let path = saved_path(app).ok_or("no config dir")?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -98,14 +122,44 @@ impl CookieStore for ServerCookies {
     }
 }
 
-struct NativePlayer {
+/// The player and downloads, sharing the login
+struct Native {
     player: Player,
+    downloads: Arc<Downloads>,
     cookies: Arc<ServerCookies>,
 }
 
 /// Made for the first command, once the server is known
 #[derive(Default)]
-struct PlayerState(tokio::sync::Mutex<Option<NativePlayer>>);
+struct PlayerState(tokio::sync::Mutex<Option<Native>>);
+
+type NativeGuard<'a> = tokio::sync::MappedMutexGuard<'a, Native>;
+
+/// The player and downloads, made on first use. `login` reads the webview's
+/// cookies again, for a new queue or downloads, which pick up logins and logouts
+async fn native<'a>(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    state: &'a PlayerState,
+    login: bool,
+) -> Result<NativeGuard<'a>, String> {
+    let mut guard = state.0.lock().await;
+    let fresh = guard.is_none();
+    if fresh {
+        *guard = Some(spawn_native(app)?);
+    }
+    let native = tokio::sync::MutexGuard::map(guard, |n| n.as_mut().expect("just made"));
+    if fresh || login {
+        let host = native.cookies.server.host_str().unwrap_or_default();
+        match cookie_header(window, host).await {
+            Ok(header) => {
+                *native.cookies.header.lock().unwrap() = HeaderValue::from_str(&header).ok()
+            }
+            Err(err) => tracing::warn!("couldn't read the login: {err}"),
+        }
+    }
+    Ok(native)
+}
 
 /// Starts the server's web app, letting it use the player
 fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
@@ -120,7 +174,11 @@ fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
             .permission("allow-set-theme")
             .permission("allow-player-send")
             .permission("allow-player-snapshot")
-            .permission("allow-native-info"),
+            .permission("allow-native-info")
+            .permission("allow-downloads-status")
+            .permission("allow-downloads-pin")
+            .permission("allow-downloads-originals")
+            .permission("allow-downloaded-tracks"),
     )
     .map_err(|e| e.to_string())?;
     match app.get_webview_window(WINDOW) {
@@ -215,24 +273,63 @@ async fn player_send(
     command: PlayerCommand,
 ) -> Result<(), String> {
     // Held across reading cookies so commands stay in order
-    let mut guard = state.0.lock().await;
-    let fresh = guard.is_none();
-    let native = match &mut *guard {
-        Some(native) => native,
-        slot => slot.insert(spawn_player(&app)?),
-    };
-    // A new queue picks up logins and logouts
-    if fresh || matches!(command, PlayerCommand::Load { .. }) {
-        let host = native.cookies.server.host_str().unwrap_or_default();
-        match cookie_header(&window, host).await {
-            Ok(header) => {
-                *native.cookies.header.lock().unwrap() = HeaderValue::from_str(&header).ok()
-            }
-            Err(err) => tracing::warn!("couldn't read the login: {err}"),
-        }
-    }
+    let load = matches!(command, PlayerCommand::Load { .. });
+    let native = native(&app, &window, &state, load).await?;
     native.player.send(command);
     Ok(())
+}
+
+/// Also checks the server for changes to what's kept, so opening the app syncs
+#[tauri::command]
+#[specta::specta]
+async fn downloads_status(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<DownloadStatus, String> {
+    let native = native(&app, &window, &state, true).await?;
+    native.downloads.sync();
+    Ok(native.downloads.status().borrow().clone())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn downloads_pin(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+    pin: Pin,
+    on: bool,
+) -> Result<(), String> {
+    let native = native(&app, &window, &state, true).await?;
+    native.downloads.set_pin(pin, on);
+    Ok(())
+}
+
+/// Originals instead of opus, for everything kept
+#[tauri::command]
+#[specta::specta]
+async fn downloads_originals(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+    on: bool,
+) -> Result<(), String> {
+    let native = native(&app, &window, &state, true).await?;
+    native.downloads.set_originals(on);
+    Ok(())
+}
+
+/// Ids of the songs on the device
+#[tauri::command]
+#[specta::specta]
+async fn downloaded_tracks(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<Vec<i64>, String> {
+    let native = native(&app, &window, &state, false).await?;
+    Ok(native.downloads.tracks())
 }
 
 /// The webview's cookies for `host`, as a Cookie header. Matched here since
@@ -335,8 +432,8 @@ async fn player_snapshot(state: tauri::State<'_, PlayerState>) -> Result<PlayerS
     })
 }
 
-fn spawn_player(app: &AppHandle) -> Result<NativePlayer, String> {
-    let server = load_saved(app).server.ok_or("no server set")?;
+fn spawn_native(app: &AppHandle) -> Result<Native, String> {
+    let server = server(app).ok_or("no server set")?;
     let cookies = Arc::new(ServerCookies {
         server: server.clone(),
         header: Mutex::new(None),
@@ -352,7 +449,17 @@ fn spawn_player(app: &AppHandle) -> Result<NativePlayer, String> {
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
-    let player = Player::spawn(client, server);
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        // Dev servers' ids aren't the real one's
+        .join(if tauri::is_dev() { "downloads-dev" } else { "downloads" });
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "ios")]
+    exclude_from_backup(&dir);
+    let downloads = Downloads::open(dir, client.clone(), server.clone());
+    let player = Player::spawn(client, server, Some(downloads.clone()));
 
     // Forward what the player does to the page
     let (app_snapshots, app_events) = (app.clone(), app.clone());
@@ -369,7 +476,32 @@ fn spawn_player(app: &AppHandle) -> Result<NativePlayer, String> {
             PlayerNotice(event).emit(&app_events).ok();
         }
     });
-    Ok(NativePlayer { player, cookies })
+    // Many changes a second while downloading, the page needs a few
+    let app_downloads = app.clone();
+    let mut status = downloads.status();
+    tauri::async_runtime::spawn(async move {
+        while status.changed().await.is_ok() {
+            let now = status.borrow_and_update().clone();
+            DownloadsUpdate(now).emit(&app_downloads).ok();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    Ok(Native {
+        player,
+        downloads,
+        cookies,
+    })
+}
+
+/// Songs can be downloaded again, so they needn't fill the phone's backup
+#[cfg(target_os = "ios")]
+fn exclude_from_backup(dir: &std::path::Path) {
+    use objc2_foundation::{NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+    let yes = NSNumber::numberWithBool(true);
+    if let Err(err) = unsafe { url.setResourceValue_forKey_error(Some(&yes), NSURLIsExcludedFromBackupKey) } {
+        tracing::warn!("couldn't keep downloads out of backups: {err:?}");
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -387,7 +519,7 @@ pub fn run() {
         .setup(move |app| {
             ipc.mount_events(app);
             let handle = app.handle();
-            match load_saved(handle).server {
+            match server(handle) {
                 Some(server) => open_server(handle, &server)?,
                 None => window(handle, WebviewUrl::App("setup.html".into()))?,
             }

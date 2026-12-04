@@ -7,6 +7,8 @@ import { Users } from '../components/Settings/Users';
 import { Jobs } from '../components/Settings/Jobs';
 import { Playback } from '../components/Settings/Playback';
 import { Server } from '../components/Settings/Server';
+import { Downloads } from '../components/Settings/Downloads';
+import { useDownloads } from '../utils/downloads';
 import * as classes from '../components/Library/Library.css';
 import { useJobProblems } from '../components/Layout/nav';
 
@@ -14,6 +16,7 @@ export const Settings = () => {
 	const { user } = useAuth({ admin: true });
 	const { data: jobs } = useJobProblems(!!user?.admin);
 	const failed = jobs?.problems.some((p) => p.status === 'failed');
+	const { status: downloads } = useDownloads();
 	const [tab, setTab] = useLocalStorage({
 		key: 'settingsTab',
 		defaultValue: 'sources'
@@ -30,6 +33,7 @@ export const Settings = () => {
 				</Indicator>
 			</Tabs.Tab>
 			<Tabs.Tab value='playback' onClick={() => setTab('playback')}>Playback</Tabs.Tab>
+			{downloads && <Tabs.Tab value='downloads' onClick={() => setTab('downloads')}>Downloads</Tabs.Tab>}
 			<Tabs.Tab value='server' onClick={() => setTab('server')}>Server</Tabs.Tab>
 		</Tabs.List>
 
@@ -51,6 +55,10 @@ export const Settings = () => {
 
 		<Tabs.Panel value='playback'>
 			<Playback />
+		</Tabs.Panel>
+
+		<Tabs.Panel value='downloads'>
+			<Downloads />
 		</Tabs.Panel>
 
 		<Tabs.Panel value='server'>

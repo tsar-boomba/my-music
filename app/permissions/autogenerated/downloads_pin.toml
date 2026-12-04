@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-downloads-pin"
+description = "Enables the downloads_pin command without any pre-configured scope."
+commands.allow = ["downloads_pin"]
+
+[[permission]]
+identifier = "deny-downloads-pin"
+description = "Denies the downloads_pin command without any pre-configured scope."
+commands.deny = ["downloads_pin"]

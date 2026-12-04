@@ -13,15 +13,44 @@ export const commands = {
 	playerSend: (command: PlayerCommand, options?: InvokeOptions) => __TAURI_INVOKE<null>("player_send", { command }, options),
 	playerSnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<PlayerSnapshot>("player_snapshot", undefined, options),
 	nativeInfo: (options?: InvokeOptions) => __TAURI_INVOKE<NativeInfo>("native_info", undefined, options),
+	/**  Also checks the server for changes to what's kept, so opening the app syncs */
+	downloadsStatus: (options?: InvokeOptions) => __TAURI_INVOKE<DownloadStatus>("downloads_status", undefined, options),
+	downloadsPin: (pin: Pin, on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_pin", { pin, on }, options),
+	/**  Originals instead of opus, for everything kept */
+	downloadsOriginals: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_originals", { on }, options),
+	/**  Ids of the songs on the device */
+	downloadedTracks: (options?: InvokeOptions) => __TAURI_INVOKE<number[]>("downloaded_tracks", undefined, options),
 };
 
 /** Events */
 export const events = {
+	downloadsUpdate: makeEvent<DownloadsUpdate, DownloadsUpdate>("downloads-update"),
 	playerNotice: makeEvent<PlayerNotice, PlayerNotice>("player-notice"),
 	playerUpdate: makeEvent<PlayerUpdate, PlayerUpdate>("player-update"),
 };
 
 /* Types */
+/**  What's kept and how it's going */
+export type DownloadStatus = {
+	pins: Pin[],
+	/**  Originals instead of opus */
+	originals: boolean,
+	/**  Songs the pins cover, as of the last sync */
+	wanted: number,
+	/**  Of those, the ones on the device */
+	done: number,
+	/**  On the device, songs and covers */
+	bytes: number,
+	syncing: boolean,
+	/**  Why the last sync stopped short */
+	error: string | null,
+	/**  Changes whenever the songs on the device do */
+	version: number,
+};
+
+/**  What's downloaded and how syncing is going, whenever it changes */
+export type DownloadsUpdate = DownloadStatus;
+
 export type LoopMode = "queue" | "song";
 
 /**  What the page asks first. Builds before it have no such command, api 0 */
@@ -29,6 +58,9 @@ export type NativeInfo = {
 	api: number,
 	version: string,
 };
+
+/**  Something to keep downloaded */
+export type Pin = { type: "library" } | { type: "album"; id: number } | { type: "playlist"; id: number };
 
 export type PlayerCommand = 
 /**  Replaces the queue and starts `index`. An empty queue stops */

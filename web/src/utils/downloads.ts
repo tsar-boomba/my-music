@@ -1,0 +1,72 @@
+import { useSyncExternalStore } from 'react';
+import { IN_APP, NATIVE_API } from '../inApp';
+import type { DownloadStatus, Pin } from '../player/bindings';
+
+export type { Pin } from '../player/bindings';
+
+type Downloads = {
+	/** Unset outside the app, or in builds without downloads */
+	status: DownloadStatus | null;
+	/** Songs on the device */
+	ids: Set<number>;
+};
+
+let state: Downloads = { status: null, ids: new Set() };
+const listeners = new Set<() => void>();
+let started = false;
+
+const set = (next: Partial<Downloads>) => {
+	state = { ...state, ...next };
+	listeners.forEach((listener) => listener());
+};
+
+const bindings = () => import('../player/bindings');
+
+/** Listens for changes, refetching the ids when the songs on the device change */
+const start = async () => {
+	if (!IN_APP || (await NATIVE_API) < 2) return;
+	const { commands, events } = await bindings();
+	let version: number | null = null;
+	const update = async (status: DownloadStatus) => {
+		set({ status });
+		if (status.version === version) return;
+		version = status.version;
+		set({ ids: new Set(await commands.downloadedTracks()) });
+	};
+	events.downloadsUpdate.listen((e) => update(e.payload));
+	update(await commands.downloadsStatus()).catch(console.error);
+};
+
+const subscribe = (listener: () => void) => {
+	if (!started) {
+		started = true;
+		start().catch(console.error);
+	}
+	listeners.add(listener);
+	return () => void listeners.delete(listener);
+};
+
+export const useDownloads = () => useSyncExternalStore(subscribe, () => state);
+
+export const samePin = (a: Pin, b: Pin) => a.type === b.type && ('id' in a ? a.id : null) === ('id' in b ? b.id : null);
+
+export const isPinned = (status: DownloadStatus, pin: Pin) => status.pins.some((p) => samePin(p, pin));
+
+export const setPinned = async (pin: Pin, on: boolean) => {
+	const { commands } = await bindings();
+	await commands.downloadsPin(pin, on);
+};
+
+export const setOriginals = async (on: boolean) => {
+	const { commands } = await bindings();
+	await commands.downloadsOriginals(on);
+};
+
+/** Checks the server for changes to what's kept */
+export const syncDownloads = async () => {
+	const { commands } = await bindings();
+	await commands.downloadsStatus();
+};
+
+export const formatSize = (bytes: number) =>
+	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;

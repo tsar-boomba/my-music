@@ -1,0 +1,91 @@
+import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
+import { TbX } from 'react-icons/tb';
+import { useLibrary } from '../../utils/maps';
+import { usePlaylists } from '../../utils/playlists';
+import { confirmRemoveDownload } from '../DownloadButton';
+import { Pin, formatSize, isPinned, setOriginals, setPinned, syncDownloads, useDownloads } from '../../utils/downloads';
+
+/** What's kept on this device. Only in the app */
+export const Downloads = () => {
+	const { status } = useDownloads();
+	const { library } = useLibrary();
+	const { data: playlists } = usePlaylists();
+	if (!status) return null;
+
+	const wholeLibrary = isPinned(status, { type: 'library' });
+	const name = (pin: Pin) => {
+		if (pin.type === 'album') return library?.albums.get(pin.id)?.title ?? 'An album';
+		if (pin.type === 'playlist') return playlists?.find((p) => p.id === pin.id)?.name ?? 'A playlist';
+		return 'Whole library';
+	};
+	const kept = status.pins.filter((p) => p.type !== 'library');
+
+	return (
+		<Stack align='center' p='md' maw={500} mx='auto'>
+			<Group gap='xs'>
+				{status.syncing && <Loader size='xs' />}
+				<Text>
+					{status.done} of {status.wanted} songs on this device · {formatSize(status.bytes)}
+				</Text>
+			</Group>
+			{status.error && (
+				<Text size='sm' c='red' ta='center'>
+					{status.error}
+				</Text>
+			)}
+			<Switch
+				label='Download the whole library'
+				checked={wholeLibrary}
+				onChange={(e) =>
+					e.currentTarget.checked
+						? setPinned({ type: 'library' }, true).catch(console.error)
+						: confirmRemoveDownload('the whole library', () => setPinned({ type: 'library' }, false))
+				}
+			/>
+			<Text mt='sm'>Download songs as</Text>
+			<SegmentedControl
+				value={status.originals ? 'original' : 'opus'}
+				onChange={(v) => setOriginals(v === 'original').catch(console.error)}
+				data={[
+					{ value: 'opus', label: 'Opus' },
+					{ value: 'original', label: 'Original' },
+				]}
+			/>
+			<Text size='sm' c='dimmed' ta='center'>
+				Opus is much smaller. Originals are lossless when uploaded that way, songs without opus are always
+				downloaded as originals
+			</Text>
+			{!!kept.length && (
+				<Stack gap={4} w='100%' mt='sm'>
+					<Text fw={600}>Kept</Text>
+					{kept.map((pin) => (
+						<Group key={`${pin.type}-${'id' in pin ? pin.id : ''}`} justify='space-between' wrap='nowrap'>
+							<Text truncate>
+								{name(pin)}{' '}
+								<Text span size='sm' c='dimmed'>
+									{pin.type}
+								</Text>
+							</Text>
+							<ActionIcon
+								variant='subtle'
+								color='gray'
+								aria-label='Remove download'
+								onClick={() => confirmRemoveDownload(name(pin), () => setPinned(pin, false))}
+							>
+								<TbX />
+							</ActionIcon>
+						</Group>
+					))}
+				</Stack>
+			)}
+			{!status.pins.length && (
+				<Text size='sm' c='dimmed' ta='center'>
+					Download albums and playlists from their pages to play them without a connection
+				</Text>
+			)}
+			<Button variant='light' color='gray' size='xs' loading={status.syncing} onClick={() => syncDownloads().catch(console.error)}>
+				Check for changes
+			</Button>
+		</Stack>
+	);
+};

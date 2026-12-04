@@ -20,6 +20,7 @@ import { openAddSongs } from '../components/Playlists/AddSongsModal';
 import { useLibrary } from '../utils/maps';
 import { searchTracks, tagsOf } from '../utils/search';
 import { SearchBar } from '../components/SearchBar';
+import { DownloadButton } from '../components/DownloadButton';
 import { deletePlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
 import { ListActions, TrackList } from '../components/Library/TrackList';
 import { usePlayback } from '../components/Playback';
@@ -100,6 +101,7 @@ export const Playlist = () => {
 					>
 						Add Songs
 					</Button>
+					<DownloadButton pin={{ type: 'playlist', id: playlist.id }} name={playlist.name} trackIds={playlist.trackIds} />
 					<Menu position='bottom-end'>
 						<Menu.Target>
 							<ActionIcon size='input-sm' variant='light' color='gray' aria-label='More'>

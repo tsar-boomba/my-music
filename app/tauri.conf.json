@@ -4,7 +4,13 @@
 	"version": "0.1.0",
 	"identifier": "dev.igamble.music",
 	"build": {
-		"frontendDist": "setup"
+		"frontendDist": "setup",
+		"devUrl": "http://localhost:5173",
+		"beforeDevCommand": {
+			"script": "pnpm dev",
+			"cwd": "../web",
+			"wait": false
+		}
 	},
 	"app": {
 		"windows": [],

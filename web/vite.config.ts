@@ -13,6 +13,8 @@ export default defineConfig({
 		})
 	],
 	server: {
+		// Set by `tauri ios dev`, so the phone can reach this
+		host: process.env.TAURI_DEV_HOST || undefined,
 		proxy: {
 			'/api': {
 				target: 'http://127.0.0.1:8013',

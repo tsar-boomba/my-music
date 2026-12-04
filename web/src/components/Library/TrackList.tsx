@@ -2,13 +2,14 @@ import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
-import { TbDots, TbGripVertical, TbInfoCircle, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
+import { TbCircleCheckFilled, TbDots, TbGripVertical, TbInfoCircle, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
 import { usePlayback, usePlayingTrackId } from '../Playback';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { apiSend } from '../../api';
 import { artistNames, useLibrary } from '../../utils/maps';
 import { useAuth } from '../../utils/useAuth';
+import { useDownloads } from '../../utils/downloads';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
 import * as classes from './Library.css';
@@ -54,6 +55,7 @@ export const TrackList = ({
 	const { library } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
 	const playingId = usePlayingTrackId();
+	const { ids: downloaded } = useDownloads();
 	const [limit, setLimit] = useState(BATCH);
 	const end = useRef<HTMLDivElement>(null);
 
@@ -104,6 +106,9 @@ export const TrackList = ({
 						</Text>
 					)}
 				</Box>
+				{downloaded.has(track.id) && (
+					<TbCircleCheckFilled aria-label='Downloaded' color='var(--mantine-color-dimmed)' style={{ flexShrink: 0 }} />
+				)}
 				{detail ? (
 					<Text size='sm' c='dimmed'>
 						{detail(track, i)}

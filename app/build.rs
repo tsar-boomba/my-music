@@ -7,6 +7,10 @@ fn main() {
             "player_send",
             "player_snapshot",
             "native_info",
+            "downloads_status",
+            "downloads_pin",
+            "downloads_originals",
+            "downloaded_tracks",
         ]),
     ))
     .expect("tauri build failed");

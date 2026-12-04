@@ -2,6 +2,7 @@
 //! events go out, songs advance on their own
 
 use std::{
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,6 +15,7 @@ use moq_radio::{
     resample::{Frame, Resampler, stereo},
     symphonia::core::audio::Audio,
     symphonia::core::{
+        io::{self as sio, FromTokio, MediaSource},
         packet::PacketRef,
         units::{Duration as Dur, Timestamp},
     },
@@ -26,11 +28,14 @@ use tokio::{
 };
 
 use crate::{
+    downloads::Downloads,
     media::{MediaControls, NowPlaying},
     output::{Halt, Output},
     queue::Queue,
     source::{AHEAD, PRELOAD_AHEAD, Store},
-    types::{LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, SourceKind},
+    types::{
+        LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, QueueItem, SourceKind,
+    },
 };
 
 const TICK: Duration = Duration::from_millis(250);
@@ -79,6 +84,8 @@ struct Current {
     start: f64,
     duration: Option<f64>,
     store: Option<Arc<Store>>,
+    /// Played from a downloaded file
+    local: bool,
     /// Decoding stopped on an error, playing again starts it over
     failed: bool,
     _decode: Task,
@@ -94,6 +101,7 @@ struct Listened {
 pub(crate) struct Engine {
     client: Client,
     base: Url,
+    downloads: Option<Arc<Downloads>>,
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
     snapshots: watch::Sender<PlayerSnapshot>,
     events: broadcast::Sender<PlayerEvent>,
@@ -149,6 +157,7 @@ impl Engine {
     pub fn new(
         client: Client,
         base: Url,
+        downloads: Option<Arc<Downloads>>,
         commands: mpsc::UnboundedReceiver<PlayerCommand>,
         snapshots: watch::Sender<PlayerSnapshot>,
         events: broadcast::Sender<PlayerEvent>,
@@ -164,6 +173,7 @@ impl Engine {
             listens,
             client,
             base,
+            downloads,
             commands,
             snapshots,
             events,
@@ -341,14 +351,7 @@ impl Engine {
         let Some(item) = self.queue.get(index) else {
             return;
         };
-        let kind = keep
-            .filter(|&kind| item.sources.get(kind).is_some())
-            .or_else(|| {
-                item.sources
-                    .pick(self.state.prefer_original)
-                    .map(|(kind, _)| kind)
-            });
-        let Some(kind) = kind else {
+        let Some(kind) = self.choose(item, keep) else {
             self.error(format!("{} has no files to play", item.title));
             return;
         };
@@ -363,18 +366,37 @@ impl Engine {
         self.play_from(kind, position, play);
     }
 
+    /// `keep` if it has it, else what's downloaded, else the preferred one
+    fn choose(&self, item: &QueueItem, keep: Option<SourceKind>) -> Option<SourceKind> {
+        let has = |kind: &SourceKind| item.sources.get(*kind).is_some();
+        keep.filter(has)
+            .or_else(|| {
+                let downloads = self.downloads.as_ref()?;
+                downloads.kind(item.track_id).filter(has)
+            })
+            .or_else(|| {
+                item.sources
+                    .pick(self.state.prefer_original)
+                    .map(|(kind, _)| kind)
+            })
+    }
+
+    fn local_file(&self, track_id: i64, kind: SourceKind) -> Option<PathBuf> {
+        self.downloads.as_ref()?.file(track_id, kind)
+    }
+
     /// (Re)starts the current song's audio from `position`, for a start, seek or new file
     fn play_from(&mut self, kind: SourceKind, position: f64, play: bool) {
         let Some(index) = self.state.index else {
             return;
         };
-        let Some(url) = self
-            .queue
-            .get(index)
-            .and_then(|item| item.sources.get(kind))
-        else {
+        let Some(item) = self.queue.get(index) else {
             return;
         };
+        let Some(url) = item.sources.get(kind) else {
+            return;
+        };
+        let local = self.local_file(item.track_id, kind);
         let url = match self.base.join(url) {
             Ok(url) => url,
             Err(err) => return self.error(format!("bad stream url {url}: {err}")),
@@ -385,22 +407,31 @@ impl Engine {
         };
         let generation = output.flush();
         output.set_paused(!play);
-        let store = match self.songs.iter().find(|s| s.url == url) {
-            Some(song) => song.store.clone(),
+        let is_local = local.is_some();
+        let input = match local {
+            Some(path) => Input::File(path),
             None => {
-                let store = Cell::default();
-                self.songs.push(Song {
-                    url: url.clone(),
-                    store: store.clone(),
-                    _preload: None,
-                });
-                store
+                let store = match self.songs.iter().find(|s| s.url == url) {
+                    Some(song) => song.store.clone(),
+                    None => {
+                        let store = Cell::default();
+                        self.songs.push(Song {
+                            url: url.clone(),
+                            store: store.clone(),
+                            _preload: None,
+                        });
+                        store
+                    }
+                };
+                Input::Stream {
+                    client: self.client.clone(),
+                    store,
+                    url,
+                }
             }
         };
         let task = tokio::spawn(decode(
-            self.client.clone(),
-            store,
-            url,
+            input,
             position,
             output,
             generation,
@@ -418,6 +449,7 @@ impl Engine {
             start: position,
             duration,
             store: None,
+            local: is_local,
             failed: false,
             _decode: Task(task),
         });
@@ -515,6 +547,7 @@ impl Engine {
             return decoded;
         };
         let downloaded = match (&current.store, current.duration) {
+            _ if current.local => f64::MAX,
             (Some(store), Some(duration)) if store.len > 0 => {
                 // Bytes to seconds as if the bitrate were steady
                 duration * store.downloaded_to() as f64 / store.len as f64 - self.position()
@@ -534,10 +567,11 @@ impl Engine {
         if self.preloaded_for == Some(self.state.play_id) {
             return;
         }
-        let downloaded = current
-            .store
-            .as_ref()
-            .is_some_and(|s| s.downloaded_to() >= s.len);
+        let downloaded = current.local
+            || current
+                .store
+                .as_ref()
+                .is_some_and(|s| s.downloaded_to() >= s.len);
         if !downloaded && self.started.elapsed() < PRELOAD_AFTER {
             return;
         }
@@ -547,17 +581,25 @@ impl Engine {
         let playing = self
             .queue
             .get(index)
+            .filter(|_| !current.local)
             .and_then(|item| item.sources.get(current.kind))
             .and_then(|url| self.base.join(url).ok());
         let mut wanted: Vec<Url> = playing.clone().into_iter().collect();
         for by in [1, -1] {
+            // Downloaded ones need no head start
             let url = self
                 .queue
                 .step(index, self.state.shuffle, by)
                 .filter(|&i| i != index)
                 .and_then(|i| self.queue.get(i))
-                .and_then(|item| item.sources.pick(self.state.prefer_original))
-                .and_then(|(_, url)| self.base.join(url).ok());
+                .and_then(|item| {
+                    let kind = self.choose(item, None)?;
+                    if self.local_file(item.track_id, kind).is_some() {
+                        return None;
+                    }
+                    item.sources.get(kind)
+                })
+                .and_then(|url| self.base.join(url).ok());
             if let Some(url) = url
                 && !wanted.contains(&url)
             {
@@ -702,16 +744,25 @@ impl Engine {
 
     fn fetch_artwork(&self, url: String) -> Option<Artwork> {
         let full = self.base.join(&url).ok()?;
+        let saved = self.downloads.as_ref().and_then(|d| d.cover_for_url(&url));
         let (client, tx, key) = (self.client.clone(), self.artwork_tx.clone(), url.clone());
         let fetch = tokio::spawn(async move {
             let bytes = async {
+                if let Some(path) = saved {
+                    return tokio::fs::read(path)
+                        .await
+                        .map(Bytes::from)
+                        .map_err(|e| e.to_string());
+                }
                 client
                     .get(full)
                     .send()
-                    .await?
-                    .error_for_status()?
+                    .await
+                    .and_then(|res| res.error_for_status())
+                    .map_err(|e| e.to_string())?
                     .bytes()
                     .await
+                    .map_err(|e| e.to_string())
             };
             match bytes.await {
                 Ok(bytes) => drop(tx.send((key, bytes))),
@@ -731,37 +782,53 @@ impl Engine {
     }
 }
 
-/// Streams, decodes and queues one song from `start` seconds
+/// Where a song's bytes come from
+enum Input {
+    Stream { client: Client, store: Cell, url: Url },
+    File(PathBuf),
+}
+
+/// Streams or reads, decodes and queues one song from `start` seconds
 async fn decode(
-    client: Client,
-    store: Cell,
-    url: Url,
+    input: Input,
     start: f64,
     output: Arc<Output>,
     generation: u64,
     tx: mpsc::UnboundedSender<(u64, Decoded)>,
 ) {
-    if let Err(err) = decode_inner(client, store, &url, start, &output, generation, &tx).await {
-        tracing::warn!("decoding {url} failed: {err}");
+    let what = match &input {
+        Input::Stream { url, .. } => url.to_string(),
+        Input::File(path) => path.display().to_string(),
+    };
+    if let Err(err) = decode_inner(input, start, &output, generation, &tx).await {
+        tracing::warn!("decoding {what} failed: {err}");
         tx.send((generation, Decoded::Failed(err))).ok();
     }
 }
 
 async fn decode_inner(
-    client: Client,
-    store: Cell,
-    url: &Url,
+    input: Input,
     start: f64,
     output: &Output,
     generation: u64,
     tx: &mpsc::UnboundedSender<(u64, Decoded)>,
 ) -> Result<(), String> {
-    let store = open(&store, client, url.clone(), AHEAD).await?;
-    store.set_ahead(AHEAD);
-    tx.send((generation, Decoded::Downloading(store.clone())))
-        .ok();
-    let source = store.reader();
-    let mut demuxer = Demuxer::from_media_source(Box::new(source))
+    let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
+        Input::Stream { client, store, url } => {
+            let store = open(&store, client, url, AHEAD).await?;
+            store.set_ahead(AHEAD);
+            tx.send((generation, Decoded::Downloading(store.clone())))
+                .ok();
+            Box::new(store.reader())
+        }
+        Input::File(path) => {
+            let file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|e| e.to_string())?;
+            Box::new(FromTokio::new(file))
+        }
+    };
+    let mut demuxer = Demuxer::from_media_source(source)
         .await
         .map_err(|e| e.to_string())?;
     let metadata = demuxer.metadata().await.map_err(|e| e.to_string())?;

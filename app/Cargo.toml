@@ -29,4 +29,4 @@ url = "2.5.9"
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSHTTPCookie", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSHTTPCookie", "NSString", "NSURL", "NSValue"] }

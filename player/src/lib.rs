@@ -1,6 +1,7 @@
 //! Native playback for my-music. The same commands, snapshots and events as
 //! the web player, so the ui doesn't care which one it talks to
 
+pub mod downloads;
 mod engine;
 mod listens;
 mod media;
@@ -8,6 +9,8 @@ mod output;
 pub mod queue;
 mod source;
 pub mod types;
+
+use std::sync::Arc;
 
 use reqwest::{Client, Url};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -23,8 +26,9 @@ pub struct Player {
 }
 
 impl Player {
-    /// `client` carries the login, relative stream urls resolve against `base`
-    pub fn spawn(client: Client, base: Url) -> Self {
+    /// `client` carries the login, relative stream urls resolve against
+    /// `base`. Songs in `downloads` play from their files
+    pub fn spawn(client: Client, base: Url, downloads: Option<Arc<downloads::Downloads>>) -> Self {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (events, _) = broadcast::channel(32);
@@ -32,6 +36,7 @@ impl Player {
         let engine = engine::Engine::new(
             client,
             base,
+            downloads,
             commands_rx,
             snapshots_tx,
             events.clone(),
