@@ -22,6 +22,7 @@ pub use types::*;
 pub struct Player {
     commands: mpsc::UnboundedSender<PlayerCommand>,
     snapshots: watch::Receiver<PlayerSnapshot>,
+    queue: watch::Receiver<Arc<Vec<QueueItem>>>,
     events: broadcast::Sender<PlayerEvent>,
 }
 
@@ -31,6 +32,7 @@ impl Player {
     pub fn spawn(client: Client, base: Url, downloads: Option<Arc<downloads::Downloads>>) -> Self {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
+        let (queue_tx, queue) = watch::channel(Arc::default());
         let (events, _) = broadcast::channel(32);
         let media = media::controls(commands.downgrade());
         let engine = engine::Engine::new(
@@ -39,6 +41,7 @@ impl Player {
             downloads,
             commands_rx,
             snapshots_tx,
+            queue_tx,
             events.clone(),
             media,
         );
@@ -46,6 +49,7 @@ impl Player {
         Self {
             commands,
             snapshots,
+            queue,
             events,
         }
     }
@@ -56,6 +60,11 @@ impl Player {
 
     pub fn snapshots(&self) -> watch::Receiver<PlayerSnapshot> {
         self.snapshots.clone()
+    }
+
+    /// What's loaded, for a page that didn't load it
+    pub fn queue(&self) -> Arc<Vec<QueueItem>> {
+        self.queue.borrow().clone()
     }
 
     pub fn events(&self) -> broadcast::Receiver<PlayerEvent> {

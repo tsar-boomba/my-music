@@ -104,6 +104,7 @@ pub(crate) struct Engine {
     downloads: Option<Arc<Downloads>>,
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
     snapshots: watch::Sender<PlayerSnapshot>,
+    queue_tx: watch::Sender<Arc<Vec<QueueItem>>>,
     events: broadcast::Sender<PlayerEvent>,
     decoded_tx: mpsc::UnboundedSender<(u64, Decoded)>,
     decoded_rx: mpsc::UnboundedReceiver<(u64, Decoded)>,
@@ -154,12 +155,14 @@ enum Wake {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Client,
         base: Url,
         downloads: Option<Arc<Downloads>>,
         commands: mpsc::UnboundedReceiver<PlayerCommand>,
         snapshots: watch::Sender<PlayerSnapshot>,
+        queue_tx: watch::Sender<Arc<Vec<QueueItem>>>,
         events: broadcast::Sender<PlayerEvent>,
         media: Box<dyn MediaControls>,
     ) -> Self {
@@ -177,6 +180,7 @@ impl Engine {
             downloads,
             commands,
             snapshots,
+            queue_tx,
             events,
             decoded_tx,
             decoded_rx,
@@ -243,6 +247,7 @@ impl Engine {
                 position,
                 autoplay,
             } => {
+                self.queue_tx.send_replace(Arc::new(queue.clone()));
                 self.queue = Queue::new(queue);
                 self.preloaded_for = None;
                 if self.queue.is_empty() {
@@ -785,7 +790,11 @@ impl Engine {
 
 /// Where a song's bytes come from
 enum Input {
-    Stream { client: Client, store: Cell, url: Url },
+    Stream {
+        client: Client,
+        store: Cell,
+        url: Url,
+    },
     File(PathBuf),
 }
 

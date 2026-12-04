@@ -6,6 +6,7 @@ fn main() {
             "set_theme",
             "player_send",
             "player_snapshot",
+            "player_queue",
             "native_info",
             "downloads_status",
             "downloads_pin",

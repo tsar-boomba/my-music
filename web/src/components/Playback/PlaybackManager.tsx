@@ -7,6 +7,7 @@ import type { QueueItem } from '../../player/bindings';
 import { assetUrl, streamUrl } from '../../api';
 import { recordPlay } from '../../utils/playlists';
 import { usePreferOriginal } from '../../utils/usePreferOriginal';
+import { IN_APP, NATIVE_API } from '../../inApp';
 
 // Kept small since the whole session lives in localStorage
 export type SessionTrack = { id: number; title: string };
@@ -123,9 +124,17 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	useEffect(() => {
 		if (restored.current || !library) return;
 		restored.current = true;
-		player.ready.then(() => {
-			// The app's player kept going while the page reloaded
-			if (player.getSnapshot().index != null) return;
+		player.ready.then(async () => {
+			// The app's player kept going while the page reloaded, maybe a page
+			// with its own saved songs (offline or online), so show what it has
+			if (player.getSnapshot().index != null) {
+				if (IN_APP && (await NATIVE_API) >= 5) {
+					const { commands } = await import('../../player/bindings');
+					const queue = await commands.playerQueue();
+					if (queue.length) setSongs(queue.map((q) => ({ id: q.trackId, title: q.title })));
+				}
+				return;
+			}
 			player.send({ type: 'setVolume', volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1) });
 			const saved: SessionTrack[] = JSON.parse(localStorage.getItem(SONGS_KEY) ?? '[]');
 			if (!saved.length) return;

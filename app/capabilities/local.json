@@ -11,6 +11,7 @@
 		"allow-set-theme",
 		"allow-player-send",
 		"allow-player-snapshot",
+		"allow-player-queue",
 		"allow-native-info",
 		"allow-downloads-status",
 		"allow-downloads-pin",

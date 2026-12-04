@@ -12,6 +12,8 @@ export const commands = {
 	setTheme: (dark: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_theme", { dark }, options),
 	playerSend: (command: PlayerCommand, options?: InvokeOptions) => __TAURI_INVOKE<null>("player_send", { command }, options),
 	playerSnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<PlayerSnapshot>("player_snapshot", undefined, options),
+	/**  The songs loaded, which another page (offline or online) may have chosen */
+	playerQueue: (options?: InvokeOptions) => __TAURI_INVOKE<QueueItem[]>("player_queue", undefined, options),
 	nativeInfo: (options?: InvokeOptions) => __TAURI_INVOKE<NativeInfo>("native_info", undefined, options),
 	/**  Also checks the server for changes to what's kept, so opening the app syncs */
 	downloadsStatus: (options?: InvokeOptions) => __TAURI_INVOKE<DownloadStatus>("downloads_status", undefined, options),

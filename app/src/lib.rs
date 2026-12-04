@@ -8,7 +8,7 @@ use std::{
 };
 
 use my_music_player::{
-    Player, PlayerCommand, PlayerEvent, PlayerSnapshot,
+    Player, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem,
     downloads::{DownloadStatus, Downloads, Pin},
 };
 use reqwest::{Client, cookie::CookieStore, header::HeaderValue};
@@ -23,8 +23,8 @@ const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
 /// updates without the app, knows what this build understands
-/// 2: downloads. 3: offline mode. 4: downloading single songs
-const NATIVE_API: u32 = 4;
+/// 2: downloads. 3: offline mode. 4: downloading single songs. 5: player_queue
+const NATIVE_API: u32 = 5;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -53,6 +53,7 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
             set_theme,
             player_send,
             player_snapshot,
+            player_queue,
             native_info,
             downloads_status,
             downloads_pin,
@@ -177,6 +178,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
             .permission("allow-set-theme")
             .permission("allow-player-send")
             .permission("allow-player-snapshot")
+            .permission("allow-player-queue")
             .permission("allow-native-info")
             .permission("allow-downloads-status")
             .permission("allow-downloads-pin")
@@ -436,6 +438,16 @@ fn native_info(app: AppHandle) -> NativeInfo {
     }
 }
 
+/// The songs loaded, which another page (offline or online) may have chosen
+#[tauri::command]
+#[specta::specta]
+async fn player_queue(state: tauri::State<'_, PlayerState>) -> Result<Vec<QueueItem>, String> {
+    Ok(match &*state.0.lock().await {
+        Some(native) => native.player.queue().to_vec(),
+        None => Vec::new(),
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 async fn player_snapshot(state: tauri::State<'_, PlayerState>) -> Result<PlayerSnapshot, String> {
@@ -451,7 +463,11 @@ fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map_err(|e| e.to_string())?
         // Dev servers' ids aren't the real one's
-        .join(if tauri::is_dev() { "downloads-dev" } else { "downloads" }))
+        .join(if tauri::is_dev() {
+            "downloads-dev"
+        } else {
+            "downloads"
+        }))
 }
 
 /// Something's downloaded, so there's something to show offline
@@ -644,7 +660,9 @@ fn exclude_from_backup(dir: &std::path::Path) {
     use objc2_foundation::{NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey};
     let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
     let yes = NSNumber::numberWithBool(true);
-    if let Err(err) = unsafe { url.setResourceValue_forKey_error(Some(&yes), NSURLIsExcludedFromBackupKey) } {
+    if let Err(err) =
+        unsafe { url.setResourceValue_forKey_error(Some(&yes), NSURLIsExcludedFromBackupKey) }
+    {
         tracing::warn!("couldn't keep downloads out of backups: {err:?}");
     }
 }
