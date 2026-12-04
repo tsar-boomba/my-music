@@ -33,7 +33,6 @@ import {
 	isCommitting,
 	leftAdding,
 	handleUpload,
-	isBusy,
 	progressText,
 	sessionProgress,
 	splitNames,
@@ -53,7 +52,6 @@ import { resolveTags } from '../../utils/tags';
 import { useLibrary } from '../../utils/maps';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
-import { isZip, unzipMusic } from './unzip';
 
 const ACCEPTED_MIME_TYPES = [
 	'audio/*',
@@ -227,7 +225,16 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 		const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
 		const images = done.files.filter((f) => f.status === 'ready' && f.isImage);
 		if (!ready.length) {
-			setError('Nothing to add');
+			// The list goes with the upload, so say why
+			const dupes = done.files.filter((f) => f.status === 'duplicate').length;
+			const failed = done.files.find((f) => f.status === 'error');
+			setError(
+				dupes
+					? `Nothing to add, ${dupes === 1 ? "it's" : `all ${dupes} are`} already in your library`
+					: failed
+						? `Nothing to add, ${failed.name}: ${failed.error}`
+						: 'Nothing to add',
+			);
 			await discardUpload(done.id);
 			setSession(null);
 			return;
@@ -389,19 +396,11 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 						</Stack>
 					)}
 					<Dropzone loading={loading} setFiles={setFiles} />
-					{!!files.length && (
+					{!session && !!files.length && (
 						<List>
-							{files.map(({ name }, i) => {
-								const file = session?.files[i];
-								const sent = file && uploadProgress?.files[file.id];
-								const percent = file && sent != null ? Math.floor((sent / files[i].size) * 100) : undefined;
-								return (
-									<List.Item key={name + i}>
-										{name}
-										{file && <Text span c='dimmed'> - {statusText(file, percent)}</Text>}
-									</List.Item>
-								);
-							})}
+							{files.map(({ name }, i) => (
+								<List.Item key={name + i}>{name}</List.Item>
+							))}
 						</List>
 					)}
 					<Textarea
@@ -440,15 +439,15 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 								/>
 							</Group>
 						))}
-					{session && session.files.slice(files.length).some((f) => isBusy(f) || f.status === 'error') && (
+					{session && (
 						<Stack gap={6} w='100%'>
-							{session.files.slice(files.length).map((file) => (
+							{session.files.map((file) => (
 								<div key={file.id}>
 									<Text size='sm' truncate title={file.name}>
 										{file.name}
 									</Text>
 									<Text size='xs' c={file.status === 'error' ? 'red' : 'dimmed'} style={{ overflowWrap: 'anywhere' }}>
-										{statusText(file)}
+										{statusText(file, uploadProgress?.files[file.id])}
 									</Text>
 								</div>
 							))}
@@ -466,11 +465,7 @@ export const AddSongModal = ({ resumeId }: { resumeId?: number }) => {
 					)}
 					{!!uploadProgress?.total && (
 						<ProgressBar
-							label={
-								uploadProgress.stage === 'hashing'
-									? 'Checking files'
-									: `Uploading ${formatMb(uploadProgress.loaded)} / ${formatMb(uploadProgress.total)} MB`
-							}
+							label={`Uploading ${formatMb(uploadProgress.loaded)} / ${formatMb(uploadProgress.total)} MB`}
 							value={uploadProgress.total ? (uploadProgress.loaded / uploadProgress.total) * 100 : 0}
 						/>
 					)}
@@ -604,42 +599,15 @@ export function Dropzone({
 }: Partial<DropzoneProps> & {
 	setFiles: Dispatch<SetStateAction<FileWithPath[]>>;
 }) {
-	const [unzipping, setUnzipping] = useState(false);
-	const [unzipError, setUnzipError] = useState<string | null>(null);
-
-	const onDrop = async (dropped: FileWithPath[]) => {
-		setFiles((prev) => [...prev, ...dropped.filter((f) => !isZip(f))]);
-		const zips = dropped.filter(isZip);
-		if (!zips.length) return;
-		setUnzipping(true);
-		setUnzipError(null);
-		for (const zip of zips) {
-			try {
-				const inner = await unzipMusic(zip);
-				setFiles((prev) => [...prev, ...inner]);
-			} catch (err) {
-				console.error(err);
-				setUnzipError(`Couldn't unzip ${zip.name}`);
-			}
-		}
-		setUnzipping(false);
-	};
-
 	return (
-		<>
 		<MantineDropzone
-			onDrop={onDrop}
+			onDrop={(dropped) => setFiles((prev) => [...prev, ...dropped])}
 			onReject={(files) => console.log('rejected files', files)}
 			accept={ACCEPTED_MIME_TYPES}
-			loading={loading || unzipping}
+			loading={loading}
 			{...props}
 		>
-			<Group
-				justify='center'
-				gap='xl'
-				mih={220}
-				style={{ pointerEvents: 'none' }}
-			>
+			<Group justify='center' gap='xl' mih={220} style={{ pointerEvents: 'none' }}>
 				<MantineDropzone.Accept>
 					<TbUpload size={52} color='var(--mantine-color-blue-6)' />
 				</MantineDropzone.Accept>
@@ -660,11 +628,5 @@ export function Dropzone({
 				</div>
 			</Group>
 		</MantineDropzone>
-		{unzipError && (
-			<Text size='sm' c='red'>
-				{unzipError}
-			</Text>
-		)}
-		</>
 	);
 }

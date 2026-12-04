@@ -74,10 +74,8 @@ pub struct NewUpload {
 pub struct NewUploadFile {
     name: String,
     size: i64,
+    /// A hint, what the bytes turn out to be decides
     mime_type: String,
-    /// Hex, lets duplicates skip the upload
-    #[ts(optional)]
-    sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -274,36 +272,14 @@ pub async fn create(
         .map_err(|e| db::Error::Insert("upload_sessions", e))?
         .last_insert_rowid();
 
+    // Checked once they land, zips included
     for file in new.files {
-        let duplicate = match &file.sha256 {
-            Some(sha256) => duplicate_of(sha256, &state.sqlite).await?,
-            None => None,
-        };
-        let (status, error) = if duplicate.is_some() {
-            ("duplicate", None)
-        } else if !ALLOWED_MIME_TYPES.contains(&file.mime_type.as_str())
-            && !IMAGE_MIME_TYPES.contains(&file.mime_type.as_str())
-        {
-            (
-                "error",
-                Some(format!("unsupported type {}", file.mime_type)),
-            )
-        } else {
-            ("waiting", None)
-        };
         sqlx::query!(
-            r#"
-            INSERT INTO upload_files (session_id, name, size, mime_type, sha256, status, error, duplicate_of_track_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            "#,
+            "INSERT INTO upload_files (session_id, name, size, mime_type, status) VALUES ($1, $2, $3, $4, 'waiting')",
             session_id,
             file.name,
             file.size,
-            file.mime_type,
-            file.sha256,
-            status,
-            error,
-            duplicate
+            file.mime_type
         )
         .execute(&state.sqlite)
         .await
@@ -386,13 +362,14 @@ pub async fn get(
     Ok(Json(load_session(session_id, &state.sqlite).await?))
 }
 
-/// Raw bytes for one waiting file, streamed to disk
+/// Raw bytes for one waiting file, streamed to disk. Returns the session,
+/// since a zip turns into the files in it
 pub async fn put_file(
     extract::State(state): extract::State<State>,
     extract::Path((session_id, file_id)): extract::Path<(i64, i64)>,
     cookies: CookieJar,
     body: Body,
-) -> Result<Json<UploadFile>, ApiError> {
+) -> Result<Json<UploadSession>, ApiError> {
     authenticate_admin(&state, &cookies).await?;
     let Some(file) = sqlx::query!(
         "SELECT name, mime_type, status FROM upload_files WHERE id = $1 AND session_id = $2",
@@ -425,10 +402,7 @@ pub async fn put_file(
         Ok(()) => land(&state, session_id, file_id, &file.name, mime).await,
         Err(err) => finish(&state, file_id, Err(err)).await,
     }
-    load_file(file_id, &state.sqlite)
-        .await?
-        .map(Json)
-        .ok_or(ApiError::NotFound)
+    Ok(Json(load_session(session_id, &state.sqlite).await?))
 }
 
 pub async fn get_cover(
@@ -1067,24 +1041,33 @@ enum Staged {
     Zip,
 }
 
-/// Settles a file that just landed in staging. A zip is opened into a file
-/// per song or cover in its place
+/// Settles a file that just landed in staging. A zip is opened in the
+/// background into a file per song or cover, in its place
 async fn land(state: &State, session_id: i64, file_id: i64, name: &str, mime: Option<&str>) {
-    let res = match stage(state, file_id, name, mime).await {
-        Ok(Staged::Zip) => {
-            let res = unzip(state, session_id, file_id).await;
-            tokio::fs::remove_file(staging_path(&state.config, file_id))
-                .await
-                .ok();
-            match res {
-                // Its row is gone
-                Ok(()) => return,
-                Err(err) => Err(err),
-            }
+    let res = stage(state, file_id, name, mime).await;
+    if !matches!(res, Ok(Staged::Zip)) {
+        return finish(state, file_id, res).await;
+    }
+    let res = sqlx::query!(
+        "UPDATE upload_files SET status = 'unpacking' WHERE id = $1",
+        file_id
+    )
+    .execute(&state.sqlite)
+    .await;
+    if let Err(err) = res {
+        tracing::error!("error updating upload file {file_id}: {err:?}");
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let res = unzip(&state, session_id, file_id).await;
+        tokio::fs::remove_file(staging_path(&state.config, file_id))
+            .await
+            .ok();
+        // Done, its row is gone
+        if let Err(err) = res {
+            finish(&state, file_id, Err(err)).await;
         }
-        res => res,
-    };
-    finish(state, file_id, res).await;
+    });
 }
 
 /// Works out what a file in staging is from its type, name or first bytes,
@@ -1116,14 +1099,6 @@ async fn stage(
     let sha256 = media::sha256_file(&path)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    // The browser's hash, if it sent one
-    let expected = sqlx::query_scalar!("SELECT sha256 FROM upload_files WHERE id = $1", file_id)
-        .fetch_one(&state.sqlite)
-        .await
-        .map_err(sql("upload_files"))?;
-    if expected.is_some_and(|s| s != sha256) {
-        return Err(ApiError::BadRequest("hash doesn't match, try again".into()));
-    }
     sqlx::query!(
         "UPDATE upload_files SET name = $1, mime_type = $2, size = $3, sha256 = $4 WHERE id = $5",
         name,
@@ -1584,19 +1559,6 @@ impl FileRow {
             duplicate_of_track_id: self.duplicate_of_track_id,
         })
     }
-}
-
-async fn load_file(file_id: i64, pool: &Pool<Sqlite>) -> Result<Option<UploadFile>, ApiError> {
-    sqlx::query_as!(
-        FileRow,
-        "SELECT id, name, status, error, duplicate_of_track_id, mime_type, meta FROM upload_files WHERE id = $1",
-        file_id
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(sql("upload_files"))?
-    .map(FileRow::into_file)
-    .transpose()
 }
 
 async fn load_session(session_id: i64, pool: &Pool<Sqlite>) -> Result<UploadSession, ApiError> {

@@ -36,18 +36,10 @@ export const parseYouTubeUrl = (urlString: string): YouTubeLink => {
 	}
 };
 
-// Only in secure contexts, the server checks after upload anyway
-const sha256 = async (file: File): Promise<string | undefined> => {
-	if (!crypto.subtle) return undefined;
-	const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-	return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
-};
-
 export type UploadProgress = {
-	stage: 'hashing' | 'uploading';
 	loaded: number;
 	total: number;
-	/** Bytes sent per file id */
+	/** Percent sent per file id */
 	files: Record<number, number>;
 };
 
@@ -64,7 +56,8 @@ const putFile = (url: string, body: File, onProgress: (loaded: number) => void) 
 		xhr.send(body);
 	});
 
-/** Stages files and yt urls, calling onUpdate as files finish */
+/** Stages files, zips of them and links, calling onUpdate as files finish.
+ * The server works out what each is */
 export const handleUpload = async (
 	files: FileWithPath[],
 	ytUrls: string[],
@@ -73,30 +66,25 @@ export const handleUpload = async (
 	onUpdate: (session: UploadSession) => void,
 	onProgress: (progress: UploadProgress) => void = () => {},
 ): Promise<UploadSession> => {
-	// One at a time so a big album isn't all in memory at once
-	const total = files.reduce((sum, file) => sum + file.size, 0);
-	const hashes: (string | undefined)[] = [];
-	for (const file of files) {
-		hashes.push(await sha256(file));
-		onProgress({ stage: 'hashing', loaded: hashes.reduce((sum, _, i) => sum + files[i].size, 0), total, files: {} });
-	}
 	const body: NewUpload = {
-		files: files.map((file, i) => ({
-			name: file.name,
-			size: file.size,
-			mimeType: file.type,
-			sha256: hashes[i],
-		})),
+		files: files.map((file) => ({ name: file.name, size: file.size, mimeType: file.type })),
 		ytUrls,
 		urls,
 	};
 	let session = await apiSend<UploadSession>('/uploads', 'POST', body);
 	onUpdate(session);
 
-	const setFile = (file: UploadFile) => {
-		session = { ...session, files: session.files.map((f) => (f.id === file.id ? file : f)) };
+	// Each upload answers with the whole session, these are still going
+	const uploading = new Set<number>();
+	const update = (next: UploadSession) => {
+		session = {
+			...next,
+			files: next.files.map((f) => (uploading.has(f.id) ? { ...f, status: 'uploading' } : f)),
+		};
 		onUpdate(session);
 	};
+	const setFile = (file: UploadFile) =>
+		update({ ...session, files: session.files.map((f) => (f.id === file.id ? file : f)) });
 
 	// Files are created in the order sent, yt ones after
 	const queue = session.files
@@ -105,25 +93,31 @@ export const handleUpload = async (
 		.filter(({ file }) => file.status === 'waiting');
 	const sent: Record<number, number> = {};
 	const uploadTotal = queue.reduce((sum, { data }) => sum + data.size, 0);
+	const sizes = Object.fromEntries(queue.map(({ file, data }) => [file.id, data.size]));
 	const report = () =>
 		onProgress({
-			stage: 'uploading',
 			loaded: Object.values(sent).reduce((sum, n) => sum + n, 0),
 			total: uploadTotal,
-			files: { ...sent },
+			files: Object.fromEntries(
+				Object.entries(sent).map(([id, n]) => [id, Math.floor((n / (sizes[+id] || 1)) * 100)]),
+			),
 		});
 	report();
 	const worker = async () => {
 		for (let next = queue.shift(); next; next = queue.shift()) {
 			const { file, data } = next;
+			uploading.add(file.id);
 			setFile({ ...file, status: 'uploading' });
 			try {
 				const res = await putFile(apiUrl(`/uploads/${session.id}/files/${file.id}`), data, (loaded) => {
 					sent[file.id] = loaded;
 					report();
 				});
-				setFile(res.ok ? JSON.parse(res.text) : { ...file, status: 'error', error: res.text });
+				uploading.delete(file.id);
+				if (res.ok) update(JSON.parse(res.text));
+				else setFile({ ...file, status: 'error', error: res.text });
 			} catch (e) {
+				uploading.delete(file.id);
 				setFile({ ...file, status: 'error', error: String(e) });
 			}
 			sent[file.id] = data.size;
@@ -132,7 +126,7 @@ export const handleUpload = async (
 	};
 	await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker));
 
-	// Link downloads finish on the server
+	// Links and zips finish on the server
 	return waitForDownloads(session, onUpdate);
 };
 
