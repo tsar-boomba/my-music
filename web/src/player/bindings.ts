@@ -66,7 +66,7 @@ export type NativeInfo = {
 };
 
 /**  Something to keep downloaded */
-export type Pin = { type: "library" } | { type: "album"; id: number } | { type: "playlist"; id: number };
+export type Pin = { type: "library" } | { type: "album"; id: number } | { type: "playlist"; id: number } | { type: "track"; id: number };
 
 export type PlayerCommand = 
 /**  Replaces the queue and starts `index`. An empty queue stops */

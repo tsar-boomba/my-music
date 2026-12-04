@@ -10,9 +10,11 @@ type Downloads = {
 	status: DownloadStatus | null;
 	/** Songs on the device */
 	ids: Set<number>;
+	/** What the app understands, single songs are 4 */
+	api: number;
 };
 
-let state: Downloads = { status: null, ids: new Set() };
+let state: Downloads = { status: null, ids: new Set(), api: 0 };
 const listeners = new Set<() => void>();
 let started = false;
 
@@ -25,7 +27,9 @@ const bindings = () => import('../player/bindings');
 
 /** Listens for changes, refetching the ids when the songs on the device change */
 const start = async () => {
-	if (!IN_APP || (await NATIVE_API) < 2) return;
+	const api = await NATIVE_API;
+	if (!IN_APP || api < 2) return;
+	set({ api });
 	const { commands, events } = await bindings();
 	let version: number | null = null;
 	const update = async (status: DownloadStatus) => {

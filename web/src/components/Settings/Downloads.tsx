@@ -31,6 +31,7 @@ export const Downloads = () => {
 	const name = (pin: Pin) => {
 		if (pin.type === 'album') return library?.albums.get(pin.id)?.title ?? 'An album';
 		if (pin.type === 'playlist') return playlists?.find((p) => p.id === pin.id)?.name ?? 'A playlist';
+		if (pin.type === 'track') return library?.tracks.get(pin.id)?.title ?? 'A song';
 		return 'Whole library';
 	};
 	const kept = status.pins.filter((p) => p.type !== 'library');
@@ -42,7 +43,9 @@ export const Downloads = () => {
 			? all
 			: pin.type === 'album'
 				? all.filter((t) => t.albumId === pin.id)
-				: (playlists?.find((p) => p.id === pin.id)?.trackIds ?? []).flatMap((id) => library?.tracks.get(id) ?? []);
+				: pin.type === 'track'
+					? all.filter((t) => t.id === pin.id)
+					: (playlists?.find((p) => p.id === pin.id)?.trackIds ?? []).flatMap((id) => library?.tracks.get(id) ?? []);
 	const keptTracks = status.pins.flatMap(tracksOf);
 	const libraryLeft = downloadSize(all, status.originals, ids);
 	const keptAs = (originals: boolean) => (keptTracks.length ? ` · ${formatSize(downloadSize(keptTracks, originals))}` : '');
@@ -91,7 +94,7 @@ export const Downloads = () => {
 							<Text truncate>
 								{name(pin)}{' '}
 								<Text span size='sm' c='dimmed'>
-									{pin.type} · {formatSize(downloadSize(tracksOf(pin), status.originals))}
+									{pin.type === 'track' ? 'song' : pin.type} · {formatSize(downloadSize(tracksOf(pin), status.originals))}
 								</Text>
 							</Text>
 							<ActionIcon

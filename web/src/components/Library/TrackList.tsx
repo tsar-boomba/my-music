@@ -2,14 +2,15 @@ import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
-import { TbCircleCheckFilled, TbDots, TbGripVertical, TbInfoCircle, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
+import { TbCircleCheckFilled, TbDots, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
 import { usePlayback, usePlayingTrackId } from '../Playback';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { apiSend } from '../../api';
 import { artistNames, useLibrary } from '../../utils/maps';
 import { useAuth } from '../../utils/useAuth';
-import { useDownloads } from '../../utils/downloads';
+import { downloadSize, formatSize, isPinned, setPinned, useDownloads } from '../../utils/downloads';
+import { confirmRemoveDownload } from '../DownloadButton';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
 import * as classes from './Library.css';
@@ -204,7 +205,10 @@ const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 	const { library, mutate } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
 	const { startSession } = usePlayback();
+	const { status, ids, api } = useDownloads();
 	const album = track.albumId != null ? library?.albums.get(track.albumId) : undefined;
+	const pin = { type: 'track' as const, id: track.id };
+	const pinned = !!status && isPinned(status, pin);
 
 	const confirmDelete = () =>
 		modals.openConfirmModal({
@@ -241,6 +245,17 @@ const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 			<Menu.Dropdown onClick={(e) => e.stopPropagation()}>
 				{item(<TbInfoCircle />, 'Details', () => openSongDetailModal({ track, album }))}
 				{item(<TbPlaylistAdd />, 'Add to Playlist', () => openAddToPlaylist([track.id]))}
+				{/* Kept some other way, an album or playlist, says nothing here */}
+				{status &&
+					api >= 4 &&
+					(pinned
+						? item(<TbX />, 'Remove Download', () =>
+								confirmRemoveDownload(track.title, () => setPinned(pin, false)),
+							)
+						: !ids.has(track.id) &&
+							item(<TbDownload />, `Download · ${formatSize(downloadSize([track], status.originals))}`, () =>
+								setPinned(pin, true).catch(console.error),
+							))}
 				{actions && item(<TbX />, 'Remove from Playlist', () => actions.remove(index))}
 				{user.admin && item(<TbTrash />, 'Delete', confirmDelete, 'red')}
 			</Menu.Dropdown>

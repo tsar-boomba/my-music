@@ -40,6 +40,7 @@ pub enum Pin {
     Library,
     Album { id: i64 },
     Playlist { id: i64 },
+    Track { id: i64 },
 }
 
 /// What's kept and how it's going
@@ -509,6 +510,7 @@ fn resolve(
                     .filter(|(_, t)| t["albumId"].as_i64() == Some(*id))
                     .map(|(&id, _)| id),
             ),
+            Pin::Track { id } => ids.extend(tracks.contains_key(id).then_some(*id)),
             Pin::Playlist { id } => {
                 let playlist = array(playlists).find(|p| p["id"].as_i64() == Some(*id));
                 ids.extend(
@@ -648,6 +650,14 @@ mod tests {
         // A deleted track in the playlist is skipped, and it has no original
         assert_eq!(wanted.keys().copied().collect::<Vec<_>>(), [3]);
         assert_eq!(wanted[&3].kind, SourceKind::Opus);
+
+        let (wanted, _) = resolve(
+            &library(),
+            &playlists,
+            &[Pin::Track { id: 2 }, Pin::Track { id: 99 }],
+            false,
+        );
+        assert_eq!(wanted.keys().copied().collect::<Vec<_>>(), [2]);
 
         let (wanted, _) = resolve(&library(), &playlists, &[Pin::Library], true);
         assert_eq!(wanted.len(), 3);
