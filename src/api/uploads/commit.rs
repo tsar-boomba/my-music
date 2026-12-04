@@ -119,9 +119,20 @@ pub async fn commit(
                 track.file_id
             )));
         };
-        bytes_total += tokio::fs::metadata(staging_path(&state.config, track.file_id))
-            .await?
-            .len() as i64;
+        match tokio::fs::metadata(staging_path(&state.config, track.file_id)).await {
+            Ok(staged) => bytes_total += staged.len() as i64,
+            // Stored by a commit that was cut off, it's used again
+            Err(_)
+                if stored_before(file.sha256.as_deref(), &state.sqlite)
+                    .await?
+                    .is_some() => {}
+            Err(_) => {
+                return Err(ApiError::BadRequest(format!(
+                    "{} is gone from the server, remove it and add it again",
+                    file.name
+                )));
+            }
+        }
         checked.push(Checked {
             name: file.name,
             mime: file.mime_type.unwrap_or_default(),
@@ -233,6 +244,11 @@ async fn commit_tracks(
         .collect();
     let results: Vec<Result<(Asset, bool), ApiError>> = futures::stream::iter(files)
         .map(|(path, name, mime, sha256, tags)| async move {
+            if let Some(asset) = stored_before(sha256.as_deref(), &state.sqlite).await? {
+                tracing::info!("commit {session_id}: {name} was stored before, using it");
+                progress.files_done.fetch_add(1, Ordering::Relaxed);
+                return Ok((asset, false));
+            }
             // Older sessions may not have the server's hash
             let sha256 = match sha256 {
                 Some(sha256) => sha256,
@@ -450,6 +466,34 @@ fn most_common(items: impl Iterator<Item = Bytes>) -> Option<Bytes> {
         .rev()
         .max_by_key(|(_, count, _)| *count)
         .map(|(_, _, data)| data)
+}
+
+/// A file a commit stored but didn't make a song of, e.g. cut off by a restart
+async fn stored_before(
+    sha256: Option<&str>,
+    pool: &Pool<Sqlite>,
+) -> Result<Option<Asset>, ApiError> {
+    let Some(sha256) = sha256 else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_as!(
+        Asset,
+        r#"
+        SELECT a.* FROM assets a
+        WHERE a.upload_sha256 = $1 AND a.path LIKE 'media/%'
+        AND NOT EXISTS (SELECT 1 FROM renditions WHERE asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM lean_copies WHERE asset_id = a.id OR source_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM asset_variants WHERE asset_id = a.id OR source_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM albums WHERE cover_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM tracks WHERE cover_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM artists WHERE image_asset_id = a.id)
+        ORDER BY a.id DESC LIMIT 1
+        "#,
+        sha256
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(sql("assets"))?)
 }
 
 /// Files only change when the review did

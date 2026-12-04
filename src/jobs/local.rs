@@ -25,11 +25,13 @@ fn path(config: &Config, asset_id: i64, rev: i64) -> PathBuf {
     dir(config).join(format!("{asset_id}-{rev}"))
 }
 
-/// Keeps a stored file for its jobs, moved when it can be
+/// Keeps a stored file for its jobs, linked when it can be. The original
+/// stays, a commit that's cut off can still be tried again
 pub async fn keep(config: &Config, asset_id: i64, rev: i64, file: &Path) -> Result<()> {
     tokio::fs::create_dir_all(dir(config)).await?;
     let dest = path(config, asset_id, rev);
-    if tokio::fs::rename(file, &dest).await.is_err() {
+    tokio::fs::remove_file(&dest).await.ok();
+    if tokio::fs::hard_link(file, &dest).await.is_err() {
         tokio::fs::copy(file, &dest).await?;
     }
     // Age counts from now, not the upload
