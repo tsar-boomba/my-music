@@ -1,0 +1,547 @@
+//! Adding reviewed files to the library as tracks, in the background
+
+use std::sync::{
+    Arc, LazyLock, Mutex as StdMutex,
+    atomic::{AtomicI64, Ordering},
+};
+
+use axum::{Json, body::Bytes, extract};
+use axum_extra::extract::CookieJar;
+use futures::StreamExt;
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use sqlx::{Pool, Sqlite};
+
+use super::{
+    CommitTrack, CommitUpload, DEFAULT_BACKEND, IMAGE_MIME_TYPES, UploadMeta, UploadSession,
+    cover_path, delete_session, load_session, sql, staging_path,
+};
+use crate::{
+    ApiError,
+    api::{State, auth::authenticate_admin},
+    db::{self, Album, Artist, Asset, StorageBackend, Track, asset::sha256_hex, track},
+    jobs::{self, Job, media},
+};
+
+/// Stores this many files at once, storage is the slow part on S3
+const COMMIT_CONCURRENCY: usize = 8;
+
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/CommitProgress.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CommitProgress {
+    /// The album, else the song, else how many
+    title: String,
+    files_done: i64,
+    files_total: i64,
+    bytes_done: i64,
+    bytes_total: i64,
+}
+
+/// A commit running in the background
+pub(super) struct Committing {
+    title: String,
+    files_done: AtomicI64,
+    files_total: i64,
+    /// Counted as storage accepts each part
+    bytes_done: Arc<AtomicI64>,
+    bytes_total: i64,
+}
+
+impl Committing {
+    pub(super) fn progress(&self) -> CommitProgress {
+        CommitProgress {
+            title: self.title.clone(),
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total,
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total,
+        }
+    }
+}
+
+/// Only while running: done ones are out of the list, failed ones have `commit_error`
+static COMMITS: LazyLock<StdMutex<FxHashMap<i64, Arc<Committing>>>> =
+    LazyLock::new(Default::default);
+
+pub(super) fn committing(session_id: i64) -> Option<Arc<Committing>> {
+    COMMITS.lock().unwrap().get(&session_id).cloned()
+}
+
+/// A checked file ready to store
+struct Checked {
+    name: String,
+    mime: String,
+    meta: UploadMeta,
+    sha256: Option<String>,
+}
+
+/// Checks everything, then stores and creates tracks in the background.
+/// The session shows how it's going until it's gone, or has a `commit_error`
+pub async fn commit(
+    extract::State(state): extract::State<State>,
+    extract::Path(session_id): extract::Path<i64>,
+    cookies: CookieJar,
+    Json(commit): Json<CommitUpload>,
+) -> Result<Json<UploadSession>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let backend = StorageBackend::get_by_name(DEFAULT_BACKEND, &state.sqlite)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if committing(session_id).is_some() {
+        return Err(ApiError::BadRequest("it's already being added".into()));
+    }
+
+    // Check everything before storing anything
+    let mut checked = Vec::with_capacity(commit.tracks.len());
+    let mut bytes_total = 0;
+    for track in &commit.tracks {
+        let Some(file) = sqlx::query!(
+            "SELECT name, mime_type, meta, sha256 FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
+            track.file_id,
+            session_id
+        )
+        .fetch_optional(&state.sqlite)
+        .await
+        .map_err(sql("upload_files"))?
+        else {
+            return Err(ApiError::BadRequest(format!(
+                "file {} isn't ready",
+                track.file_id
+            )));
+        };
+        if track.title.trim().is_empty() {
+            return Err(ApiError::BadRequest("titles can't be empty".into()));
+        }
+        let Some(meta) = file.meta.as_deref() else {
+            return Err(ApiError::BadRequest(format!(
+                "file {} isn't a song",
+                track.file_id
+            )));
+        };
+        bytes_total += tokio::fs::metadata(staging_path(&state.config, track.file_id))
+            .await?
+            .len() as i64;
+        checked.push(Checked {
+            name: file.name,
+            mime: file.mime_type.unwrap_or_default(),
+            meta: serde_json::from_str(meta)?,
+            sha256: file.sha256,
+        });
+    }
+
+    let mut albums = commit
+        .tracks
+        .iter()
+        .map(|t| t.album.as_deref().unwrap_or_default());
+    let title = match (albums.next(), &commit.tracks[..]) {
+        (Some(album), _) if !album.is_empty() && albums.all(|a| a == album) => album.to_string(),
+        (_, [track]) => track.title.clone(),
+        (_, tracks) => format!("{} songs", tracks.len()),
+    };
+    let progress = Arc::new(Committing {
+        title,
+        files_done: AtomicI64::new(0),
+        files_total: checked.len() as i64,
+        bytes_done: Default::default(),
+        bytes_total,
+    });
+    COMMITS
+        .lock()
+        .unwrap()
+        .insert(session_id, Arc::clone(&progress));
+    set_commit_error(session_id, None, &state.sqlite).await;
+
+    let session = load_session(session_id, &state.sqlite).await?;
+    tokio::spawn(async move {
+        tracing::info!(
+            "commit {session_id}: storing {} files, {} MB",
+            progress.files_total,
+            progress.bytes_total / 1_000_000
+        );
+        let started = std::time::Instant::now();
+        let res = commit_tracks(&state, &backend, session_id, &commit, checked, &progress).await;
+        if res.is_ok() {
+            tracing::info!("commit {session_id}: done in {:.1?}", started.elapsed());
+        }
+        if let Err(err) = &res {
+            tracing::error!("commit of upload {session_id} failed: {err:?}");
+        }
+        // The error first, so it's never neither running nor failed
+        if let Err(err) = res {
+            set_commit_error(session_id, Some(&err.describe()), &state.sqlite).await;
+        }
+        COMMITS.lock().unwrap().remove(&session_id);
+    });
+    Ok(Json(session))
+}
+
+async fn set_commit_error(session_id: i64, error: Option<&str>, pool: &Pool<Sqlite>) {
+    let res = sqlx::query!(
+        "UPDATE upload_sessions SET commit_error = $1 WHERE id = $2",
+        error,
+        session_id
+    )
+    .execute(pool)
+    .await;
+    if let Err(err) = res {
+        tracing::error!("error saving commit error for upload {session_id}: {err:?}");
+    }
+}
+
+/// Stores files concurrently, then creates tracks in one transaction and drops the session
+async fn commit_tracks(
+    state: &State,
+    backend: &StorageBackend,
+    session_id: i64,
+    commit: &CommitUpload,
+    checked: Vec<Checked>,
+    progress: &Committing,
+) -> Result<Vec<i64>, ApiError> {
+    let shas: Vec<_> = checked
+        .iter()
+        .map(|c| (c.name.clone(), c.sha256.clone()))
+        .collect();
+    let staged: Vec<_> = commit
+        .tracks
+        .iter()
+        .zip(checked)
+        .map(|(track, c)| (track, c.mime, c.meta))
+        .collect();
+
+    // Owned items, borrowed ones trip up spawn's Send check
+    let files: Vec<_> = staged
+        .iter()
+        .zip(shas)
+        .map(|((track, mime, _), (name, sha256))| {
+            (
+                staging_path(&state.config, track.file_id),
+                name.clone(),
+                mime.clone(),
+                sha256,
+            )
+        })
+        .collect();
+    let results: Vec<Result<Asset, ApiError>> = futures::stream::iter(files)
+        .map(|(path, name, mime, sha256)| async move {
+            // Older sessions may not have the server's hash
+            let sha256 = match sha256 {
+                Some(sha256) => sha256,
+                None => media::sha256_file(&path)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            };
+            let asset = Asset::store_file(
+                backend,
+                &mime,
+                &path,
+                &sha256,
+                progress.bytes_done.clone(),
+                &state.sqlite,
+            )
+            .await
+            .map_err(|err| {
+                ApiError::BadRequest(format!("saving {name}: {}", ApiError::from(err).describe()))
+            })?;
+            let done = progress.files_done.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                "commit {session_id}: stored {done}/{} files",
+                progress.files_total
+            );
+            Ok(asset)
+        })
+        .buffered(COMMIT_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut assets = Vec::with_capacity(results.len());
+    let mut failed = None;
+    for res in results {
+        match res {
+            Ok(asset) => assets.push(asset),
+            Err(err) => failed = failed.or(Some(err)),
+        }
+    }
+    if let Some(err) = failed {
+        forget_assets(&assets, &state.sqlite).await;
+        return Err(err);
+    }
+
+    let (track_ids, album_ids) = match insert_tracks(&staged, &assets, &state.sqlite).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            forget_assets(&assets, &state.sqlite).await;
+            return Err(err);
+        }
+    };
+
+    // Covers are best effort
+    if let Err(err) = store_covers(
+        state, backend, session_id, commit, &staged, &track_ids, &album_ids,
+    )
+    .await
+    {
+        tracing::error!("error storing covers: {err:?}");
+    }
+
+    delete_session(&state.config, session_id, &state.sqlite).await?;
+    Ok(track_ids)
+}
+
+/// Album covers come from a chosen image, else the art most of its tracks share.
+/// Tracks whose art differs from their album's keep their own
+async fn store_covers(
+    state: &State,
+    backend: &StorageBackend,
+    session_id: i64,
+    commit: &CommitUpload,
+    staged: &[(&CommitTrack, String, UploadMeta)],
+    track_ids: &[i64],
+    album_ids: &[Option<i64>],
+) -> Result<(), ApiError> {
+    let mut art = Vec::with_capacity(staged.len());
+    for (track, _, meta) in staged {
+        art.push(match meta.cover_mime {
+            Some(_) => tokio::fs::read(cover_path(&state.config, track.file_id))
+                .await
+                .ok()
+                .map(Bytes::from),
+            None => None,
+        });
+    }
+
+    let mut albums: Vec<i64> = album_ids.iter().flatten().copied().collect();
+    albums.sort_unstable();
+    albums.dedup();
+    for album_id in albums {
+        let Some(album) = Album::get_by_id(album_id, &state.sqlite).await? else {
+            continue;
+        };
+        if album.cover_asset_id.is_some() {
+            continue;
+        }
+
+        let chosen = commit
+            .album_covers
+            .iter()
+            .flatten()
+            .find(|c| c.album.trim().eq_ignore_ascii_case(&album.title));
+        let data = match chosen {
+            Some(choice) => Some(image_file(state, session_id, choice.file_id).await?),
+            None => most_common(
+                album_ids
+                    .iter()
+                    .zip(&art)
+                    .filter(|(id, _)| **id == Some(album_id))
+                    .filter_map(|(_, data)| data.clone()),
+            ),
+        };
+        if let Some(data) = data {
+            let cover = Asset::find_or_store_cover(backend, data, &state.sqlite).await?;
+            Album::set_cover(album_id, cover.id, &state.sqlite).await?;
+        }
+    }
+
+    for ((track_id, album_id), data) in track_ids.iter().zip(album_ids).zip(art) {
+        let Some(data) = data else { continue };
+        let album_sha = match album_id {
+            Some(album_id) => sqlx::query_scalar!(
+                "SELECT a.upload_sha256 FROM albums al JOIN assets a ON a.id = al.cover_asset_id WHERE al.id = $1",
+                album_id
+            )
+            .fetch_optional(&state.sqlite)
+            .await
+            .map_err(sql("albums"))?
+            .flatten(),
+            None => None,
+        };
+        if album_sha.as_deref() == Some(sha256_hex(&data).as_str()) {
+            continue;
+        }
+        let cover = Asset::find_or_store_cover(backend, data, &state.sqlite).await?;
+        sqlx::query!(
+            "UPDATE tracks SET cover_asset_id = $1 WHERE id = $2",
+            cover.id,
+            track_id
+        )
+        .execute(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Update("tracks", e))?;
+    }
+    Ok(())
+}
+
+/// A ready image file from the session
+async fn image_file(state: &State, session_id: i64, file_id: i64) -> Result<Bytes, ApiError> {
+    let mime = sqlx::query_scalar!(
+        "SELECT mime_type FROM upload_files WHERE id = $1 AND session_id = $2 AND status = 'ready'",
+        file_id,
+        session_id
+    )
+    .fetch_optional(&state.sqlite)
+    .await
+    .map_err(sql("upload_files"))?
+    .flatten();
+    if !mime.is_some_and(|m| IMAGE_MIME_TYPES.contains(&m.as_str())) {
+        return Err(ApiError::BadRequest(format!(
+            "file {file_id} isn't an image"
+        )));
+    }
+    Ok(Bytes::from(
+        tokio::fs::read(staging_path(&state.config, file_id)).await?,
+    ))
+}
+
+/// Ties go to the first seen
+fn most_common(items: impl Iterator<Item = Bytes>) -> Option<Bytes> {
+    let mut counts: Vec<(String, usize, Bytes)> = Vec::new();
+    for data in items {
+        let sha = sha256_hex(&data);
+        match counts.iter_mut().find(|(s, _, _)| *s == sha) {
+            Some(entry) => entry.1 += 1,
+            None => counts.push((sha, 1, data)),
+        }
+    }
+    counts
+        .into_iter()
+        .rev()
+        .max_by_key(|(_, count, _)| *count)
+        .map(|(_, _, data)| data)
+}
+
+/// Returns track ids and each track's album id
+async fn insert_tracks(
+    staged: &[(&CommitTrack, String, UploadMeta)],
+    assets: &[Asset],
+    pool: &Pool<Sqlite>,
+) -> Result<(Vec<i64>, Vec<Option<i64>>), ApiError> {
+    let mut tx = db::begin_write(pool)
+        .await
+        .map_err(|e| db::Error::Transaction("tracks", e))?;
+    let mut track_ids = Vec::with_capacity(staged.len());
+    let mut album_ids = Vec::with_capacity(staged.len());
+
+    for ((track, _, meta), asset) in staged.iter().zip(assets) {
+        let title = track.title.trim();
+        let album = track
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let album_id = match album {
+            Some(album) => Some(Album::find_or_create(album, &mut tx).await?.0),
+            None => None,
+        };
+
+        if let Some(album_id) = album_id {
+            // Only fill in, an existing album keeps what it has
+            let has_artists =
+                sqlx::query_scalar!("SELECT 1 FROM album_artists WHERE album_id = $1", album_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(sql("album_artists"))?
+                    .is_some();
+            if !has_artists {
+                for (position, name) in track.album_artists.iter().enumerate() {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let (artist_id, _) = Artist::find_or_create(name, &mut tx).await?;
+                    let position = position as i64;
+                    sqlx::query!(
+                        "INSERT OR IGNORE INTO album_artists (album_id, artist_id, position) VALUES ($1, $2, $3)",
+                        album_id,
+                        artist_id,
+                        position
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| db::Error::Insert("album_artists", e))?;
+                }
+            }
+            sqlx::query!(
+                "UPDATE albums SET year = COALESCE(year, $1) WHERE id = $2",
+                track.year,
+                album_id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Update("albums", e))?;
+        }
+
+        let track_id = Track::insert(title, album_id, &mut tx).await?;
+        sqlx::query!(
+            "UPDATE tracks SET track_no = $1, disc_no = $2 WHERE id = $3",
+            track.track_no,
+            track.disc_no,
+            track_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Update("tracks", e))?;
+        Track::add_rendition(track_id, asset.id, track::ORIGINAL, None, &mut tx).await?;
+
+        let mut artist_ids = Vec::new();
+        for name in &track.artists {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let (id, _) = Artist::find_or_create(name, &mut tx).await?;
+            if !artist_ids.contains(&id) {
+                artist_ids.push(id);
+            }
+        }
+        Track::add_artists(track_id, &artist_ids, &mut tx).await?;
+
+        for tag_id in &track.tag_ids {
+            sqlx::query!(
+                "INSERT OR IGNORE INTO track_tags (track_id, tag_id) SELECT $1, id FROM tags WHERE id = $2",
+                track_id,
+                tag_id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Insert("track_tags", e))?;
+        }
+
+        Job::Probe { asset_id: asset.id }.enqueue(&mut *tx).await?;
+        Job::LeanCopy { asset_id: asset.id }
+            .enqueue(&mut *tx)
+            .await?;
+        // Files only change when the review did
+        let edited = title != meta.title
+            || album != meta.album.as_deref()
+            || track.artists != meta.artists
+            || track.album_artists != meta.album_artists
+            || track.track_no != meta.track_no
+            || track.disc_no != meta.disc_no
+            || track.year != meta.year
+            || !track.tag_ids.is_empty();
+        if edited {
+            Job::WriteTags { track_id }.enqueue(&mut *tx).await?;
+        }
+
+        track_ids.push(track_id);
+        album_ids.push(album_id);
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| db::Error::Transaction("tracks", e))?;
+    Ok((track_ids, album_ids))
+}
+
+/// Undoes stored assets after a failed commit
+async fn forget_assets(assets: &[Asset], pool: &Pool<Sqlite>) {
+    for asset in assets {
+        sqlx::query!("DELETE FROM assets WHERE id = $1", asset.id)
+            .execute(pool)
+            .await
+            .ok();
+        jobs::delete_blob_later(&asset.storage_backend_name, &asset.path, pool)
+            .await
+            .ok();
+    }
+}

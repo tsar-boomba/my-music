@@ -123,7 +123,10 @@ export const handleUpload = async (
 			report();
 		}
 	};
+	const uploaded = queue.length;
 	await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker));
+	// Answers can come back out of order, so the last may be stale
+	if (uploaded) update(await apiSend<UploadSession>(`/uploads/${session.id}`, 'GET'));
 
 	// Links and zips finish on the server
 	return waitForDownloads(session, onUpdate);
