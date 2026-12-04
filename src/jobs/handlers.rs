@@ -41,6 +41,9 @@ async fn migrate_copy(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<Strin
     if asset.path.starts_with("media/") {
         return Ok(format!("skipped, already at {}", asset.path));
     }
+    if asset.path.is_empty() {
+        return Ok("skipped, still being stored".into());
+    }
 
     let input = work_dir.join("in");
     download(ctx, &asset, &input).await?;

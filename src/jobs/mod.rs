@@ -161,6 +161,7 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
     .execute(&ctx.pool)
     .await?;
 
+    forget_unstored(&ctx).await?;
     backfill(&ctx).await?;
 
     tokio::spawn(run_lane(ctx.clone(), false));
@@ -186,11 +187,51 @@ pub async fn delete_blob_later(
     .await
 }
 
+/// Assets get a path once their file is stored. Ones without one at startup
+/// were cut off by a restart, so they go, with whatever of the file landed
+async fn forget_unstored(ctx: &Ctx) -> Result<()> {
+    let unstored = sqlx::query!(
+        r#"
+        SELECT id AS "id!", storage_backend_name, mime_type FROM assets a WHERE path = ''
+        AND NOT EXISTS (SELECT 1 FROM renditions WHERE asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM asset_variants WHERE asset_id = a.id OR source_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM lean_copies WHERE asset_id = a.id OR source_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM albums WHERE cover_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM tracks WHERE cover_asset_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM artists WHERE image_asset_id = a.id)
+        "#
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    for asset in &unstored {
+        let path = db::asset::media_path(asset.id, 0, &asset.mime_type);
+        delete_blob_later(&asset.storage_backend_name, &path, &ctx.pool).await?;
+        sqlx::query!("DELETE FROM assets WHERE id = $1", asset.id)
+            .execute(&ctx.pool)
+            .await?;
+    }
+    if !unstored.is_empty() {
+        tracing::info!("forgot {} assets cut off while storing", unstored.len());
+    }
+    // Copies queued for them, or for files being stored back then
+    sqlx::query!(
+        r#"
+        DELETE FROM jobs WHERE kind = 'migrate_copy' AND status IN ('pending', 'failed')
+        AND (payload ->> 'asset_id') NOT IN (SELECT id FROM assets WHERE path NOT LIKE 'media/%' AND path != '')
+        "#
+    )
+    .execute(&ctx.pool)
+    .await?;
+    Ok(())
+}
+
 /// Queues whatever work the library is missing, safe to run any time
 pub async fn backfill(ctx: &Ctx) -> Result<()> {
-    let legacy = sqlx::query_scalar!("SELECT id FROM assets WHERE path NOT LIKE 'media/%'")
-        .fetch_all(&ctx.pool)
-        .await?;
+    // Not ones still being stored, they have no path yet
+    let legacy =
+        sqlx::query_scalar!("SELECT id FROM assets WHERE path NOT LIKE 'media/%' AND path != ''")
+            .fetch_all(&ctx.pool)
+            .await?;
     for asset_id in &legacy {
         Job::MigrateCopy {
             asset_id: *asset_id,
@@ -290,7 +331,8 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
     let unlean: Vec<_> = unlean
         .iter()
         .filter(|a| {
-            media::has_lean_copy(&a.mime_type) && !a.codec.as_deref().is_some_and(media::is_lossless)
+            media::has_lean_copy(&a.mime_type)
+                && !a.codec.as_deref().is_some_and(media::is_lossless)
         })
         .collect();
     for asset in &unlean {
