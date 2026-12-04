@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{BufReader, Seek},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -50,6 +50,9 @@ pub fn write(path: &Path, tags: &FileTags) -> Result<bool> {
 
     match file_type {
         Some(FileType::Flac) => {
+            if strip_id3v2(path)? {
+                file = File::options().read(true).write(true).open(path)?;
+            }
             let mut f = FlacFile::read_from(&mut file, parse)?;
             // Flac keeps covers outside the comments
             let has_cover = !f.pictures().is_empty();
@@ -102,6 +105,35 @@ pub fn write(path: &Path, tags: &FileTags) -> Result<bool> {
         }
         _ => return Ok(false),
     }
+    Ok(true)
+}
+
+/// Drops an ID3v2 tag in front of FLAC, which lofty reads but can't write back.
+/// It isn't part of FLAC, the vorbis comments get everything. False if there's
+/// none, or what follows isn't FLAC
+fn strip_id3v2(path: &Path) -> Result<bool> {
+    let mut src = File::open(path)?;
+    let mut header = [0u8; 10];
+    if src.read_exact(&mut header).is_err() || &header[..3] != b"ID3" {
+        return Ok(false);
+    }
+    // Sizes are 7 bits a byte, plus a footer when flagged
+    let size = header[6..10]
+        .iter()
+        .fold(0u64, |n, b| (n << 7) | u64::from(b & 0x7f));
+    let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+    src.seek(SeekFrom::Start(10 + size + footer))?;
+    let mut magic = [0u8; 4];
+    if src.read_exact(&mut magic).is_err() || &magic != b"fLaC" {
+        return Ok(false);
+    }
+    src.seek(SeekFrom::Current(-4))?;
+
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".flac-only");
+    let stripped = path.with_file_name(name);
+    std::io::copy(&mut src, &mut File::create(&stripped)?)?;
+    std::fs::rename(&stripped, path)?;
     Ok(true)
 }
 
@@ -184,4 +216,35 @@ fn save(f: impl AudioFile, file: &mut File) -> Result<()> {
     file.rewind()?;
     f.save_to(file, WriteOptions::default())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str, data: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("my-music-{}-{name}", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn strips_id3v2_only_in_front_of_flac() {
+        // 5 bytes of tag, size 7 bits a byte
+        let tagged = [
+            b"ID3\x03\x00\x00\x00\x00\x00\x05".as_slice(),
+            b"abcde",
+            b"fLaCrest",
+        ]
+        .concat();
+        let path = temp("tagged", &tagged);
+        assert!(strip_id3v2(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"fLaCrest");
+        assert!(!strip_id3v2(&path).unwrap());
+
+        let other = [b"ID3\x03\x00\x00\x00\x00\x00\x01".as_slice(), b"x", b"OggS"].concat();
+        let path = temp("other", &other);
+        assert!(!strip_id3v2(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), other);
+    }
 }
