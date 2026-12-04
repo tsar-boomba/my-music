@@ -11,6 +11,10 @@ use sqlx::sqlite::SqliteConnectOptions;
 use static_files::handle_static;
 use tokio::{net::TcpListener, signal};
 use tower_http::{
+    compression::{
+        CompressionLayer, Predicate,
+        predicate::{NotForContentType, SizeAbove},
+    },
     cors::{AllowHeaders, CorsLayer},
     normalize_path::NormalizePathLayer,
     trace::TraceLayer,
@@ -100,6 +104,16 @@ async fn server(config: Config) -> color_eyre::Result<()> {
         })
         .with_state(config.clone())
         .nest(&format!("{base_path}/api"), api_router)
+        .layer(
+            CompressionLayer::new().compress_when(
+                SizeAbove::new(512)
+                    .and(NotForContentType::GRPC)
+                    .and(NotForContentType::IMAGES)
+                    .and(NotForContentType::SSE)
+                    .and(NotForContentType::const_new("audio/"))
+                    .and(NotForContentType::const_new("video/")),
+            ),
+        )
         .layer(cors_layer)
         .layer(TraceLayer::new_for_http())
         .layer(NormalizePathLayer::trim_trailing_slash());

@@ -22,7 +22,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 axum = { version = "0.8.9", features = ["http2", "macros"] }
 color-eyre = "0.6.5"
 tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["trace", "cors", "normalize-path"] }
+tower-http = { version = "0.7.1", features = ["trace", "cors", "normalize-path", "compression-full"] }
 thiserror = "2.0.21"
 http = "1.6.0"
 http-serde = "2.1.1"
