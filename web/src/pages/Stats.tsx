@@ -1,6 +1,6 @@
 import { Avatar, Box, Center, Group, Loader, SegmentedControl, SimpleGrid, Stack, Text, Title } from '@mantine/core';
 import { useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import useSWR from 'swr';
 import { apiFetcher } from '../api';
 import { TrackList } from '../components/Library/TrackList';
@@ -36,8 +36,13 @@ export const Stats = () => {
 	const mobile = useIsMobile();
 	const [range, setRange] = useState('30');
 	const { library } = useLibrary();
+	// An admin looking at someone else's
+	const user = useSearchParams()[0].get('user');
+	const query = new URLSearchParams();
+	if (range !== 'all') query.set('days', range);
+	if (user) query.set('user', user);
 	const { data: stats, error } = useSWR<ListenStats>(
-		`/listens/stats${range === 'all' ? '' : `?days=${range}`}`,
+		`/listens/stats${query.size ? `?${query}` : ''}`,
 		apiFetcher,
 		{ keepPreviousData: true },
 	);
@@ -46,7 +51,7 @@ export const Stats = () => {
 
 	const header = (
 		<Group justify='space-between' gap='sm'>
-			{!mobile && <Title order={2}>Stats</Title>}
+			{(!mobile || user) && <Title order={mobile ? 4 : 2}>{user ? `${user}'s Stats` : 'Stats'}</Title>}
 			<SegmentedControl data={RANGES} value={range} onChange={setRange} fullWidth={mobile} flex={mobile ? 1 : undefined} />
 		</Group>
 	);

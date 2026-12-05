@@ -8,6 +8,7 @@ mod playlists;
 mod ranged;
 mod settings;
 mod uploads;
+mod users;
 mod yt_dlp;
 
 use std::{
@@ -109,7 +110,12 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/listens", post(listens::record))
         .route("/listens/stats", get(listens::stats))
         .route("/plays/recent", get(playlists::recent_plays))
-        .route("/users", get(crud::get_users).post(crud::create_user))
+        .route("/users", get(users::list).post(users::create))
+        .route(
+            "/users/{username}",
+            patch(users::update).delete(users::delete),
+        )
+        .route("/users/{username}/sign-out", post(users::sign_out))
         .with_state(state);
 
     Ok(router)

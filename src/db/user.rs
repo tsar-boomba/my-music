@@ -24,18 +24,22 @@ pub struct User {
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
     #[serde(skip_deserializing)]
     pub updated_at: jiff::civil::DateTime,
+
+    /// Unix seconds
+    #[ts(type = "number | null")]
+    #[serde(skip_deserializing)]
+    pub last_login_at: Option<i64>,
+
+    #[ts(type = "number | null")]
+    #[serde(skip_deserializing)]
+    pub last_seen_at: Option<i64>,
+
+    /// Cookies issued before this, unix ms, no longer sign in
+    #[serde(skip)]
+    pub signed_out_at: i64,
 }
 
 impl User {
-    pub async fn get_all(
-        executor: impl Executor<'_, Database = super::DB>,
-    ) -> Result<Vec<Self>, Error> {
-        sqlx::query_as!(User, "SELECT * FROM users")
-            .fetch_all(executor)
-            .await
-            .map_err(|e| Error::Select("users", e))
-    }
-
     pub async fn insert_new(
         username: &str,
         password: &str,
@@ -54,7 +58,7 @@ impl User {
         )
         .execute(executor)
         .await
-        .map_err(|e| Error::Insert("tags", e))
+        .map_err(|e| Error::Insert("users", e))
         .map(|_| ())
     }
 
@@ -76,7 +80,7 @@ impl User {
         )
         .execute(executor)
         .await
-        .map_err(|e| Error::Insert("tags", e))
+        .map_err(|e| Error::Insert("users", e))
         .map(|_| ())
     }
 
@@ -89,7 +93,7 @@ impl User {
             .await
         {
             Ok(user) => Ok(user),
-            Err(err) => Err(Error::Select("sources", err)),
+            Err(err) => Err(Error::Select("users", err)),
         }
     }
 

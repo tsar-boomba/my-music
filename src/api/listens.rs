@@ -98,6 +98,8 @@ pub async fn record(
 pub struct StatsQuery {
     /// Back this far, else all time
     days: Option<i64>,
+    /// Someone else's, for admins
+    user: Option<String>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -122,7 +124,15 @@ pub async fn stats(
     extract::Query(query): extract::Query<StatsQuery>,
     cookies: CookieJar,
 ) -> Result<Json<ListenStats>, ApiError> {
-    let user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
+    let mut user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
+    if let Some(other) = query.user.filter(|u| *u != user.username) {
+        if !user.admin {
+            return Err(ApiError::Unauthorized);
+        }
+        user = db::User::get_by_username(&other, &state.sqlite)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    }
     let since = query.days.map_or(0, |days| {
         jiff::Timestamp::now().as_second() - days * 24 * 60 * 60
     });

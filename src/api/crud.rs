@@ -18,13 +18,12 @@ use http::{
     },
 };
 use rustc_hash::FxHasher;
-use serde::Deserialize;
 use sqlx::{Pool, Sqlite};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::{
     ApiError,
-    db::{Asset, Library, Track, User},
+    db::{Asset, Library, Track},
 };
 
 use super::{
@@ -194,47 +193,6 @@ pub async fn delete_track(
     }
 
     Track::delete_w_assets(track_id, &state.sqlite).await?;
-    Ok(())
-}
-
-pub async fn get_users(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-) -> Result<Json<Vec<User>>, ApiError> {
-    let user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    if !user.admin {
-        return Err(ApiError::Unauthorized);
-    }
-
-    Ok(Json(User::get_all(&state.sqlite).await?))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct NewUser {
-    username: String,
-    password: String,
-    #[serde(default)]
-    admin: bool,
-}
-
-pub async fn create_user(
-    extract::State(state): extract::State<State>,
-    cookies: CookieJar,
-    Json(new_user): Json<NewUser>,
-) -> Result<(), ApiError> {
-    let user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    if !user.admin {
-        return Err(ApiError::Unauthorized);
-    }
-
-    User::insert_new(
-        &new_user.username,
-        &new_user.password,
-        new_user.admin,
-        &state.sqlite,
-    )
-    .await?;
-
     Ok(())
 }
 

@@ -66,7 +66,10 @@ fn record_failure(failures: &mut Failures, key: (IpAddr, String), now: Instant) 
 fn create_cookie(config: &Config, user: &User) -> Cookie<'static> {
     let mut claims = FxHashMap::default();
     claims.insert("sub", user.username.to_string());
-    claims.insert("iat", jiff::Timestamp::now().as_second().to_string());
+    let now = jiff::Timestamp::now();
+    claims.insert("iat", now.as_second().to_string());
+    // Exact enough to tell from a sign out in the same second
+    claims.insert("iat_ms", now.as_millisecond().to_string());
     Cookie::build((
         AUTH_COOKIE,
         claims
@@ -99,17 +102,70 @@ pub async fn authenticate<'a>(
         return Err(ApiError::Unauthorized);
     };
 
-    let Some(username) = verify_cookie(&state.config, auth_cookie.value())
-        .and_then(|claims| claims.get("sub").cloned())
-    else {
+    let Some(claims) = verify_cookie(&state.config, auth_cookie.value()) else {
         return Err(ApiError::Unauthorized);
     };
+    let Some(username) = claims.get("sub") else {
+        return Err(ApiError::Unauthorized);
+    };
+    let parse = |key| claims.get(key).and_then(|v| v.parse::<i64>().ok());
+    let issued = parse("iat_ms")
+        .or(parse("iat").map(|s| s * 1000))
+        .unwrap_or(0);
 
-    let Some(user) = User::get_by_username(&username, &state.sqlite).await? else {
+    let Some(user) = User::get_by_username(username, &state.sqlite).await? else {
         return Err(ApiError::Unauthorized);
     };
+    // Signed out everywhere, or the password changed, since
+    if issued < user.signed_out_at {
+        return Err(ApiError::Unauthorized);
+    }
+    seen(state, &user.username);
 
     Ok(user)
+}
+
+/// Last time each user was seen, written at most every SEEN_EVERY
+static SEEN: LazyLock<Mutex<FxHashMap<String, Instant>>> = LazyLock::new(Default::default);
+const SEEN_EVERY: Duration = Duration::from_secs(5 * 60);
+
+fn seen(state: &State, username: &str) {
+    let now = Instant::now();
+    {
+        let mut seen = SEEN.lock().unwrap();
+        if seen
+            .get(username)
+            .is_some_and(|&last| now - last < SEEN_EVERY)
+        {
+            return;
+        }
+        seen.insert(username.to_string(), now);
+    }
+    let (sqlite, username) = (state.sqlite.clone(), username.to_string());
+    tokio::spawn(async move {
+        let now = jiff::Timestamp::now().as_second();
+        let res = sqlx::query!(
+            "UPDATE users SET last_seen_at = ?1 WHERE username = ?2",
+            now,
+            username
+        )
+        .execute(&sqlite)
+        .await;
+        if let Err(err) = res {
+            tracing::warn!("couldn't note {username} was seen: {err}");
+        }
+    });
+}
+
+/// A fresh cookie, for a user whose others were just signed out. On the
+/// path login's has, so it replaces that one
+pub fn sign_in(config: &Config, user: &User) -> Cookie<'static> {
+    let mut cookie = create_cookie(config, user);
+    cookie.set_path(format!(
+        "{}/api",
+        config.domain.path().trim_end_matches('/')
+    ));
+    cookie
 }
 
 pub async fn authenticate_admin(state: &State, cookies: &CookieJar) -> Result<User, ApiError> {
@@ -155,6 +211,15 @@ pub async fn login(
         return Err(ApiError::Unauthorized);
     };
     FAILURES.lock().unwrap().remove(&key);
+    let now = jiff::Timestamp::now().as_second();
+    sqlx::query!(
+        "UPDATE users SET last_login_at = ?1, last_seen_at = ?1 WHERE username = ?2",
+        now,
+        user.username
+    )
+    .execute(&state.sqlite)
+    .await
+    .map_err(|e| crate::db::Error::Update("users", e))?;
 
     let auth_cookie = create_cookie(&state.config, &user);
 
