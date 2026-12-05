@@ -1,4 +1,8 @@
-use std::sync::OnceLock;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{LazyLock, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, extract,
@@ -9,7 +13,7 @@ use axum_extra::extract::{
     cookie::{Cookie, SameSite},
 };
 use hmac::{Hmac, Mac};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use jwt::{SignWithKey, VerifyWithKey};
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
@@ -21,6 +25,43 @@ use super::State;
 
 pub const AUTH_COOKIE: &str = "auth";
 static KEY: OnceLock<Hmac<Sha256>> = OnceLock::new();
+/// Checked against for unknown users, so they take as long as wrong passwords
+static DUMMY_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+
+const MAX_FAILURES: u32 = 10;
+const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Failed logins per ip and username: (first failure, count)
+type Failures = FxHashMap<(IpAddr, String), (Instant, u32)>;
+static FAILURES: LazyLock<Mutex<Failures>> = LazyLock::new(Default::default);
+
+/// Whether this ip has guessed at this username too often lately
+fn throttled(failures: &Failures, key: &(IpAddr, String), now: Instant) -> bool {
+    failures
+        .get(key)
+        .is_some_and(|&(first, count)| count >= MAX_FAILURES && now - first < FAILURE_WINDOW)
+}
+
+/// The proxy's view of who's asking, the last address it added. The server is
+/// always behind one, so the header can be trusted
+fn client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let forwarded = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .last();
+    forwarded
+        .or_else(|| headers.get("x-real-ip")?.to_str().ok())?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn record_failure(failures: &mut Failures, key: (IpAddr, String), now: Instant) {
+    failures.retain(|_, (first, _)| now - *first < FAILURE_WINDOW);
+    failures.entry(key).or_insert((now, 0)).1 += 1;
+}
 
 fn create_cookie(config: &Config, user: &User) -> Cookie<'static> {
     let mut claims = FxHashMap::default();
@@ -87,17 +128,33 @@ pub struct Login {
 
 pub async fn login(
     extract::State(state): extract::State<State>,
+    extract::ConnectInfo(addr): extract::ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(Login { username, password }): Json<Login>,
 ) -> Result<Response, ApiError> {
-    let Some(user) = User::get_by_username(&username, &state.sqlite).await? else {
-        tracing::debug!("Couldn't find user {username}");
+    let ip = client_ip(&headers).unwrap_or(addr.ip());
+    let key = (ip, username.clone());
+    if throttled(&FAILURES.lock().unwrap(), &key, Instant::now()) {
+        tracing::warn!("Too many failed logins for {username} from {ip}");
+        return Ok((StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a bit").into_response());
+    }
+
+    let user = User::get_by_username(&username, &state.sqlite).await?;
+    let hash = match &user {
+        Some(user) => &user.hashed_pass,
+        None => {
+            DUMMY_HASH
+                .get_or_init(|| User::hash_password("not a real password"))
+                .await
+        }
+    };
+    let verified = User::verify_password(&password, hash).await;
+    let Some(user) = user.filter(|_| verified) else {
+        tracing::debug!("Failed login for {username}");
+        record_failure(&mut FAILURES.lock().unwrap(), key, Instant::now());
         return Err(ApiError::Unauthorized);
     };
-
-    if !User::verify_password(&password, &user.hashed_pass).await {
-        tracing::debug!("Incorrect password for {username}");
-        return Err(ApiError::Unauthorized);
-    }
+    FAILURES.lock().unwrap().remove(&key);
 
     let auth_cookie = create_cookie(&state.config, &user);
 
@@ -116,4 +173,44 @@ pub async fn check_auth(
     authenticate(&state, cookies.get(AUTH_COOKIE))
         .await
         .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttles_after_max_failures() {
+        let mut failures = Failures::default();
+        let key = (IpAddr::from([127, 0, 0, 1]), "me".to_string());
+        let other = (IpAddr::from([127, 0, 0, 2]), "me".to_string());
+        let now = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            assert!(!throttled(&failures, &key, now));
+            record_failure(&mut failures, key.clone(), now);
+        }
+        assert!(throttled(&failures, &key, now));
+        assert!(!throttled(&failures, &other, now));
+        // Over once the window passes
+        let later = now + FAILURE_WINDOW;
+        assert!(!throttled(&failures, &key, later));
+        record_failure(&mut failures, other, later);
+        assert!(!failures.contains_key(&key));
+    }
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_address_the_proxy_added() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(client_ip(&headers), None);
+        headers.insert("x-real-ip", "10.0.0.5".parse().unwrap());
+        assert_eq!(client_ip(&headers), Some(IpAddr::from([10, 0, 0, 5])));
+        // What the client sent comes first, the proxy appends the real one
+        headers.insert("x-forwarded-for", "1.2.3.4, 203.0.113.9".parse().unwrap());
+        assert_eq!(client_ip(&headers), Some(IpAddr::from([203, 0, 113, 9])));
+    }
 }

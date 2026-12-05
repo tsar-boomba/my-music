@@ -42,7 +42,7 @@ export const Tags = () => {
 
 	return (
 		<Stack align='center'>
-			<Button onClick={() => fetch(apiUrl('/albums/populate-covers'), { credentials: 'include' })}>
+			<Button onClick={() => fetch(apiUrl('/albums/populate-covers'), { method: 'POST', credentials: 'include' })}>
 				Populate Covers
 			</Button>
 			<Stack

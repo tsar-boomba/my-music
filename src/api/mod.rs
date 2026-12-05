@@ -76,9 +76,10 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
             patch(edit::patch_album).delete(edit::delete_album),
         )
         .route("/albums/{id}/find-cover", post(edit::find_album_cover))
+        // POST so a cross-site link can't trigger it
         .route(
             "/albums/populate-covers",
-            get(audio::try_populate_album_covers),
+            post(audio::try_populate_album_covers),
         )
         .route("/tags", post(edit::create_tag))
         .route(

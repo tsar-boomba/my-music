@@ -57,7 +57,11 @@ pub async fn get_assets(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
 ) -> Result<Json<Vec<Asset>>, ApiError> {
-    let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
+    // Storage paths, only the admin's sources page needs them
+    let user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
+    if !user.admin {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(Json(Asset::get_all(&state.sqlite).await?))
 }
 
