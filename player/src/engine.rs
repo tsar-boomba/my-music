@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::listens::{Listens, Observed};
+use crate::net::Net;
 use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
@@ -20,7 +21,7 @@ use moq_radio::{
         units::{Duration as Dur, Timestamp},
     },
 };
-use reqwest::{Client, Url};
+use reqwest::Url;
 use tokio::{
     sync::OnceCell,
     sync::{broadcast, mpsc, watch},
@@ -55,9 +56,9 @@ struct Song {
     _preload: Option<Task>,
 }
 
-async fn open(store: &Cell, client: Client, url: Url, ahead: u64) -> Result<Arc<Store>, String> {
+async fn open(store: &Cell, net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Store>, String> {
     store
-        .get_or_try_init(|| Store::open(client, url, ahead))
+        .get_or_try_init(|| Store::open(net, url, ahead))
         .await
         .cloned()
 }
@@ -100,7 +101,7 @@ struct Listened {
 }
 
 pub(crate) struct Engine {
-    client: Client,
+    net: Arc<Net>,
     base: Url,
     downloads: Option<Arc<Downloads>>,
     commands: mpsc::UnboundedReceiver<PlayerCommand>,
@@ -134,6 +135,7 @@ pub(crate) struct Engine {
 struct Shown {
     play_id: u32,
     playing: bool,
+    moving: bool,
     duration: Option<f64>,
     artwork: bool,
     position: f64,
@@ -159,7 +161,7 @@ enum Wake {
 impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        client: Client,
+        net: Arc<Net>,
         base: Url,
         downloads: Option<Arc<Downloads>>,
         commands: mpsc::UnboundedReceiver<PlayerCommand>,
@@ -172,13 +174,13 @@ impl Engine {
         let (decoded_tx, decoded_rx) = mpsc::unbounded_channel();
         let (artwork_tx, artwork_rx) = mpsc::unbounded_channel();
         let listens = Listens::new(
-            client.clone(),
+            net.client(),
             base.join("/api/listens").expect("a fixed path"),
             downloads.as_ref().map(|d| d.dir().join("listens.json")),
         );
         Self {
             listens,
-            client,
+            net,
             base,
             downloads,
             commands,
@@ -481,7 +483,7 @@ impl Engine {
                     }
                 };
                 Input::Stream {
-                    client: self.client.clone(),
+                    net: self.net.clone(),
                     store,
                     url,
                 }
@@ -678,11 +680,9 @@ impl Engine {
                     tracing::debug!("preloading {url}");
                     let store = Cell::default();
                     let task = tokio::spawn({
-                        let (store, client, url) =
-                            (store.clone(), self.client.clone(), url.clone());
+                        let (store, net, url) = (store.clone(), self.net.clone(), url.clone());
                         async move {
-                            if let Err(err) = open(&store, client, url.clone(), PRELOAD_AHEAD).await
-                            {
+                            if let Err(err) = open(&store, net, url.clone(), PRELOAD_AHEAD).await {
                                 tracing::debug!("preloading {url} failed: {err}");
                             }
                         }
@@ -764,15 +764,17 @@ impl Engine {
             self.artwork = item.artwork.clone().and_then(|url| self.fetch_artwork(url));
         }
         let artwork = self.artwork.as_ref().and_then(|a| a.bytes.as_ref());
-        let playing = snapshot.status == PlayerStatus::Playing;
+        let moving = snapshot.status == PlayerStatus::Playing;
+        let playing = moving || snapshot.status == PlayerStatus::Loading;
         let same = self.shown.as_ref().is_some_and(|shown| {
-            let ran = if shown.playing {
+            let ran = if shown.moving {
                 shown.at.elapsed().as_secs_f64()
             } else {
                 0.0
             };
             shown.play_id == snapshot.play_id
                 && shown.playing == playing
+                && shown.moving == moving
                 && shown.duration == snapshot.duration
                 && shown.artwork == artwork.is_some()
                 // Seeked
@@ -787,10 +789,12 @@ impl Engine {
             duration: snapshot.duration,
             position: snapshot.position,
             playing,
+            moving,
         }));
         self.shown = Some(Shown {
             play_id: snapshot.play_id,
             playing,
+            moving,
             duration: snapshot.duration,
             artwork: artwork.is_some(),
             position: snapshot.position,
@@ -801,7 +805,7 @@ impl Engine {
     fn fetch_artwork(&self, url: String) -> Option<Artwork> {
         let full = self.base.join(&url).ok()?;
         let saved = self.downloads.as_ref().and_then(|d| d.cover_for_url(&url));
-        let (client, tx, key) = (self.client.clone(), self.artwork_tx.clone(), url.clone());
+        let (client, tx, key) = (self.net.client(), self.artwork_tx.clone(), url.clone());
         let fetch = tokio::spawn(async move {
             let bytes = async {
                 if let Some(path) = saved {
@@ -841,7 +845,7 @@ impl Engine {
 /// Where a song's bytes come from
 enum Input {
     Stream {
-        client: Client,
+        net: Arc<Net>,
         store: Cell,
         url: Url,
     },
@@ -874,8 +878,8 @@ async fn decode_inner(
     tx: &mpsc::UnboundedSender<(u64, Decoded)>,
 ) -> Result<(), String> {
     let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
-        Input::Stream { client, store, url } => {
-            let store = open(&store, client, url, AHEAD).await?;
+        Input::Stream { net, store, url } => {
+            let store = open(&store, net, url, AHEAD).await?;
             store.set_ahead(AHEAD);
             tx.send((generation, Decoded::Downloading(store.clone())))
                 .ok();

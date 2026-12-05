@@ -5,6 +5,7 @@ pub mod downloads;
 mod engine;
 mod listens;
 mod media;
+pub mod net;
 mod output;
 pub mod queue;
 mod source;
@@ -12,7 +13,7 @@ pub mod types;
 
 use std::sync::Arc;
 
-use reqwest::{Client, Url};
+use reqwest::Url;
 use tokio::sync::{broadcast, mpsc, watch};
 
 pub use types::*;
@@ -28,9 +29,9 @@ pub struct Player {
 }
 
 impl Player {
-    /// `client` carries the login, relative stream urls resolve against
+    /// `net`'s clients carry the login, relative stream urls resolve against
     /// `base`. Songs in `downloads` play from their files
-    pub fn spawn(client: Client, base: Url, downloads: Option<Arc<downloads::Downloads>>) -> Self {
+    pub fn spawn(net: net::Net, base: Url, downloads: Option<Arc<downloads::Downloads>>) -> Self {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (queue_tx, queue) = watch::channel(Arc::default());
@@ -38,7 +39,7 @@ impl Player {
         let (events, _) = broadcast::channel(32);
         let media = media::controls(commands.downgrade());
         let engine = engine::Engine::new(
-            client,
+            Arc::new(net),
             base,
             downloads,
             commands_rx,

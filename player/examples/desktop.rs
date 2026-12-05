@@ -119,7 +119,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("{} songs\n{HELP}", queue.len());
 
-    let player = Player::spawn(client, base, None);
+    let player = Player::spawn(
+        my_music_player::net::Net::new(move || client.clone()),
+        base,
+        None,
+    );
     let titles: Vec<String> = queue.iter().map(|q| q.title.clone()).collect();
     player.send(PlayerCommand::Load {
         queue,

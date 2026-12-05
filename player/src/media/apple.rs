@@ -43,6 +43,7 @@ struct Shown {
     duration: Option<f64>,
     position: f64,
     playing: bool,
+    moving: bool,
 }
 
 /// Only touched on the main thread
@@ -108,6 +109,7 @@ impl MediaControls for Apple {
             duration: now.duration,
             position: now.position,
             playing: now.playing,
+            moving: now.moving,
         });
         on_main(move |main| main.show(shown));
     }
@@ -241,7 +243,7 @@ impl Main {
             number(MPNowPlayingInfoPropertyElapsedPlaybackTime, shown.position);
             number(
                 MPNowPlayingInfoPropertyPlaybackRate,
-                if shown.playing { 1.0 } else { 0.0 },
+                if shown.moving { 1.0 } else { 0.0 },
             );
             if let Some(artwork) = artwork {
                 info.insert(MPMediaItemPropertyArtwork, &artwork);

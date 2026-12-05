@@ -15,7 +15,10 @@ pub(crate) struct NowPlaying<'a> {
     pub artwork: Option<&'a Bytes>,
     pub duration: Option<f64>,
     pub position: f64,
+    /// Wants to play, buffering included, so play/pause and resuming after a call do the right thing
     pub playing: bool,
+    /// Sound is coming out, the OS moves the time along
+    pub moving: bool,
 }
 
 pub(crate) trait MediaControls: Send {

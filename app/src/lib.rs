@@ -10,6 +10,7 @@ use std::{
 use my_music_player::{
     Player, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem, QueueView,
     downloads::{DownloadStatus, Downloads, Pin},
+    net::Net,
 };
 use reqwest::{Client, cookie::CookieStore, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -620,22 +621,28 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         header: Mutex::new(None),
     });
     // Phones drop connections switching networks or asleep, notice soon
-    let client = Client::builder()
-        .cookie_provider(cookies.clone())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(20))
-        .http2_keep_alive_interval(Duration::from_secs(15))
-        .http2_keep_alive_timeout(Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let make_client = {
+        let cookies = cookies.clone();
+        move || {
+            Client::builder()
+                .cookie_provider(cookies.clone())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(20))
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()
+                .expect("a client with fixed settings")
+        }
+    };
+    let client = make_client();
     let dir = downloads_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
-    let downloads = Downloads::open(dir, client.clone(), server.clone());
-    let player = Player::spawn(client, server, Some(downloads.clone()));
+    let downloads = Downloads::open(dir, client, server.clone());
+    let player = Player::spawn(Net::new(make_client), server, Some(downloads.clone()));
 
     // Forward what the player does to the page
     let (app_snapshots, app_events) = (app.clone(), app.clone());

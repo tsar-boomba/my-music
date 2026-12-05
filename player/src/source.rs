@@ -13,10 +13,12 @@ use std::{
 
 use moq_radio::symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom};
 use reqwest::{
-    Client, Response, StatusCode, Url,
+    Response, StatusCode, Url,
     header::{CONTENT_RANGE, RANGE},
 };
 use tokio::{sync::Notify, task::JoinHandle};
+
+use crate::net::Net;
 
 /// Most downloaded past the reader. A whole lossy song, minutes of flac
 pub const AHEAD: u64 = 10 * 1024 * 1024;
@@ -28,6 +30,8 @@ const KEEP: u64 = 32 * 1024 * 1024;
 const HEAD: u64 = 1024 * 1024;
 /// Tries at a request in a row before giving up, phones drop connections
 const TRIES: u32 = 4;
+/// For a response to start, a dead connection never answers
+const ANSWER: Duration = Duration::from_secs(8);
 
 /// Waits longer each try
 async fn backoff(tries: u32) {
@@ -36,7 +40,7 @@ async fn backoff(tries: u32) {
 
 /// One song's downloaded bytes
 pub struct Store {
-    client: Client,
+    net: Arc<Net>,
     /// As asked for, to start over from when `url` stops working
     origin: Url,
     /// After redirects, e.g. a presigned S3 url, so later requests skip the server
@@ -106,10 +110,10 @@ impl State {
 impl Store {
     /// Starts downloading from the beginning, which also says how long it is.
     /// Stays up to `ahead` bytes ahead of reading
-    pub async fn open(client: Client, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
+    pub async fn open(net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
         let mut tries = 1;
         let res = loop {
-            match request(&client, &url, 0).await {
+            match request(&net, &url, 0, tries > 1).await {
                 Ok(res) => break res,
                 Err(err) if tries < TRIES => {
                     tracing::debug!("opening {url} failed, try {tries}: {err}");
@@ -129,7 +133,7 @@ impl Store {
             .or(res.content_length())
             .ok_or("the server didn't say how long the song is")?;
         let store = Arc::new(Self {
-            client,
+            net,
             origin: url,
             url: res.url().clone(),
             len,
@@ -189,7 +193,7 @@ impl Store {
         let task = tokio::spawn(download(
             Arc::downgrade(self),
             id,
-            self.client.clone(),
+            self.net.clone(),
             [self.url.clone(), self.origin.clone()],
             self.taken.clone(),
             from,
@@ -199,12 +203,16 @@ impl Store {
     }
 }
 
-async fn request(client: &Client, url: &Url, from: u64) -> Result<Response, String> {
-    let res = client
+/// `retry` after one failed, a new pool then in case it was a dead connection
+async fn request(net: &Net, url: &Url, from: u64, retry: bool) -> Result<Response, String> {
+    let client = if retry { net.fresh() } else { net.client() };
+    let send = client
         .get(url.clone())
         .header(RANGE, format!("bytes={from}-"))
-        .send()
+        .send();
+    let res = tokio::time::timeout(ANSWER, send)
         .await
+        .map_err(|_| "no answer".to_string())?
         .map_err(|e| e.to_string())?;
     if !res.status().is_success() {
         return Err(format!("{} from {url}", res.status()));
@@ -219,7 +227,7 @@ async fn request(client: &Client, url: &Url, from: u64) -> Result<Response, Stri
 async fn download(
     store: Weak<Store>,
     id: u64,
-    client: Client,
+    net: Arc<Net>,
     [url, origin]: [Url; 2],
     taken: Arc<Notify>,
     from: u64,
@@ -248,7 +256,7 @@ async fn download(
             Some(res) => res,
             None => {
                 let url = if tries == 0 { &url } else { &origin };
-                match request(&client, url, at).await {
+                match request(&net, url, at, tries > 0).await {
                     Ok(res)
                         if res.status() == StatusCode::PARTIAL_CONTENT
                             || (at == 0 && res.status() == StatusCode::OK) =>
@@ -468,7 +476,7 @@ mod tests {
     /// Nothing downloaded, and a download that failed a while ago
     fn failed_earlier(url: Url) -> Arc<Store> {
         Arc::new(Store {
-            client: Client::new(),
+            net: Arc::new(Net::new(reqwest::Client::new)),
             origin: url.clone(),
             url,
             len: BODY.len() as u64,
