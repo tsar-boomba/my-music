@@ -30,16 +30,80 @@ const RESTARTS: u32 = 2;
 /// Errors closer together than this rebuild once
 const REBUILD_GAP: Duration = Duration::from_secs(1);
 
+/// Where the next song starts, queued right behind the last for no gap
+struct Mark {
+    /// Frames pushed before it, counted from the flush
+    at: u64,
+    segment: u64,
+    gain: f32,
+}
+
 struct Queue {
     frames: VecDeque<Frame>,
     /// Bumped by `flush`, so audio from a song that was skipped is dropped
     generation: u64,
+    /// Frames pushed and played since the flush
+    pushed: u64,
+    popped: u64,
+    marks: VecDeque<Mark>,
+    /// The song playing, 0 from the flush, then one more per mark crossed
+    segment: u64,
+    /// The last segment handed out by `chain`
+    chained: u64,
     /// Silent until `prebuffer` frames are in
     buffering: bool,
     /// The decoder has queued the last of the song
     ended: bool,
     /// Played the last of the song
     finished: bool,
+}
+
+impl Queue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            frames: VecDeque::with_capacity(capacity),
+            generation: 0,
+            pushed: 0,
+            popped: 0,
+            marks: VecDeque::new(),
+            segment: 0,
+            chained: 0,
+            buffering: true,
+            ended: false,
+            finished: false,
+        }
+    }
+
+    fn chain(&mut self, gain: f32) -> Option<u64> {
+        // Played out already, the next song starts on its own
+        if self.finished {
+            return None;
+        }
+        // e.g. looping the song was turned off after it was all queued
+        self.ended = false;
+        self.chained += 1;
+        self.marks.push_back(Mark {
+            at: self.pushed,
+            segment: self.chained,
+            gain: gain.clamp(0.0, 8.0),
+        });
+        Some(self.chained)
+    }
+
+    fn unchain(&mut self, segment: u64) -> bool {
+        let Some(at) = self
+            .marks
+            .back()
+            .filter(|m| m.segment == segment)
+            .map(|m| m.at)
+        else {
+            return false;
+        };
+        self.marks.pop_back();
+        self.frames.truncate((at - self.popped) as usize);
+        self.pushed = at;
+        true
+    }
 }
 
 struct Shared {
@@ -72,16 +136,32 @@ impl Shared {
             out.fill(T::EQUILIBRIUM);
             return;
         }
-        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed))
-            * f32::from_bits(self.gain.load(Ordering::Relaxed));
+        let user_volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        let mut volume = user_volume * f32::from_bits(self.gain.load(Ordering::Relaxed));
         let mut played = 0;
+        // Into a new song, so the count starts over
+        let mut crossed = false;
         let mut finished = false;
         {
             let mut queue = self.queue.lock().unwrap();
             for frame in out.chunks_exact_mut(channels) {
+                if !queue.buffering
+                    && let Some(mark) = queue.marks.front()
+                    && mark.at == queue.popped
+                {
+                    self.gain.store(mark.gain.to_bits(), Ordering::Relaxed);
+                    volume = user_volume * mark.gain;
+                    queue.segment = mark.segment;
+                    queue.marks.pop_front();
+                    played = 0;
+                    crossed = true;
+                }
                 let next = (!queue.buffering)
                     .then(|| queue.frames.pop_front())
                     .flatten();
+                if next.is_some() {
+                    queue.popped += 1;
+                }
                 let [left, right] = match next {
                     Some(frame) => {
                         played += 1;
@@ -109,9 +189,13 @@ impl Shared {
                 }
             }
         }
-        self.played.fetch_add(played, Ordering::Relaxed);
+        if crossed {
+            self.played.store(played, Ordering::Relaxed);
+        } else {
+            self.played.fetch_add(played, Ordering::Relaxed);
+        }
         self.space.notify_one();
-        if finished {
+        if finished || crossed {
             self.finished.notify_one();
         }
     }
@@ -177,6 +261,11 @@ impl Output {
         let mut queue = self.shared.queue.lock().unwrap();
         queue.frames.clear();
         queue.generation += 1;
+        queue.pushed = 0;
+        queue.popped = 0;
+        queue.marks.clear();
+        queue.segment = 0;
+        queue.chained = 0;
         queue.buffering = true;
         queue.ended = false;
         queue.finished = false;
@@ -194,6 +283,7 @@ impl Output {
                 }
                 if queue.frames.len() < self.shared.capacity {
                     queue.frames.extend(frames);
+                    queue.pushed += frames.len() as u64;
                     if queue.frames.len() >= self.shared.prebuffer {
                         queue.buffering = false;
                     }
@@ -213,7 +303,29 @@ impl Output {
         }
     }
 
-    /// Wakes when a song plays out, check `finished` for which
+    /// What's pushed after this is the next song, at `gain`. Its segment,
+    /// once the song before has pushed all of it
+    pub fn chain(&self, generation: u64, gain: f32) -> Option<u64> {
+        let mut queue = self.shared.queue.lock().unwrap();
+        if queue.generation != generation {
+            return None;
+        }
+        queue.chain(gain)
+    }
+
+    /// Drops a chained song that hasn't started, e.g. the queue changed
+    pub fn unchain(&self, generation: u64, segment: u64) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap();
+        queue.generation == generation && queue.unchain(segment)
+    }
+
+    /// The song playing, as `chain` numbered it
+    pub fn segment(&self, generation: u64) -> Option<u64> {
+        let queue = self.shared.queue.lock().unwrap();
+        (queue.generation == generation).then_some(queue.segment)
+    }
+
+    /// Wakes when a song plays out or the next one starts
     pub async fn wait_finished(&self) {
         self.shared.finished.notified().await
     }
@@ -311,13 +423,7 @@ impl Device {
         };
         let per_ms = config.sample_rate as usize / 1000;
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue {
-                frames: VecDeque::with_capacity(QUEUE_MS * per_ms),
-                generation: 0,
-                buffering: true,
-                ended: false,
-                finished: false,
-            }),
+            queue: Mutex::new(Queue::new(QUEUE_MS * per_ms)),
             prebuffer: PREBUFFER_MS * per_ms,
             capacity: QUEUE_MS * per_ms,
             space: Notify::new(),
@@ -513,4 +619,81 @@ mod session {
 mod session {
     pub fn configure() {}
     pub fn activate() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(prebuffer: usize) -> Shared {
+        Shared {
+            queue: Mutex::new(Queue::new(64)),
+            prebuffer,
+            capacity: 64,
+            space: Notify::new(),
+            finished: Notify::new(),
+            paused: AtomicBool::new(false),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            gain: AtomicU32::new(1.0f32.to_bits()),
+            played: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+        }
+    }
+
+    fn push(shared: &Shared, value: f32, n: usize) {
+        let mut queue = shared.queue.lock().unwrap();
+        queue.frames.extend(std::iter::repeat_n([value; 2], n));
+        queue.pushed += n as u64;
+        queue.buffering = false;
+    }
+
+    /// Left channel of `n` frames pulled
+    fn pull(shared: &Shared, n: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; n * 2];
+        shared.pull(&mut out, 2);
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    #[test]
+    fn the_next_song_follows_with_its_own_gain() {
+        let shared = shared(0);
+        push(&shared, 1.0, 3);
+        let segment = shared.queue.lock().unwrap().chain(0.5).unwrap();
+        push(&shared, 1.0, 2);
+        assert_eq!(pull(&shared, 2), [1.0, 1.0]);
+        assert_eq!(shared.queue.lock().unwrap().segment, 0);
+        // No gap, and the gain switches on the next song's first frame
+        assert_eq!(pull(&shared, 3), [1.0, 0.5, 0.5]);
+        let queue = shared.queue.lock().unwrap();
+        assert_eq!(queue.segment, segment);
+        drop(queue);
+        // Counting from the new song's start
+        assert_eq!(shared.played.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn unchaining_drops_only_the_next_song() {
+        let shared = shared(0);
+        push(&shared, 1.0, 2);
+        let segment = shared.queue.lock().unwrap().chain(0.5).unwrap();
+        push(&shared, 2.0, 3);
+        assert_eq!(pull(&shared, 1), [1.0]);
+        assert!(shared.queue.lock().unwrap().unchain(segment));
+        let again = shared.queue.lock().unwrap().chain(1.0).unwrap();
+        assert_ne!(again, segment);
+        push(&shared, 3.0, 1);
+        assert_eq!(pull(&shared, 2), [1.0, 3.0]);
+        assert_eq!(shared.queue.lock().unwrap().segment, again);
+    }
+
+    #[test]
+    fn a_played_out_song_isnt_chained() {
+        let shared = shared(0);
+        push(&shared, 1.0, 1);
+        shared.queue.lock().unwrap().ended = true;
+        pull(&shared, 2);
+        assert!(shared.queue.lock().unwrap().chain(1.0).is_none());
+    }
 }

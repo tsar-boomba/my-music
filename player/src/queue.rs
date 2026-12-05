@@ -75,12 +75,22 @@ impl Queue {
 
     /// What `next` would play
     pub fn peek_next(&self, shuffle: bool) -> Option<&QueueItem> {
-        if let Some(queued) = self.user.first() {
+        self.peek_ahead(shuffle, 0)
+    }
+
+    /// What `next` would play after `n` more of them
+    pub fn peek_ahead(&self, shuffle: bool, n: usize) -> Option<&QueueItem> {
+        if let Some(queued) = self.user.get(n) {
             return Some(&queued.item);
         }
-        let index = match self.order.get(self.position + 1) {
-            Some(&i) => i,
-            None => *self.original(shuffle).first()?,
+        let n = n - self.user.len();
+        let left = self.order.len().saturating_sub(self.position + 1);
+        let index = if n < left {
+            self.order[self.position + 1 + n]
+        } else {
+            // Every wrap plays the original order again
+            let original = self.original(shuffle);
+            *original.get((n - left) % original.len().max(1))?
         };
         self.items.get(index)
     }
@@ -227,6 +237,24 @@ mod tests {
 
     fn playing(q: &Queue) -> i64 {
         q.current().unwrap().track_id
+    }
+
+    #[test]
+    fn peeking_ahead_matches_what_plays() {
+        for shuffle in [false, true] {
+            let mut q = queue(4, 1, shuffle);
+            q.enqueue(vec![item(10), item(11)]);
+            let ahead: Vec<i64> = (0..7)
+                .map(|n| q.peek_ahead(shuffle, n).unwrap().track_id)
+                .collect();
+            let played: Vec<i64> = (0..7)
+                .map(|_| {
+                    q.next(shuffle);
+                    playing(&q)
+                })
+                .collect();
+            assert_eq!(ahead, played);
+        }
     }
 
     #[test]

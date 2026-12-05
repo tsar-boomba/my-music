@@ -12,10 +12,11 @@ use crate::net::Net;
 use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
-    demuxer::Demuxer,
+    demuxer::{Demuxer, Packet},
     resample::{Frame, Resampler, stereo},
-    symphonia::core::audio::Audio,
+    symphonia::core::audio::{Audio, AudioBuffer},
     symphonia::core::{
+        codecs::audio::{AudioCodecParameters, well_known::CODEC_ID_OPUS},
         io::{self as sio, FromTokio, MediaSource},
         packet::PacketRef,
         units::{Duration as Dur, Timestamp},
@@ -63,11 +64,28 @@ async fn open(store: &Cell, net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<S
         .cloned()
 }
 
-/// From a song's decode task, tagged with its generation
+/// From a song's decode task, tagged with its generation and segment
 enum Decoded {
     Duration(f64),
     Downloading(Arc<Store>),
+    /// All of it is queued in the output
+    Ended,
     Failed(String),
+}
+
+/// A decode task's output generation and its song's segment in it
+type Slot = (u64, u64);
+
+/// The next song, decoding right behind the current one for no gap
+struct Chained {
+    track_id: i64,
+    segment: u64,
+    kind: SourceKind,
+    duration: Option<f64>,
+    store: Option<Arc<Store>>,
+    local: bool,
+    ended: bool,
+    _decode: Task,
 }
 
 struct Task(JoinHandle<()>);
@@ -90,6 +108,10 @@ struct Current {
     local: bool,
     /// Decoding stopped on an error, playing again starts it over
     failed: bool,
+    /// Its part of the output, songs chained after it get the next ones
+    segment: u64,
+    /// All of it is queued in the output
+    ended: bool,
     _decode: Task,
 }
 
@@ -109,8 +131,9 @@ pub(crate) struct Engine {
     queue_tx: watch::Sender<Arc<Vec<QueueItem>>>,
     view_tx: watch::Sender<QueueView>,
     events: broadcast::Sender<PlayerEvent>,
-    decoded_tx: mpsc::UnboundedSender<(u64, Decoded)>,
-    decoded_rx: mpsc::UnboundedReceiver<(u64, Decoded)>,
+    decoded_tx: mpsc::UnboundedSender<(Slot, Decoded)>,
+    decoded_rx: mpsc::UnboundedReceiver<(Slot, Decoded)>,
+    chained: Option<Chained>,
     /// Opened for the first song
     output: Option<Arc<Output>>,
     queue: Queue,
@@ -151,7 +174,7 @@ struct Artwork {
 
 enum Wake {
     Command(PlayerCommand),
-    Decoded(u64, Decoded),
+    Decoded(Slot, Decoded),
     Finished,
     Artwork(String, Bytes),
     Tick,
@@ -190,6 +213,7 @@ impl Engine {
             events,
             decoded_tx,
             decoded_rx,
+            chained: None,
             output: None,
             queue: Queue::default(),
             state: PlayerSnapshot::default(),
@@ -213,7 +237,7 @@ impl Engine {
             let output = self.output.clone();
             let wake = tokio::select! {
                 command = self.commands.recv() => command.map_or(Wake::Closed, Wake::Command),
-                Some((generation, decoded)) = self.decoded_rx.recv() => Wake::Decoded(generation, decoded),
+                Some((slot, decoded)) = self.decoded_rx.recv() => Wake::Decoded(slot, decoded),
                 _ = async {
                     match &output {
                         Some(output) => output.wait_finished().await,
@@ -225,7 +249,7 @@ impl Engine {
             };
             match wake {
                 Wake::Command(command) => self.handle(command),
-                Wake::Decoded(generation, decoded) => self.on_decoded(generation, decoded),
+                Wake::Decoded(slot, decoded) => self.on_decoded(slot, decoded),
                 Wake::Finished => self.on_finished(),
                 Wake::Artwork(url, bytes) => {
                     if let Some(artwork) = self.artwork.as_mut().filter(|a| a.url == url) {
@@ -246,6 +270,8 @@ impl Engine {
 
     fn handle(&mut self, command: PlayerCommand) {
         tracing::debug!(?command, "player command");
+        // Commands are about the song that's audible
+        self.promote();
         match command {
             PlayerCommand::Load {
                 queue,
@@ -253,6 +279,8 @@ impl Engine {
                 position,
                 autoplay,
             } => {
+                // A new song starts, flushing whatever was decoded ahead
+                self.chained = None;
                 self.queue_tx.send_replace(Arc::new(queue.clone()));
                 self.queue.load(queue, index, self.state.shuffle);
                 self.queue_changed();
@@ -273,6 +301,7 @@ impl Engine {
             }
             PlayerCommand::Next => self.next(),
             PlayerCommand::Prev => {
+                self.chained = None;
                 if self.queue.prev() {
                     self.queue_changed();
                     self.start(0.0, true);
@@ -299,16 +328,23 @@ impl Engine {
                 self.state.muted = muted;
                 self.apply_volume();
             }
-            PlayerCommand::SetLoop { mode } => self.state.loop_mode = mode,
+            PlayerCommand::SetLoop { mode } => {
+                self.state.loop_mode = mode;
+                self.rechain();
+            }
             PlayerCommand::SetShuffle { shuffle } => {
                 self.state.shuffle = shuffle;
                 self.queue.set_shuffle(shuffle);
                 self.queue_changed();
             }
-            PlayerCommand::SetLeveling { on } => self.state.leveling = on,
+            PlayerCommand::SetLeveling { on } => {
+                self.state.leveling = on;
+                self.rechain();
+            }
             PlayerCommand::SetPreferOriginal { prefer } => {
                 self.state.prefer_original = prefer;
                 self.preloaded_for = None;
+                self.rechain();
             }
             PlayerCommand::SetSource { kind } => {
                 if self.current.as_ref().is_some_and(|c| c.kind != kind) {
@@ -331,6 +367,7 @@ impl Engine {
                 }
             }
             PlayerCommand::PlayQueued { queued, index } => {
+                self.chained = None;
                 if self.queue.play(queued, index) {
                     self.queue_changed();
                     self.start(0.0, true);
@@ -346,6 +383,7 @@ impl Engine {
     /// The ui shows what's next, and preloading follows it
     fn queue_changed(&mut self) {
         self.preloaded_for = None;
+        self.rechain();
         self.view_tx.send_if_modified(|view| {
             let new = self.queue.view();
             let changed = *view != new;
@@ -357,6 +395,7 @@ impl Engine {
     /// Nothing loaded, like a fresh player
     fn stop(&mut self) {
         self.current = None;
+        self.chained = None;
         if let Some(output) = &self.output {
             output.flush();
             output.set_paused(true);
@@ -369,6 +408,7 @@ impl Engine {
     }
 
     fn next(&mut self) {
+        self.chained = None;
         if self.queue.next(self.state.shuffle) {
             self.queue_changed();
             self.start(0.0, true);
@@ -456,8 +496,12 @@ impl Engine {
         let Some(url) = item.sources.get(kind) else {
             return;
         };
-        let local = self.local_file(item.track_id, kind);
-        let gain = self.gain(item);
+        let track_id = item.track_id;
+        let gain = self.gain(
+            item,
+            self.queue.peek_prev(),
+            self.queue.peek_next(self.state.shuffle),
+        );
         let url = match self.base.join(url) {
             Ok(url) => url,
             Err(err) => return self.error(format!("bad stream url {url}: {err}")),
@@ -466,37 +510,17 @@ impl Engine {
             Ok(output) => output,
             Err(err) => return self.error(err),
         };
+        // What was decoding behind the song is for an old flush
+        self.chained = None;
         let generation = output.flush();
         output.set_gain(gain);
         output.set_paused(!play);
-        let is_local = local.is_some();
-        let input = match local {
-            Some(path) => Input::File(path),
-            None => {
-                let store = match self.songs.iter().find(|s| s.url == url) {
-                    Some(song) => song.store.clone(),
-                    None => {
-                        let store = Cell::default();
-                        self.songs.push(Song {
-                            url: url.clone(),
-                            store: store.clone(),
-                            _preload: None,
-                        });
-                        store
-                    }
-                };
-                Input::Stream {
-                    net: self.net.clone(),
-                    store,
-                    url,
-                }
-            }
-        };
+        let (input, is_local) = self.input(track_id, kind, url);
         let task = tokio::spawn(decode(
             input,
             position,
             output,
-            generation,
+            (generation, 0),
             self.decoded_tx.clone(),
         ));
         let duration = self
@@ -513,6 +537,8 @@ impl Engine {
             store: None,
             local: is_local,
             failed: false,
+            segment: 0,
+            ended: false,
             _decode: Task(task),
         });
         self.state.source = Some(kind);
@@ -521,6 +547,145 @@ impl Engine {
         } else {
             PlayerStatus::Paused
         };
+    }
+
+    /// The downloaded file, else the stream, sharing what's preloaded
+    fn input(&mut self, track_id: i64, kind: SourceKind, url: Url) -> (Input, bool) {
+        if let Some(path) = self.local_file(track_id, kind) {
+            return (Input::File(path), true);
+        }
+        let store = match self.songs.iter().find(|s| s.url == url) {
+            Some(song) => song.store.clone(),
+            None => {
+                let store = Cell::default();
+                self.songs.push(Song {
+                    url: url.clone(),
+                    store: store.clone(),
+                    _preload: None,
+                });
+                store
+            }
+        };
+        let input = Input::Stream {
+            net: self.net.clone(),
+            store,
+            url,
+        };
+        (input, false)
+    }
+
+    /// Once the current song is all decoded, starts decoding the next one
+    /// right behind it, so there's no gap. Or lets the output play out, when
+    /// there's no next song or it has to start on its own
+    fn chain(&mut self) {
+        let (Some(current), Some(output)) = (&self.current, &self.output) else {
+            return;
+        };
+        if !current.ended || current.failed || self.chained.is_some() {
+            return;
+        }
+        let generation = current.generation;
+        let output = output.clone();
+        let next = (self.state.loop_mode == LoopMode::Queue)
+            .then(|| self.queue.peek_next(self.state.shuffle))
+            .flatten()
+            .and_then(|item| {
+                let kind = self.choose(item, None)?;
+                let url = self.base.join(item.sources.get(kind)?).ok()?;
+                let gain = self.gain(
+                    item,
+                    self.queue.current(),
+                    self.queue.peek_ahead(self.state.shuffle, 1),
+                );
+                Some((item.track_id, kind, url, gain))
+            });
+        let Some((track_id, kind, url, gain)) = next else {
+            output.end(generation);
+            return;
+        };
+        let Some(segment) = output.chain(generation, gain) else {
+            return;
+        };
+        let (input, local) = self.input(track_id, kind, url);
+        let task = tokio::spawn(decode(
+            input,
+            0.0,
+            output,
+            (generation, segment),
+            self.decoded_tx.clone(),
+        ));
+        self.chained = Some(Chained {
+            track_id,
+            segment,
+            kind,
+            duration: None,
+            store: None,
+            local,
+            ended: false,
+            _decode: Task(task),
+        });
+    }
+
+    /// The next song changed, drop what was decoded for the old one
+    fn rechain(&mut self) {
+        let Some(chained) = self.chained.take() else {
+            return;
+        };
+        let unchained = match (&self.current, &self.output) {
+            (Some(current), Some(output)) => output.unchain(current.generation, chained.segment),
+            _ => false,
+        };
+        if unchained {
+            self.chain();
+        } else {
+            // Started since, carry on with it
+            self.chained = Some(chained);
+            self.promote();
+        }
+    }
+
+    /// Moves on to the chained song once the output has started playing it
+    fn promote(&mut self) {
+        let (Some(current), Some(output), Some(chained)) =
+            (&self.current, &self.output, &self.chained)
+        else {
+            return;
+        };
+        if output.segment(current.generation) != Some(chained.segment) {
+            return;
+        }
+        let generation = current.generation;
+        let chained = self.chained.take().expect("checked");
+        self.queue.next(self.state.shuffle);
+        let Some(item) = self.queue.current() else {
+            return;
+        };
+        // The queue changed in the moment it started, play what's next for real
+        if item.track_id != chained.track_id {
+            return self.start(0.0, true);
+        }
+        self.state.index = self.queue.index();
+        self.state.track_id = Some(item.track_id);
+        self.state.queued = self.queue.playing_queued();
+        self.state.play_id = self.state.play_id.wrapping_add(1);
+        self.state.source = Some(chained.kind);
+        self.started = Instant::now();
+        self.listened = Listened::default();
+        self.current = Some(Current {
+            play_id: self.state.play_id,
+            kind: chained.kind,
+            generation,
+            start: 0.0,
+            duration: chained.duration,
+            store: chained.store,
+            local: chained.local,
+            failed: false,
+            segment: chained.segment,
+            ended: chained.ended,
+            _decode: chained._decode,
+        });
+        self.queue_changed();
+        self.chain();
     }
 
     fn output(&mut self) -> Result<Arc<Output>, String> {
@@ -536,7 +701,7 @@ impl Engine {
 
     /// Album gain when a song next to it in play order is from its album, as
     /// when listening to an album, else its own. Linear
-    fn gain(&self, item: &QueueItem) -> f32 {
+    fn gain(&self, item: &QueueItem, prev: Option<&QueueItem>, next: Option<&QueueItem>) -> f32 {
         let Some(gain) = item.gain.filter(|_| self.state.leveling) else {
             return 1.0;
         };
@@ -547,9 +712,7 @@ impl Engine {
                     && o.album_id == item.album_id
             })
         };
-        let db = if same_album(self.queue.peek_next(self.state.shuffle))
-            || same_album(self.queue.peek_prev())
-        {
+        let db = if same_album(prev) || same_album(next) {
             gain.album
         } else {
             gain.track
@@ -567,17 +730,44 @@ impl Engine {
         }
     }
 
-    fn on_decoded(&mut self, generation: u64, decoded: Decoded) {
+    fn on_decoded(&mut self, (generation, segment): Slot, decoded: Decoded) {
         let Some(current) = self.current.as_mut().filter(|c| c.generation == generation) else {
             return;
         };
+        if current.segment != segment {
+            return self.on_chained_decoded(generation, segment, decoded);
+        }
         match decoded {
             Decoded::Duration(duration) => current.duration = Some(duration),
             Decoded::Downloading(store) => current.store = Some(store),
+            Decoded::Ended => {
+                current.ended = true;
+                self.chain();
+            }
             Decoded::Failed(err) => {
                 current.failed = true;
                 self.set_playing(false);
                 self.error(format!("couldn't play this song: {err}"));
+            }
+        }
+    }
+
+    fn on_chained_decoded(&mut self, generation: u64, segment: u64, decoded: Decoded) {
+        let Some(chained) = self.chained.as_mut().filter(|c| c.segment == segment) else {
+            return;
+        };
+        match decoded {
+            Decoded::Duration(duration) => chained.duration = Some(duration),
+            Decoded::Downloading(store) => chained.store = Some(store),
+            Decoded::Ended => chained.ended = true,
+            Decoded::Failed(err) => {
+                // The current song plays out, then the next starts on its own and says what's wrong
+                tracing::debug!("decoding the next song ahead failed: {err}");
+                self.chained = None;
+                if let Some(output) = &self.output {
+                    output.unchain(generation, segment);
+                    output.end(generation);
+                }
             }
         }
     }
@@ -597,6 +787,7 @@ impl Engine {
     }
 
     fn on_finished(&mut self) {
+        self.promote();
         let done = match (&self.current, &self.output) {
             (Some(current), Some(output)) => output.finished(current.generation),
             _ => false,
@@ -883,16 +1074,80 @@ async fn decode(
     input: Input,
     start: f64,
     output: Arc<Output>,
-    generation: u64,
-    tx: mpsc::UnboundedSender<(u64, Decoded)>,
+    slot: Slot,
+    tx: mpsc::UnboundedSender<(Slot, Decoded)>,
 ) {
     let what = match &input {
         Input::Stream { url, .. } => url.to_string(),
         Input::File(path) => path.display().to_string(),
     };
-    if let Err(err) = decode_inner(input, start, &output, generation, &tx).await {
+    if let Err(err) = decode_inner(input, start, &output, slot, &tx).await {
         tracing::warn!("decoding {what} failed: {err}");
-        tx.send((generation, Decoded::Failed(err))).ok();
+        tx.send((slot, Decoded::Failed(err))).ok();
+    }
+}
+
+/// Drops encoder delay and padding, so songs meet with no gap or click. The
+/// demuxer marks them on packets, except Opus pre-skip where it's only in the
+/// header. Decoders get packets without the marks, so it's done here
+struct Trim {
+    /// Pre-skip frames left, known at the first packet. Seeking lands past it
+    skip: Option<u64>,
+}
+
+impl Trim {
+    fn new(seeked: bool) -> Self {
+        Self {
+            skip: seeked.then_some(0),
+        }
+    }
+
+    /// False when nothing of the packet is left
+    fn apply(&mut self, audio: &mut AudioBuffer<f32>, packet: &Packet) -> bool {
+        let frames = audio.frames();
+        let skip = self
+            .skip
+            .get_or_insert_with(|| opus_pre_skip(packet.params()));
+        let skipped = (*skip).min(frames as u64);
+        *skip -= skipped;
+        // Either marks the same frames when both know of them
+        let start = packet.trim_start.get().max(skipped) as usize;
+        let end = packet.trim_end.get() as usize;
+        if start + end >= frames {
+            return false;
+        }
+        if start + end > 0 {
+            audio.trim(start, end);
+        }
+        true
+    }
+}
+
+/// Frames of decoder warm-up at the start of Opus, from its header
+fn opus_pre_skip(params: &AudioCodecParameters) -> u64 {
+    if params.codec != CODEC_ID_OPUS {
+        return 0;
+    }
+    // An Ogg style OpusHead: magic, version, channels, then pre-skip little endian
+    match params.extra_data.as_deref() {
+        Some(
+            [
+                b'O',
+                b'p',
+                b'u',
+                b's',
+                b'H',
+                b'e',
+                b'a',
+                b'd',
+                _,
+                _,
+                lo,
+                hi,
+                ..,
+            ],
+        ) => u64::from(u16::from_le_bytes([*lo, *hi])),
+        _ => 0,
     }
 }
 
@@ -900,15 +1155,15 @@ async fn decode_inner(
     input: Input,
     start: f64,
     output: &Output,
-    generation: u64,
-    tx: &mpsc::UnboundedSender<(u64, Decoded)>,
+    slot: Slot,
+    tx: &mpsc::UnboundedSender<(Slot, Decoded)>,
 ) -> Result<(), String> {
+    let generation = slot.0;
     let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
         Input::Stream { net, store, url } => {
             let store = open(&store, net, url, AHEAD).await?;
             store.set_ahead(AHEAD);
-            tx.send((generation, Decoded::Downloading(store.clone())))
-                .ok();
+            tx.send((slot, Decoded::Downloading(store.clone()))).ok();
             Box::new(store.reader())
         }
         Input::File(path) => {
@@ -925,7 +1180,7 @@ async fn decode_inner(
     // 0 when the file doesn't say
     if metadata.total_micros() > 0 {
         tx.send((
-            generation,
+            slot,
             Decoded::Duration(metadata.total_micros() as f64 / 1e6),
         ))
         .ok();
@@ -941,6 +1196,7 @@ async fn decode_inner(
         0
     };
 
+    let mut trim = Trim::new(start > 0.0);
     let mut decoder: Option<Decoder> = None;
     let mut resampler: Option<Resampler> = None;
     let mut frames: Vec<Frame> = Vec::new();
@@ -951,7 +1207,7 @@ async fn decode_inner(
                 Decoder::from_audio_codec_params(packet.params()).map_err(|e| e.to_string())?,
             ),
         };
-        let audio =
+        let mut audio =
             match decoder.decode_ref(PacketRef::new(0, Timestamp::ZERO, Dur::ZERO, &packet.data)) {
                 Ok(audio) => audio,
                 Err(err) => {
@@ -960,6 +1216,9 @@ async fn decode_inner(
                 }
             };
         if packet.start_micros() + packet.duration_micros() <= resume {
+            continue;
+        }
+        if !trim.apply(&mut audio, &packet) {
             continue;
         }
 
@@ -982,6 +1241,26 @@ async fn decode_inner(
             return Ok(());
         }
     }
-    output.end(generation);
+    // The engine chains the next song, or ends the output
+    tx.send((slot, Decoded::Ended)).ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_opus_pre_skip() {
+        let mut params = AudioCodecParameters::new();
+        // OpusHead, version 1, 2 channels, pre-skip 312
+        params.for_codec(CODEC_ID_OPUS).with_extra_data(
+            b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0"
+                .to_vec()
+                .into(),
+        );
+        assert_eq!(opus_pre_skip(&params), 312);
+        params.with_extra_data(b"short".to_vec().into());
+        assert_eq!(opus_pre_skip(&params), 0);
+    }
 }
