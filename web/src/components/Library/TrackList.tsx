@@ -1,5 +1,6 @@
 import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
+import { notifications } from '@mantine/notifications';
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
 import { TbCircleCheckFilled, TbDots, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
@@ -13,6 +14,8 @@ import { downloadSize, formatSize, isPinned, setPinned, useDownloads } from '../
 import { confirmRemoveDownload } from '../DownloadButton';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
+import { buzz, slide, useSwipe } from '../../utils/gestures';
+import { useIsMobile } from '../Layout';
 import * as classes from './Library.css';
 
 /** Rows rendered at first, and added each time the end comes near */
@@ -57,6 +60,7 @@ export const TrackList = ({
 	const { user } = useAuth({ allowAnon: true });
 	const playingId = usePlayingTrackId();
 	const { ids: downloaded } = useDownloads();
+	const mobile = useIsMobile();
 	const [limit, setLimit] = useState(BATCH);
 	const end = useRef<HTMLDivElement>(null);
 
@@ -76,53 +80,54 @@ export const TrackList = ({
 		const artists = library ? artistNames(library, track) : '';
 		const isPlaying = track.id === playingId;
 		return (
-			<div
-				key={`${track.id}-${i}`}
-				role='button'
-				className={classes.row}
-				data-dragging={dragging || undefined}
-				onClick={() => startSession({ songs: tracks, start: i })}
-			>
-				{handle}
-				{numbered ? (
-					<Text
-						c={isPlaying ? undefined : 'dimmed'}
-						w={24}
-						ta='right'
-						size='sm'
-						className={isPlaying ? classes.playing : undefined}
-					>
-						{track.trackNo ?? ''}
-					</Text>
-				) : (
-					<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
-				)}
-				<Box flex={1} miw={0}>
-					<Text truncate className={isPlaying ? classes.playing : undefined}>
-						{track.title}
-					</Text>
-					{!!artists && (
-						<Text size='sm' c='dimmed' truncate>
-							{numbered ? artists : [artists, album?.title].filter(Boolean).join(' · ')}
+			<SwipeRow key={`${track.id}-${i}`} track={track} enabled={mobile} menu={!!user}>
+				<div
+					role='button'
+					className={classes.row}
+					data-dragging={dragging || undefined}
+					onClick={() => startSession({ songs: tracks, start: i })}
+				>
+					{handle}
+					{numbered ? (
+						<Text
+							c={isPlaying ? undefined : 'dimmed'}
+							w={24}
+							ta='right'
+							size='sm'
+							className={isPlaying ? classes.playing : undefined}
+						>
+							{track.trackNo ?? ''}
 						</Text>
+					) : (
+						<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
 					)}
-				</Box>
-				{downloaded.has(track.id) && (
-					<TbCircleCheckFilled aria-label='Downloaded' color='var(--mantine-color-dimmed)' style={{ flexShrink: 0 }} />
-				)}
-				{detail ? (
-					<Text size='sm' c='dimmed'>
-						{detail(track, i)}
-					</Text>
-				) : (
-					track.durationMs != null && (
-						<Text size='sm' c='dimmed' visibleFrom='xs'>
-							{formatDuration(track.durationMs)}
+					<Box flex={1} miw={0}>
+						<Text truncate className={isPlaying ? classes.playing : undefined}>
+							{track.title}
 						</Text>
-					)
-				)}
-				{user && <TrackMenu track={track} index={i} actions={actions} />}
-			</div>
+						{!!artists && (
+							<Text size='sm' c='dimmed' truncate>
+								{numbered ? artists : [artists, album?.title].filter(Boolean).join(' · ')}
+							</Text>
+						)}
+					</Box>
+					{downloaded.has(track.id) && (
+						<TbCircleCheckFilled aria-label='Downloaded' color='var(--mantine-color-dimmed)' style={{ flexShrink: 0 }} />
+					)}
+					{detail ? (
+						<Text size='sm' c='dimmed'>
+							{detail(track, i)}
+						</Text>
+					) : (
+						track.durationMs != null && (
+							<Text size='sm' c='dimmed' visibleFrom='xs'>
+								{formatDuration(track.durationMs)}
+							</Text>
+						)
+					)}
+					{user && <TrackMenu track={track} index={i} actions={actions} />}
+				</div>
+			</SwipeRow>
 		);
 	};
 
@@ -177,6 +182,71 @@ export const TrackList = ({
 	);
 };
 
+/** Pulled past this, letting go adds the song */
+const QUEUE_AT = 80;
+
+/** Swiped right adds to the queue, held opens the menu. Touch only */
+const SwipeRow = ({
+	track,
+	enabled,
+	menu,
+	children,
+}: {
+	track: LibraryTrack;
+	enabled: boolean;
+	menu: boolean;
+	children: ReactNode;
+}) => {
+	const { addToQueue } = usePlayback();
+	const [revealed, setRevealed] = useState(false);
+	const armed = useRef(false);
+	const content = (el: HTMLElement) => el.lastElementChild as HTMLElement;
+
+	const swipe = useSwipe({
+		axes: ['x'],
+		disabled: !enabled,
+		onMove: ({ dx, el }) => {
+			setRevealed(true);
+			// Harder to pull the further it goes
+			const x = dx <= 0 ? 0 : dx < QUEUE_AT ? dx : QUEUE_AT + (dx - QUEUE_AT) / 3;
+			slide(content(el), `translateX(${x}px)`);
+			if (armed.current !== dx >= QUEUE_AT) {
+				armed.current = dx >= QUEUE_AT;
+				if (armed.current) buzz();
+				el.toggleAttribute('data-armed', armed.current);
+			}
+		},
+		onEnd: ({ el }) => {
+			slide(content(el), 'translateX(0)', true);
+			if (armed.current) {
+				addToQueue([{ id: track.id, title: track.title }]);
+				notifications.show({ message: `Added ${track.title} to queue`, autoClose: 2000 });
+			}
+			armed.current = false;
+			window.setTimeout(() => {
+				el.removeAttribute('data-armed');
+				setRevealed(false);
+			}, 200);
+		},
+		// The row's own menu, as if its button was tapped
+		onLongPress: menu
+			? (target) =>
+					target.closest(`.${classes.swipe}`)?.querySelector<HTMLElement>('[data-track-menu]')?.click()
+			: undefined,
+	});
+
+	return (
+		<div ref={swipe} className={classes.swipe}>
+			{revealed && (
+				<div className={classes.swipeReveal}>
+					<TbPlaylist size={22} />
+				</div>
+			)}
+			<div className={classes.swipeContent}>{children}</div>
+		</div>
+	);
+};
+
 type MenuProps = {
 	track: LibraryTrack;
 	index: number;
@@ -191,6 +261,7 @@ const TrackMenu = (props: MenuProps) => {
 		<ActionIcon
 			size='lg'
 			aria-label='More'
+			data-track-menu
 			onClick={(e) => {
 				e.stopPropagation();
 				setArmed(true);
@@ -238,7 +309,7 @@ const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 	return (
 		<Menu position='bottom-end' defaultOpened>
 			<Menu.Target>
-				<ActionIcon size='lg' aria-label='More' onClick={(e) => e.stopPropagation()}>
+				<ActionIcon size='lg' aria-label='More' data-track-menu onClick={(e) => e.stopPropagation()}>
 					<TbDots size={18} />
 				</ActionIcon>
 			</Menu.Target>

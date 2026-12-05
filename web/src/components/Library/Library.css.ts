@@ -22,6 +22,38 @@ export const row = style({
 	},
 });
 
+/** A row that can be swiped aside, showing what letting go does */
+export const swipe = style({
+	position: 'relative',
+	overflow: 'hidden',
+	borderRadius: 'var(--mantine-radius-md)',
+	// Sideways is ours, up and down still scroll
+	touchAction: 'pan-y',
+	WebkitTouchCallout: 'none',
+});
+
+export const swipeReveal = style({
+	position: 'absolute',
+	inset: 0,
+	display: 'flex',
+	alignItems: 'center',
+	paddingLeft: 'var(--mantine-spacing-lg)',
+	backgroundColor: 'var(--mantine-primary-color-light)',
+	color: 'var(--mantine-primary-color-light-color)',
+	transition: 'background-color 150ms, color 150ms',
+	selectors: {
+		[`${swipe}[data-armed] &`]: {
+			backgroundColor: 'var(--mantine-primary-color-filled)',
+			color: 'var(--mantine-color-white)',
+		},
+	},
+});
+
+export const swipeContent = style({
+	position: 'relative',
+	backgroundColor: 'var(--mantine-color-body)',
+});
+
 export const playing = style({
 	color: 'var(--mantine-primary-color-filled)',
 });

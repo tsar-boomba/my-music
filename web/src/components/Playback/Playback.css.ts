@@ -83,7 +83,18 @@ export const mini = style({
 	width: '100%',
 	padding: '8px 8px 8px 10px',
 	cursor: 'pointer',
+	// Swiped, never scrolled
+	touchAction: 'none',
 	':active': { backgroundColor: hover },
+});
+
+/** The part of the mini player that slides when skipping */
+export const miniInfo = style({
+	flex: 1,
+	minWidth: 0,
+	display: 'flex',
+	alignItems: 'center',
+	gap: 'var(--mantine-spacing-sm)',
 });
 
 export const miniProgress = style({
@@ -95,6 +106,9 @@ export const miniProgress = style({
 	transition: `width ${POSITION_MS}ms linear`,
 });
 
+/** Pulled down by hand to close */
+export const sheetContent = style({});
+
 export const sheetBody = style({
 	height: '100%',
 });
@@ -105,6 +119,7 @@ export const sheet = style({
 	justifyContent: 'space-between',
 	gap: 'var(--mantine-spacing-md)',
 	height: '100%',
+	touchAction: 'none',
 	padding: `calc(env(safe-area-inset-top) + 8px) var(--mantine-spacing-lg) calc(env(safe-area-inset-bottom) + var(--mantine-spacing-xl))`,
 });
 

@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate } from 'react-router';
 import { TbChevronLeft, TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
 import { ThemeButton, UploadsButton, isActive, navItems, openAddSongs } from './nav';
+import { slide, useSwipe } from '../../utils/gestures';
 import * as classes from './Layout.css';
 
 const TITLES: Record<string, string> = {
@@ -43,6 +44,33 @@ export const MobileLayout = ({
 			);
 	};
 
+	// The app's webview has no back swipe, so the page does it
+	const edge = useSwipe({
+		axes: ['x'],
+		edge: true,
+		disabled: title !== undefined,
+		onMove: ({ dx, el }) => {
+			slide(el, `translateX(${Math.max(dx, 0)}px)`);
+			el.style.boxShadow = 'var(--mantine-shadow-xl)';
+		},
+		onEnd: ({ dx, v, el }) => {
+			const done = () => {
+				slide(el, '');
+				el.style.boxShadow = '';
+			};
+			if (dx > 0 && v >= 0 && (dx > el.offsetWidth / 3 || v > 0.4)) {
+				slide(el, 'translateX(100%)', true);
+				window.setTimeout(() => {
+					back();
+					requestAnimationFrame(done);
+				}, 200);
+			} else {
+				slide(el, 'translateX(0)', true);
+				window.setTimeout(done, 200);
+			}
+		},
+	});
+
 	return (
 		<div className={classes.mobile}>
 			<header className={classes.topBar}>
@@ -60,7 +88,7 @@ export const MobileLayout = ({
 				<UploadsButton />
 				<ThemeButton />
 			</header>
-			<main className={classes.mobileMain}>{children}</main>
+			<main ref={edge} className={classes.mobileMain}>{children}</main>
 			<div className={classes.bottom}>
 				{playbackManager}
 				{!!items.length && (

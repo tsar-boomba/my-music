@@ -1,7 +1,7 @@
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
 import { ActionIcon, Badge, Box, Drawer, Group, Menu, Slider, Stack, Text } from '@mantine/core';
-import { PointerEvent, useState } from 'react';
+import { PointerEvent, useRef, useState } from 'react';
 import * as classes from './Playback.css';
 import {
 	TbArrowsShuffle,
@@ -26,6 +26,7 @@ import { player } from '../../player';
 import type { PlayerSnapshot, SourceKind } from '../../player/bindings';
 import { Rendition } from '../../types/Rendition';
 import { Queue } from './Queue';
+import { Swipe, buzz, slide, useSwipe } from '../../utils/gestures';
 
 const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
 /** Past this, back restarts the song instead of going back */
@@ -135,6 +136,7 @@ const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: b
 	const bar = (
 		<div
 			className={classes.scrubber}
+			data-no-swipe
 			data-dragging={drag != null || undefined}
 			data-disabled={!duration || undefined}
 			data-touch={stacked || undefined}
@@ -283,18 +285,57 @@ const PlayerBar = ({ track, album, artist, snapshot, rendition }: Shown) => {
 	);
 };
 
+/** Past either, a swipe does its thing */
+const FAR = 80;
+const FAST = 0.4;
+const flung = (d: number, v: number, far = FAR) => (d > 0 ? d > far || v > FAST : d < -far || v < -FAST);
+
+/** Left for next, right for previous, eased back with the new song on it */
+const skipSwipe = (moved: (s: Swipe) => HTMLElement | null) => ({
+	onMove: (s: Swipe) => {
+		const el = moved(s);
+		slide(el, `translateX(${s.dx}px)`);
+		if (el) el.style.opacity = String(1 - Math.min(Math.abs(s.dx) / 300, 0.6));
+	},
+	onEnd: (s: Swipe) => {
+		const el = moved(s);
+		slide(el, 'translateX(0)', true);
+		if (el) el.style.opacity = '';
+		// Flung back the other way calls it off
+		if (!flung(s.dx, s.v) || s.v * s.dx < 0) return;
+		buzz();
+		player.send({ type: s.dx < 0 ? 'next' : 'prev' });
+	},
+});
+
 const MiniPlayer = (props: Shown) => {
 	const { track, album, artist, snapshot } = props;
 	const [open, setOpen] = useState(false);
 	const played = snapshot.duration ? (snapshot.position / snapshot.duration) * 100 : 0;
+	const skip = skipSwipe((s) => s.el.querySelector<HTMLElement>(`.${classes.miniInfo}`));
+	// Up opens the sheet, sideways skips
+	const swipe = useSwipe({
+		axes: ['x', 'y'],
+		onMove: (s) => {
+			if (s.axis === 'x') return skip.onMove(s);
+			slide(s.el, `translateY(${Math.max(Math.min(s.dy, 0), -90) / 3}px)`);
+		},
+		onEnd: (s) => {
+			if (s.axis === 'x') return skip.onEnd(s);
+			slide(s.el, 'translateY(0)', true);
+			if (s.dy < 0 && flung(s.dy, s.v, 40)) setOpen(true);
+		},
+	});
 	return (
 		<>
-			<div className={classes.mini} role='button' onClick={() => setOpen(true)}>
+			<div ref={swipe} className={classes.mini} role='button' onClick={() => setOpen(true)}>
 				<div className={classes.miniProgress} style={{ width: `${played}%` }} />
-				<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
-				<Box flex={1} miw={0}>
-					<Titles track={track} artist={artist} />
-				</Box>
+				<div className={classes.miniInfo}>
+					<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
+					<Box flex={1} miw={0}>
+						<Titles track={track} artist={artist} />
+					</Box>
+				</div>
 				<PlayPause snapshot={snapshot} size={38} />
 				<ActionIcon
 					size='lg'
@@ -315,7 +356,7 @@ const MiniPlayer = (props: Shown) => {
 				withCloseButton={false}
 				trapFocus={false}
 				padding={0}
-				classNames={{ body: classes.sheetBody }}
+				classNames={{ content: classes.sheetContent, body: classes.sheetBody }}
 			>
 				<NowPlaying {...props} close={() => setOpen(false)} />
 			</Drawer>
@@ -323,29 +364,68 @@ const MiniPlayer = (props: Shown) => {
 	);
 };
 
-const NowPlaying = ({ track, album, artist, snapshot, rendition, close }: Shown & { close: () => void }) => (
-	<div className={classes.sheet}>
-		<Group justify='space-between'>
-			<ActionIcon size='xl' aria-label='Close' onClick={close}>
-				<TbChevronDown size={28} />
-			</ActionIcon>
-			<Group gap='xs'>
-				{rendition && <SourceMenu track={track} rendition={rendition} below />}
-				<QueueButton size={24} />
-			</Group>
-		</Group>
-		<div className={classes.sheetCover}>
+/** Pulled down it follows the finger, let go far or fast enough it closes */
+const useSheetSwipe = (close: () => void) => {
+	// Mantine's own transition, put back once let go
+	const saved = useRef('');
+	const sheet = (s: Swipe) => s.el.closest<HTMLElement>(`.${classes.sheetContent}`);
+	return useSwipe({
+		axes: ['y'],
+		onMove: (s) => {
+			const el = sheet(s);
+			if (!el) return;
+			if (el.style.transition !== 'none') saved.current = el.style.transition;
+			slide(el, `translateY(${Math.max(s.dy, 0)}px)`);
+		},
+		onEnd: (s) => {
+			const el = sheet(s);
+			if (!el) return;
+			if (s.dy > 0 && s.v >= 0 && flung(s.dy, s.v, el.offsetHeight / 4)) {
+				// Mantine slides it the rest of the way from here
+				el.style.transition = saved.current;
+				close();
+				return;
+			}
+			slide(el, 'translateY(0)', true);
+			window.setTimeout(() => (el.style.transition = saved.current), 200);
+		},
+	});
+};
+
+/** The big cover skips like the mini player */
+const SheetCover = ({ track, album }: { track: LibraryTrack; album: LibraryAlbum | undefined }) => {
+	const swipe = useSwipe({ axes: ['x'], ...skipSwipe((s) => s.el.firstElementChild as HTMLElement | null) });
+	return (
+		<div ref={swipe} className={classes.sheetCover}>
 			<AlbumCover track={track} album={album} w='min(100cqw, 100cqh)' size={700} radius='lg' />
 		</div>
-		<Stack gap='lg'>
-			<Group justify='space-between' wrap='nowrap' gap='xs'>
-				<Titles track={track} artist={artist} size='xl' />
-				<ActionIcon size='lg' aria-label='Details' onClick={() => openSongDetailModal({ track, album })}>
-					<TbInfoCircle size={22} />
+	);
+};
+
+const NowPlaying = ({ track, album, artist, snapshot, rendition, close }: Shown & { close: () => void }) => {
+	const swipe = useSheetSwipe(close);
+	return (
+		<div ref={swipe} className={classes.sheet}>
+			<Group justify='space-between'>
+				<ActionIcon size='xl' aria-label='Close' onClick={close}>
+					<TbChevronDown size={28} />
 				</ActionIcon>
+				<Group gap='xs'>
+					{rendition && <SourceMenu track={track} rendition={rendition} below />}
+					<QueueButton size={24} />
+				</Group>
 			</Group>
-			<Scrubber snapshot={snapshot} stacked />
-			<Controls snapshot={snapshot} big />
-		</Stack>
-	</div>
-);
+			<SheetCover track={track} album={album} />
+			<Stack gap='lg'>
+				<Group justify='space-between' wrap='nowrap' gap='xs'>
+					<Titles track={track} artist={artist} size='xl' />
+					<ActionIcon size='lg' aria-label='Details' onClick={() => openSongDetailModal({ track, album })}>
+						<TbInfoCircle size={22} />
+					</ActionIcon>
+				</Group>
+				<Scrubber snapshot={snapshot} stacked />
+				<Controls snapshot={snapshot} big />
+			</Stack>
+		</div>
+	);
+};

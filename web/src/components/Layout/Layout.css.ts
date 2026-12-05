@@ -68,6 +68,8 @@ export const mobile = style({
 	display: 'flex',
 	flexDirection: 'column',
 	minHeight: '100dvh',
+	// The page slides aside when swiped back
+	overflowX: 'clip',
 });
 
 export const topBar = style({
