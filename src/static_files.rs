@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum_extra::extract::cookie::Cookie;
 use http::{
     HeaderValue, Response, StatusCode,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, SET_COOKIE},
+    header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, SET_COOKIE},
 };
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
@@ -86,11 +86,28 @@ pub async fn handle_static(
         .secure(false)
         .build();
 
+    // Vite's bundles have a hash in the name so never change, the rest is checked each time
+    let hashed = path.starts_with("/assets/") && Path::new(path).extension().is_some();
+    let cache_control = if hashed {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
     let mut response = Response::builder()
         .header(CONTENT_TYPE, mime.essence_str())
-        .header(SET_COOKIE, cookie.encoded().to_string())
+        .header(CACHE_CONTROL, cache_control)
         .body(StreamBody::new(stream).boxed())
         .expect("values provided to the builder should be valid");
+
+    // Pages set it, bundles anyone may cache shouldn't carry it
+    if !hashed {
+        response.headers_mut().insert(
+            SET_COOKIE,
+            HeaderValue::from_str(&cookie.encoded().to_string())
+                .expect("cookie should be a valid header"),
+        );
+    }
 
     if is_gzip {
         response

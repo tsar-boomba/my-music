@@ -1,40 +1,58 @@
-import React from 'react';
+import React, { ComponentType, Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.tsx';
 import { BrowserRouter, Route, Routes } from 'react-router';
 import { Home } from './pages/Home.tsx';
 import { preload } from 'swr';
-import { apiFetcher } from './api/index.ts';
-import { Settings } from './pages/Settings.tsx';
-import { Stats } from './pages/Stats.tsx';
-import { Login } from './pages/Login.tsx';
+import { apiFetcher, apiUrl } from './api/index.ts';
 import { Albums } from './pages/Albums.tsx';
 import { Album } from './pages/Album.tsx';
 import { Artist } from './pages/Artist.tsx';
 import { Artists } from './pages/Artists.tsx';
 import { TagPage } from './pages/TagPage.tsx';
 import { Playlist } from './pages/Playlist.tsx';
+import { authFetcher } from './utils/useAuth.ts';
+import { OFFLINE } from './inApp.ts';
+import { libraryFetcher, loadCachedLibrary } from './utils/libraryCache.ts';
 
-preload('/check-auth', apiFetcher);
-preload('/library', apiFetcher);
+// Same keys and fetchers as useAuth and useLibrary, so these requests are reused.
+// Their hooks handle failures
+preload(apiUrl('/check-auth'), authFetcher).catch(() => {});
+preload('/library', OFFLINE ? apiFetcher : libraryFetcher).catch(() => {});
 
-ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
-	<React.StrictMode>
-		<BrowserRouter>
-			<Routes>
-				<Route path='/' element={<App />}>
-					<Route index element={<Home />} />
-					<Route path='albums' element={<Albums />} />
-					<Route path='albums/:id' element={<Album />} />
-					<Route path='artists' element={<Artists />} />
-					<Route path='artists/:id' element={<Artist />} />
-					<Route path='tags/:id' element={<TagPage />} />
-					<Route path='playlists/:id' element={<Playlist />} />
-					<Route path='stats' element={<Stats />} />
-					<Route path='settings' element={<Settings />} />
-					<Route path='login' element={<Login />} />
-				</Route>
-			</Routes>
-		</BrowserRouter>
-	</React.StrictMode>,
+// Pages most visits don't open load when first opened
+const page = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => {
+	const Page = lazy(() => load().then((m): { default: ComponentType } => ({ default: m[name] })));
+	return (
+		<Suspense>
+			<Page />
+		</Suspense>
+	);
+};
+const settings = page(() => import('./pages/Settings.tsx'), 'Settings');
+const stats = page(() => import('./pages/Stats.tsx'), 'Stats');
+const login = page(() => import('./pages/Login.tsx'), 'Login');
+
+// The saved library first, so the first render can show it
+loadCachedLibrary().then(() =>
+	ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
+		<React.StrictMode>
+			<BrowserRouter>
+				<Routes>
+					<Route path='/' element={<App />}>
+						<Route index element={<Home />} />
+						<Route path='albums' element={<Albums />} />
+						<Route path='albums/:id' element={<Album />} />
+						<Route path='artists' element={<Artists />} />
+						<Route path='artists/:id' element={<Artist />} />
+						<Route path='tags/:id' element={<TagPage />} />
+						<Route path='playlists/:id' element={<Playlist />} />
+						<Route path='stats' element={stats} />
+						<Route path='settings' element={settings} />
+						<Route path='login' element={login} />
+					</Route>
+				</Routes>
+			</BrowserRouter>
+		</React.StrictMode>,
+	),
 );

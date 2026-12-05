@@ -7,6 +7,8 @@ import { LibraryAlbum } from '../types/LibraryAlbum';
 import { Artist } from '../types/Artist';
 import { Tag } from '../types/Tag';
 import { Rendition } from '../types/Rendition';
+import { OFFLINE } from '../inApp';
+import { cachedLibrary, libraryFetcher } from './libraryCache';
 
 export type LibraryMaps = {
 	tracksArray: LibraryTrack[];
@@ -25,7 +27,10 @@ export const useLibrary = (): {
 	error: unknown;
 	mutate: KeyedMutator<Library>;
 } => {
-	const { data, error, mutate } = useSWR<Library>('/library', apiFetcher);
+	// The saved copy shows right away, then the fresh one replaces it
+	const { data, error, mutate } = useSWR<Library>('/library', OFFLINE ? apiFetcher : libraryFetcher, {
+		fallbackData: cachedLibrary,
+	});
 
 	const library = useMemo(
 		() =>
@@ -40,7 +45,8 @@ export const useLibrary = (): {
 		[data],
 	);
 
-	return { library, error, mutate };
+	// A saved copy is still worth showing when the server can't be reached
+	return { library, error: library ? undefined : error, mutate };
 };
 
 // Same choice the server makes for /tracks/{id}/stream

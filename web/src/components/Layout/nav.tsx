@@ -1,12 +1,11 @@
 import { ActionIcon, Indicator, RingProgress, Tooltip, useMantineColorScheme } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
 import { openModal } from '@mantine/modals';
-import { ReactNode } from 'react';
+import { ReactNode, Suspense, lazy } from 'react';
 import useSWR from 'swr';
 import { apiFetcher } from '../../api';
 import { JobsStatus } from '../../types/JobsStatus';
 import { TbChartBar, TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSettings, TbSun } from 'react-icons/tb';
-import { AddSongModal } from '../AddSongModal';
 import { commitPercent, sessionProgress, useUploads } from '../AddSongModal/uploadMusic';
 import { useAuth } from '../../utils/useAuth';
 import { User } from '../../types/User';
@@ -61,9 +60,20 @@ export const isActive = (item: NavItem, pathname: string) =>
 		? !NAV.some((other) => other.path !== '/' && pathname.startsWith(other.path))
 		: pathname.startsWith(item.path);
 
+// Loaded when first opened
+const AddSongModal = lazy(() => import('../AddSongModal').then((m) => ({ default: m.AddSongModal })));
+
 /** With `resumeId`, straight to that upload */
 export const openAddSongs = (resumeId?: number) =>
-	openModal({ title: 'Add Songs', size: 'xl', children: <AddSongModal resumeId={resumeId} /> });
+	openModal({
+		title: 'Add Songs',
+		size: 'xl',
+		children: (
+			<Suspense>
+				<AddSongModal resumeId={resumeId} />
+			</Suspense>
+		),
+	});
 
 export const ThemeButton = () => {
 	const { colorScheme, toggleColorScheme } = useMantineColorScheme({

@@ -5,12 +5,30 @@ import { useNavigate } from 'react-router';
 import { OFFLINE } from '../inApp';
 import { offlineFetch } from '../api/offline';
 
-const fetcher = (url: string): Promise<User | undefined> =>
+// Last signed in user, so pages don't wait on the check to show
+const USER_KEY = 'auth-user';
+const savedUser = (): User | undefined => {
+	if (OFFLINE) return undefined;
+	try {
+		return JSON.parse(localStorage.getItem(USER_KEY) ?? 'null') ?? undefined;
+	} catch {
+		return undefined;
+	}
+};
+const cachedUser = savedUser();
+
+export const authFetcher = (url: string): Promise<User | undefined> =>
 	OFFLINE ? offlineFetch<User>('/check-auth') : fetch(url, { credentials: 'include' }).then(
 		(res) => {
-			if (res.status === 401) throw new Error('unauthorized');
-			else if (res.ok) return res.json();
-			else return Promise.resolve(undefined);
+			if (res.status === 401) {
+				localStorage.removeItem(USER_KEY);
+				throw new Error('unauthorized');
+			} else if (res.ok) {
+				return res.json().then((user: User) => {
+					localStorage.setItem(USER_KEY, JSON.stringify(user));
+					return user;
+				});
+			} else return Promise.resolve(undefined);
 		},
 		(e) => {
 			console.error(e);
@@ -22,7 +40,9 @@ export const useAuth = ({ admin, allowAnon }: { admin?: boolean; allowAnon?: boo
 	user?: User;
 } => {
 	const navigate = useNavigate();
-	const { data: user, error } = useSWR(apiUrl('/check-auth'), fetcher);
+	const { data: user, error } = useSWR(apiUrl('/check-auth'), authFetcher, {
+		fallbackData: cachedUser,
+	});
 
 	if (error && !allowAnon) {
 		navigate('/login');
@@ -32,5 +52,6 @@ export const useAuth = ({ admin, allowAnon }: { admin?: boolean; allowAnon?: boo
 		if (!user.admin) navigate('/');
 	}
 
-	return { user };
+	// The saved user is stale once the server says no
+	return { user: error ? undefined : user };
 };
