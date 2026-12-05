@@ -3765,6 +3765,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "zip",
+ "zstd",
 ]
 
 [[package]]
