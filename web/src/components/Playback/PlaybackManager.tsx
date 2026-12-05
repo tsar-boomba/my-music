@@ -117,6 +117,8 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	const [preferOriginal] = usePreferOriginal();
 	const snapshot = usePlayerSnapshot();
 	const restored = useRef(false);
+	/** A song was picked, the saved session mustn't replace it */
+	const started = useRef(false);
 
 	ref.current.startSession = (session) => {
 		if (!library) return;
@@ -124,6 +126,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		setSongs(kept);
 		// A new session replaces the saved one
 		restored.current = true;
+		started.current = true;
 		player.send({
 			type: 'load',
 			queue: kept.map((song) => queueItem(library, song)),
@@ -145,6 +148,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		if (restored.current || !library) return;
 		restored.current = true;
 		player.ready.then(async () => {
+			if (started.current) return;
 			// The app's player kept going while the page reloaded, maybe a page
 			// with its own saved songs (offline or online), so show what it has
 			const now = player.getSnapshot();
@@ -152,7 +156,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 				if (IN_APP) {
 					const { commands } = await import('../../player/bindings');
 					const queue = await commands.playerQueue();
-					if (queue.length) setSongs(queue.map((q) => ({ id: q.trackId, title: q.title })));
+					if (queue.length && !started.current) setSongs(queue.map((q) => ({ id: q.trackId, title: q.title })));
 				}
 				return;
 			}

@@ -71,7 +71,8 @@ const PlayPause = ({ snapshot, size }: { snapshot: PlayerSnapshot; size: number 
 		aria-label={snapshot.status === 'playing' ? 'Pause' : 'Play'}
 		onClick={(e) => {
 			e.stopPropagation();
-			player.send({ type: 'toggle' });
+			// What it shows, not a toggle, in case the player moved on since
+			player.send({ type: snapshot.status === 'playing' ? 'pause' : 'play' });
 		}}
 	>
 		{snapshot.status === 'playing' ? (

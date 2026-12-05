@@ -20,22 +20,42 @@ export class TauriBackend implements PlayerBackend {
 	ready: Promise<void>;
 
 	constructor() {
+		// Events are newer than what was asked for before they came
+		let updated = false;
+		let queueUpdated = false;
 		const set = (snapshot: PlayerSnapshot) => {
 			this.snapshot = snapshot;
 			this.listeners.forEach((listener) => listener());
 		};
-		events.playerUpdate.listen((e) => set(e.payload));
-		events.playerNotice.listen((e) => {
-			if (e.payload.type === 'error') console.warn('player:', e.payload.message);
-			this.eventListeners.forEach((listener) => listener(e.payload));
-		});
-		this.ready = commands.playerSnapshot().then(set, console.error);
 		const setQueue = (queue: QueueView) => {
 			this.queue = queue;
 			this.listeners.forEach((listener) => listener());
 		};
-		events.queueUpdate.listen((e) => setQueue(e.payload));
-		commands.playerQueueView().then(setQueue, console.error);
+		// Listening first, so no change falls between asking and listening
+		const listening = Promise.all([
+			events.playerUpdate.listen((e) => {
+				updated = true;
+				set(e.payload);
+			}),
+			events.queueUpdate.listen((e) => {
+				queueUpdated = true;
+				setQueue(e.payload);
+			}),
+			events.playerNotice.listen((e) => {
+				if (e.payload.type === 'error') console.warn('player:', e.payload.message);
+				this.eventListeners.forEach((listener) => listener(e.payload));
+			}),
+		]).catch(console.error);
+		this.ready = listening
+			.then(() => commands.playerSnapshot())
+			.then((snapshot) => {
+				if (!updated) set(snapshot);
+			}, console.error);
+		listening
+			.then(() => commands.playerQueueView())
+			.then((queue) => {
+				if (!queueUpdated) setQueue(queue);
+			}, console.error);
 	}
 
 	send(command: PlayerCommand) {

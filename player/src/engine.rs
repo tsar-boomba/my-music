@@ -892,11 +892,14 @@ async fn decode_inner(
         .await
         .map_err(|e| e.to_string())?;
     let metadata = demuxer.metadata().await.map_err(|e| e.to_string())?;
-    tx.send((
-        generation,
-        Decoded::Duration(metadata.total_micros() as f64 / 1e6),
-    ))
-    .ok();
+    // 0 when the file doesn't say
+    if metadata.total_micros() > 0 {
+        tx.send((
+            generation,
+            Decoded::Duration(metadata.total_micros() as f64 / 1e6),
+        ))
+        .ok();
+    }
 
     // Packets that end before this only prime the decoder
     let resume = if start > 0.0 {

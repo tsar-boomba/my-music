@@ -354,6 +354,8 @@ impl sio::Read for Reader {
             return Ok(0);
         }
         let store = self.store.clone();
+        // An error from before this read may be long stale, try once more first
+        let mut waited = false;
         loop {
             let arrived = store.arrived.notified();
             {
@@ -376,7 +378,9 @@ impl sio::Read for Reader {
                     store.taken.notify_one();
                     return Ok(n);
                 }
-                if let Some(err) = state.error.take() {
+                if let Some(err) = state.error.take()
+                    && waited
+                {
                     // The next read tries again
                     return Err(sio::Error::other(err));
                 }
@@ -384,6 +388,7 @@ impl sio::Read for Reader {
             }
             store.taken.notify_one();
             arrived.await;
+            waited = true;
         }
     }
 }
@@ -413,5 +418,87 @@ impl MediaSource for Reader {
 
     async fn byte_len(&self) -> Option<u64> {
         Some(self.store.len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sio::Read as _;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    const BODY: &[u8] = b"the whole song, byte by byte";
+
+    /// Answers range requests for `BODY`, or a url nothing answers when `up` is false
+    async fn server(up: bool) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/song", listener.local_addr().unwrap())).unwrap();
+        if !up {
+            return url;
+        }
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let from: usize = request
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|r| r.trim_end_matches('-').parse().ok())
+                        .unwrap_or(0);
+                    let part = &BODY[from..];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{}\r\nconnection: close\r\n\r\n",
+                        part.len(),
+                        BODY.len() - 1,
+                        BODY.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.ok();
+                    socket.write_all(part).await.ok();
+                });
+            }
+        });
+        url
+    }
+
+    /// Nothing downloaded, and a download that failed a while ago
+    fn failed_earlier(url: Url) -> Arc<Store> {
+        Arc::new(Store {
+            client: Client::new(),
+            origin: url.clone(),
+            url,
+            len: BODY.len() as u64,
+            ahead: AtomicU64::new(AHEAD),
+            state: Mutex::new(State {
+                error: Some("the network was down".into()),
+                ..Default::default()
+            }),
+            arrived: Arc::default(),
+            taken: Arc::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_old_error_downloads_again() {
+        let store = failed_earlier(server(true).await);
+        let mut reader = store.reader();
+        let mut got = Vec::new();
+        let mut buf = [0; 64];
+        while got.len() < BODY.len() {
+            let n = reader.read(&mut buf).await.expect("downloads again");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, BODY);
+    }
+
+    #[tokio::test]
+    async fn failing_again_is_an_error() {
+        let store = failed_earlier(server(false).await);
+        let mut buf = [0; 64];
+        assert!(store.reader().read(&mut buf).await.is_err());
     }
 }

@@ -225,7 +225,9 @@ impl Output {
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::Relaxed);
         if !paused {
+            // From before this play, not a reason to stop it
             self.shared.stalled.store(false, Ordering::Relaxed);
+            self.shared.lost.store(false, Ordering::Relaxed);
         }
         self.control
             .send(if paused {
