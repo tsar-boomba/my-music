@@ -61,6 +61,14 @@ export type DownloadStatus = {
 /**  What's downloaded and how syncing is going, whenever it changes */
 export type DownloadsUpdate = DownloadStatus;
 
+/**  dB to bring a song to the same loudness as others, already kept from clipping */
+export type Gain = {
+	/**  The song on its own */
+	track: number,
+	/**  Its album as a whole, so quiet songs on it stay quiet */
+	album: number,
+};
+
 export type LoopMode = "queue" | "song";
 
 /**  What the page asks first. Builds before it have no such command, api 0 */
@@ -81,6 +89,8 @@ position: number; autoplay: boolean } | { type: "play" } | { type: "pause" } | {
 { type: "setSource"; kind: SourceKind } | 
 /**  For songs that start after this */
 { type: "setPreferOriginal"; prefer: boolean } | 
+/**  For songs that start after this */
+{ type: "setLeveling"; on: boolean } | 
 /**  To the back of the user's queue */
 { type: "enqueue"; items: QueueItem[] } | 
 /**
@@ -120,6 +130,8 @@ export type PlayerSnapshot = {
 	loopMode: LoopMode,
 	shuffle: boolean,
 	preferOriginal: boolean,
+	/**  Songs play at about the same loudness */
+	leveling: boolean,
 	/**  Which file is playing */
 	source: SourceKind | null,
 	/**  Changes every time a song starts, even the same one again */
@@ -141,6 +153,10 @@ export type QueueItem = {
 	album: string,
 	artwork?: string | null,
 	sources: Sources,
+	/**  Songs next to each other from the same album are leveled as one */
+	albumId?: number | null,
+	/**  Once the song's loudness is measured */
+	gain?: Gain | null,
 };
 
 /**  What plays next, whenever it changes */

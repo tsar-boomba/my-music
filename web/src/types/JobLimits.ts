@@ -3,4 +3,4 @@
 /**
  * How many of each background job run at once
  */
-export type JobLimits = { probe: number, transcode: number, leanCopy: number, writeTags: number, coverVariants: number, trackCover: number, migrateCopy: number, deleteBlob: number, };
+export type JobLimits = { probe: number, transcode: number, leanCopy: number, writeTags: number, coverVariants: number, trackCover: number, migrateCopy: number, deleteBlob: number, loudness: number, };

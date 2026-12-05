@@ -44,6 +44,8 @@ pub struct JobLimits {
     pub migrate_copy: usize,
     #[ts(type = "number")]
     pub delete_blob: usize,
+    #[ts(type = "number")]
+    pub loudness: usize,
 }
 
 impl Default for JobLimits {
@@ -58,6 +60,7 @@ impl Default for JobLimits {
             track_cover: 4,
             migrate_copy: 2,
             delete_blob: 8,
+            loudness: 4,
         }
     }
 }
@@ -74,11 +77,12 @@ impl JobLimits {
             "track_cover" => self.track_cover,
             "migrate_copy" => self.migrate_copy,
             "delete_blob" => self.delete_blob,
+            "loudness" => self.loudness,
             _ => 1,
         }
     }
 
-    fn all(&self) -> [usize; 8] {
+    fn all(&self) -> [usize; 9] {
         [
             self.probe,
             self.transcode,
@@ -88,6 +92,7 @@ impl JobLimits {
             self.track_cover,
             self.migrate_copy,
             self.delete_blob,
+            self.loudness,
         ]
     }
 }

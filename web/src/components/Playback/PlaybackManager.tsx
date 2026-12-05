@@ -6,7 +6,8 @@ import { player, usePlayerSnapshot } from '../../player';
 import type { QueueItem } from '../../player/bindings';
 import { assetUrl, streamUrl } from '../../api';
 import { recordPlay } from '../../utils/playlists';
-import { usePreferOriginal } from '../../utils/usePreferOriginal';
+import { useLeveling, usePreferOriginal } from '../../utils/usePreferOriginal';
+import { trackGain } from '../../utils/loudness';
 import { IN_APP } from '../../inApp';
 
 // Kept small since the whole session lives in localStorage
@@ -106,6 +107,8 @@ const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
 			original: has('original') ? streamUrl(track.id, 'original') : undefined,
 			opus: has('opus') ? streamUrl(track.id, 'opus') : undefined,
 		},
+		albumId: track.albumId ?? undefined,
+		gain: trackGain(library, track),
 	};
 };
 
@@ -176,6 +179,8 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	}, [library]);
 
 	useEffect(() => player.send({ type: 'setPreferOriginal', prefer: preferOriginal }), [preferOriginal]);
+	const [leveling] = useLeveling();
+	useEffect(() => player.send({ type: 'setLeveling', on: leveling }), [leveling]);
 	useEffect(() => {
 		if (snapshot.index != null) setIndex(snapshot.index);
 	}, [snapshot.index]);

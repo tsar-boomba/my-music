@@ -15,6 +15,10 @@ pub struct Track {
     pub duration_ms: Option<i64>,
     /// Own art when it differs from the album's
     pub cover_asset_id: Option<i64>,
+    /// Integrated loudness, LUFS
+    pub loudness_lufs: Option<f64>,
+    /// True peak, dBFS
+    pub peak_dbfs: Option<f64>,
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
     pub created_at: jiff::civil::DateTime,

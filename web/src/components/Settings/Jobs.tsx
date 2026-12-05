@@ -15,6 +15,7 @@ export const KINDS: Record<string, string> = {
 	track_cover: 'Finding the song cover',
 	migrate_copy: 'Copying to storage',
 	delete_blob: 'Deleting a file',
+	loudness: 'Measuring loudness',
 };
 
 const kindLabel = (kind: string) => KINDS[kind] ?? kind;

@@ -78,6 +78,20 @@ export class Queue {
 		return true;
 	}
 
+	/** What `next` would play */
+	peekNext(shuffle: boolean): QueueItem | null {
+		if (this.user.length) return this.user[0].item;
+		const index = this.order[this.position + 1] ?? this.original(shuffle)[0];
+		return index != null ? (this.items[index] ?? null) : null;
+	}
+
+	/** What `prev` would play */
+	peekPrev(): QueueItem | null {
+		if (!this.order.length) return null;
+		const position = this.playing ? this.position : (this.position + this.order.length - 1) % this.order.length;
+		return this.items[this.order[position]] ?? null;
+	}
+
 	/** Back to the plain or shuffled order, from the song playing */
 	setShuffle(shuffle: boolean) {
 		const index = this.index();

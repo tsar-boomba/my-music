@@ -17,6 +17,7 @@ const LIMITS: [keyof JobLimits, string][] = [
 	['coverVariants', 'cover_variants'],
 	['migrateCopy', 'migrate_copy'],
 	['deleteBlob', 'delete_blob'],
+	['loudness', 'loudness'],
 ];
 
 export const Server = () => {

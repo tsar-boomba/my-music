@@ -53,6 +53,8 @@ struct Shared {
     paused: AtomicBool,
     /// f32 bits
     volume: AtomicU32,
+    /// Leveling for the song playing, f32 bits, can be over 1
+    gain: AtomicU32,
     /// Since the last flush
     played: AtomicU64,
     /// Times the device asked for audio, to tell it's still running
@@ -70,7 +72,8 @@ impl Shared {
             out.fill(T::EQUILIBRIUM);
             return;
         }
-        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed))
+            * f32::from_bits(self.gain.load(Ordering::Relaxed));
         let mut played = 0;
         let mut finished = false;
         {
@@ -244,6 +247,13 @@ impl Output {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    /// Set with a flush, so it starts with the song's first frame
+    pub fn set_gain(&self, gain: f32) {
+        self.shared
+            .gain
+            .store(gain.clamp(0.0, 8.0).to_bits(), Ordering::Relaxed);
+    }
+
     /// Seconds heard since the last flush
     pub fn played(&self) -> f64 {
         self.shared.played.load(Ordering::Relaxed) as f64 / f64::from(self.rate)
@@ -314,6 +324,7 @@ impl Device {
             finished: Notify::new(),
             paused: AtomicBool::new(true),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            gain: AtomicU32::new(1.0f32.to_bits()),
             played: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
             lost: AtomicBool::new(false),

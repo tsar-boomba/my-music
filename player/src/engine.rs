@@ -305,6 +305,7 @@ impl Engine {
                 self.queue.set_shuffle(shuffle);
                 self.queue_changed();
             }
+            PlayerCommand::SetLeveling { on } => self.state.leveling = on,
             PlayerCommand::SetPreferOriginal { prefer } => {
                 self.state.prefer_original = prefer;
                 self.preloaded_for = None;
@@ -456,6 +457,7 @@ impl Engine {
             return;
         };
         let local = self.local_file(item.track_id, kind);
+        let gain = self.gain(item);
         let url = match self.base.join(url) {
             Ok(url) => url,
             Err(err) => return self.error(format!("bad stream url {url}: {err}")),
@@ -465,6 +467,7 @@ impl Engine {
             Err(err) => return self.error(err),
         };
         let generation = output.flush();
+        output.set_gain(gain);
         output.set_paused(!play);
         let is_local = local.is_some();
         let input = match local {
@@ -529,6 +532,29 @@ impl Engine {
         self.output = Some(output.clone());
         self.apply_volume();
         Ok(output)
+    }
+
+    /// Album gain when a song next to it in play order is from its album, as
+    /// when listening to an album, else its own. Linear
+    fn gain(&self, item: &QueueItem) -> f32 {
+        let Some(gain) = item.gain.filter(|_| self.state.leveling) else {
+            return 1.0;
+        };
+        let same_album = |other: Option<&QueueItem>| {
+            other.is_some_and(|o| {
+                o.track_id != item.track_id
+                    && item.album_id.is_some()
+                    && o.album_id == item.album_id
+            })
+        };
+        let db = if same_album(self.queue.peek_next(self.state.shuffle))
+            || same_album(self.queue.peek_prev())
+        {
+            gain.album
+        } else {
+            gain.track
+        };
+        10f32.powf(db / 20.0)
     }
 
     fn apply_volume(&self) {

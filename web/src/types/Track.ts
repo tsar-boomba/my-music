@@ -4,4 +4,12 @@ export type Track = { id: number, title: string, albumId: number | null, discNo:
 /**
  * Own art when it differs from the album's
  */
-coverAssetId: number | null, createdAt: string, updatedAt: string, };
+coverAssetId: number | null, 
+/**
+ * Integrated loudness, LUFS
+ */
+loudnessLufs: number | null, 
+/**
+ * True peak, dBFS
+ */
+peakDbfs: number | null, createdAt: string, updatedAt: string, };

@@ -1,4 +1,4 @@
-import type { PlayerCommand, PlayerEvent, PlayerSnapshot, QueueView, SourceKind, Sources } from './bindings';
+import type { PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem, QueueView, SourceKind, Sources } from './bindings';
 import { DEFAULT_SNAPSHOT, EMPTY_QUEUE, PlayerBackend } from './backend';
 import { Queue } from './queue';
 import { ListenTracker } from './listens';
@@ -28,6 +28,10 @@ export class WebBackend implements PlayerBackend {
 	private eventListeners = new Set<(event: PlayerEvent) => void>();
 	private listened = { last: 0, heard: 0, sent: false };
 	private listens = new ListenTracker();
+	/** As set, the element's volume also has the song's leveling */
+	private volume = 1;
+	/** Linear, an element can't go over full volume so only lowering applies */
+	private gain = 1;
 
 	constructor() {
 		const audio = this.audio;
@@ -110,7 +114,11 @@ export class WebBackend implements PlayerBackend {
 				}
 				break;
 			case 'setVolume':
-				audio.volume = Math.min(Math.max(command.volume, 0), 1);
+				this.volume = Math.min(Math.max(command.volume, 0), 1);
+				this.applyVolume();
+				break;
+			case 'setLeveling':
+				this.state.leveling = command.on;
 				break;
 			case 'setMuted':
 				audio.muted = command.muted;
@@ -247,6 +255,8 @@ export class WebBackend implements PlayerBackend {
 		if (!url) return;
 		const audio = this.audio;
 		this.state.source = kind;
+		this.gain = this.songGain();
+		this.applyVolume();
 		audio.src = url;
 		if (position > 0) {
 			audio.addEventListener('loadedmetadata', () => (audio.currentTime = position), { once: true });
@@ -256,6 +266,21 @@ export class WebBackend implements PlayerBackend {
 		} else {
 			this.state.status = 'paused';
 		}
+	}
+
+	/** Album gain when a song next to it in play order is from its album, else its own */
+	private songGain() {
+		const item = this.queue.current();
+		const gain = this.state.leveling ? item?.gain : undefined;
+		if (!item || !gain) return 1;
+		const sameAlbum = (other: QueueItem | null) =>
+			!!other && other.trackId !== item.trackId && item.albumId != null && other.albumId === item.albumId;
+		const album = sameAlbum(this.queue.peekNext(this.state.shuffle)) || sameAlbum(this.queue.peekPrev());
+		return Math.min(10 ** ((album ? gain.album : gain.track) / 20), 1);
+	}
+
+	private applyVolume() {
+		this.audio.volume = this.volume * this.gain;
 	}
 
 	private songEnded() {
@@ -308,7 +333,7 @@ export class WebBackend implements PlayerBackend {
 			position: audio.currentTime,
 			duration,
 			buffered,
-			volume: audio.volume,
+			volume: this.volume,
 			muted: audio.muted,
 		};
 		const item = (this.state.trackId != null && this.queue.current()) || undefined;

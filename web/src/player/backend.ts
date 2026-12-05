@@ -26,6 +26,7 @@ export const DEFAULT_SNAPSHOT: PlayerSnapshot = {
 	loopMode: 'queue',
 	shuffle: false,
 	preferOriginal: false,
+	leveling: true,
 	source: null,
 	playId: 0,
 };

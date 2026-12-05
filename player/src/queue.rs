@@ -214,6 +214,8 @@ mod tests {
             album: String::new(),
             artwork: None,
             sources: Sources::default(),
+            album_id: None,
+            gain: None,
         }
     }
 

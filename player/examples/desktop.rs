@@ -111,6 +111,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 opus: has(track, "opus")
                     .then(|| format!("/api/tracks/{}/stream?prefer=opus", track.id)),
             },
+            album_id: None,
+            gain: None,
         })
         .collect();
     if queue.is_empty() {

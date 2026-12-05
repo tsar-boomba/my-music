@@ -181,6 +181,62 @@ pub async fn remux_opus_to_mp4(input: &Path, output: &Path) -> Result<()> {
     .context("remux to mp4")
 }
 
+/// EBU R128 measurement of a whole file
+pub struct Loudness {
+    pub lufs: f64,
+    /// None when silent
+    pub peak_dbfs: Option<f64>,
+}
+
+pub async fn loudness(path: &Path) -> Result<Loudness> {
+    let output = low_priority("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-af",
+            "ebur128=peak=true",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("run ffmpeg")?;
+    if !output.status.success() {
+        bail!(
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .last()
+                .unwrap_or("")
+        );
+    }
+    parse_loudness(&String::from_utf8_lossy(&output.stderr))
+}
+
+/// From the summary ebur128 logs at the end
+fn parse_loudness(log: &str) -> Result<Loudness> {
+    let summary = log.rsplit("Summary:").next().unwrap_or("");
+    let value = |label: &str| {
+        summary
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(label))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let Some(lufs) = value("I:") else {
+        bail!("ffmpeg didn't say how loud it is");
+    };
+    Ok(Loudness {
+        lufs,
+        peak_dbfs: value("Peak:"),
+    })
+}
+
 /// Yields the CPU to serving and the radio
 fn low_priority(program: &str) -> Command {
     let mut command = Command::new("nice");
@@ -294,4 +350,23 @@ fn last_line(stderr: &[u8]) -> String {
         .unwrap_or("(no output)")
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_summary() {
+        let log = "[Parsed_ebur128_0 @ 0x1] t: 4.9 M: -27.8 S: -27.8 I: -27.8 LUFS\n\
+            [Parsed_ebur128_0 @ 0x1] Summary:\n\n  Integrated loudness:\n    I:         -9.4 LUFS\n    \
+            Threshold: -19.4 LUFS\n\n  True peak:\n    Peak:        0.6 dBFS\n";
+        let loudness = parse_loudness(log).unwrap();
+        assert_eq!(loudness.lufs, -9.4);
+        assert_eq!(loudness.peak_dbfs, Some(0.6));
+        let silent =
+            parse_loudness("Summary:\n    I:         -70.0 LUFS\n    Peak:       -inf dBFS\n")
+                .unwrap();
+        assert_eq!(silent.peak_dbfs, None);
+    }
 }

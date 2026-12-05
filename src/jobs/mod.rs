@@ -31,7 +31,7 @@ const BLOB_GRACE: &str = "+7 days";
 static READY: Notify = Notify::const_new();
 
 /// Every kind, as the jobs table names them
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 9] = [
     "probe",
     "transcode",
     "lean_copy",
@@ -40,6 +40,7 @@ const KINDS: [&str; 8] = [
     "track_cover",
     "migrate_copy",
     "delete_blob",
+    "loudness",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +62,8 @@ pub enum Job {
     TrackCover { track_id: i64 },
     /// The audio without tags or art in front, streamed so songs start sooner
     LeanCopy { asset_id: i64 },
+    /// How loud a track is, to level playback
+    Loudness { track_id: i64 },
 }
 
 impl Job {
@@ -74,6 +77,7 @@ impl Job {
             Job::CoverVariants { .. } => "cover_variants",
             Job::TrackCover { .. } => "track_cover",
             Job::LeanCopy { .. } => "lean_copy",
+            Job::Loudness { .. } => "loudness",
         }
     }
 
@@ -87,7 +91,8 @@ impl Job {
             }
             Job::Transcode { track_id }
             | Job::WriteTags { track_id }
-            | Job::TrackCover { track_id } => {
+            | Job::TrackCover { track_id }
+            | Job::Loudness { track_id } => {
                 format!("{}:track:{track_id}", self.kind())
             }
             Job::DeleteBlob { backend, path } => format!("{}:{backend}:{path}", self.kind()),
@@ -353,12 +358,22 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
             .await?;
     }
 
+    let unmeasured = sqlx::query_scalar!(
+        "SELECT id FROM tracks WHERE loudness_lufs IS NULL AND id IN (SELECT track_id FROM renditions)"
+    )
+    .fetch_all(&ctx.pool)
+    .await?;
+    for &track_id in &unmeasured {
+        Job::Loudness { track_id }.enqueue(&ctx.pool).await?;
+    }
+
     tracing::info!(
-        "backfill queued {} copies, {} probes, {transcodes} transcodes, {} cover sizes, {} lean copies, cleaned {} old ones",
+        "backfill queued {} copies, {} probes, {transcodes} transcodes, {} cover sizes, {} lean copies, {} loudness, cleaned {} old ones",
         legacy.len(),
         unprobed.len(),
         covers.len(),
         unlean.len(),
+        unmeasured.len(),
         orphans.len()
     );
     Ok(())
@@ -560,6 +575,7 @@ mod tests {
             Job::CoverVariants { asset_id: 1 },
             Job::TrackCover { track_id: 1 },
             Job::LeanCopy { asset_id: 1 },
+            Job::Loudness { track_id: 1 },
         ];
         let limits = crate::settings::JobLimits {
             probe: 11,
@@ -570,10 +586,11 @@ mod tests {
             track_cover: 16,
             migrate_copy: 17,
             delete_blob: 18,
+            loudness: 19,
         };
         let mut seen: Vec<usize> = jobs.iter().map(|j| limits.get(j.kind())).collect();
         seen.sort();
-        assert_eq!(seen, (11..=18).collect::<Vec<_>>());
+        assert_eq!(seen, (11..=19).collect::<Vec<_>>());
         assert!(jobs.iter().all(|j| KINDS.contains(&j.kind())));
     }
 }

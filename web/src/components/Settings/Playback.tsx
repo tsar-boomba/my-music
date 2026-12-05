@@ -1,8 +1,9 @@
-import { SegmentedControl, Stack, Text } from '@mantine/core';
-import { usePreferOriginal } from '../../utils/usePreferOriginal';
+import { SegmentedControl, Stack, Switch, Text } from '@mantine/core';
+import { useLeveling, usePreferOriginal } from '../../utils/usePreferOriginal';
 
 export const Playback = () => {
 	const [preferOriginal, setPreferOriginal] = usePreferOriginal();
+	const [leveling, setLeveling] = useLeveling();
 
 	return (
 		<Stack align='center' p='md'>
@@ -18,6 +19,13 @@ export const Playback = () => {
 			<Text size='sm' c='dimmed'>
 				Opus is smaller, originals are lossless when uploaded that way. Applies from the next song.
 			</Text>
+			<Switch
+				mt='md'
+				label='Level loudness'
+				description="Songs play at about the same volume. An album's songs keep their volume relative to each other"
+				checked={leveling}
+				onChange={(e) => setLeveling(e.currentTarget.checked)}
+			/>
 		</Stack>
 	);
 };

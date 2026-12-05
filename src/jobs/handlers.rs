@@ -24,6 +24,7 @@ pub async fn run(ctx: &Ctx, job: &Job, work_dir: &Path) -> Result<String> {
         Job::Transcode { track_id } => transcode(ctx, track_id, work_dir).await,
         Job::WriteTags { track_id } => write_tags(ctx, track_id, work_dir).await,
         Job::LeanCopy { asset_id } => lean_copy(ctx, asset_id, work_dir).await,
+        Job::Loudness { track_id } => loudness(ctx, track_id, work_dir).await,
         Job::DeleteBlob {
             ref backend,
             ref path,
@@ -188,6 +189,7 @@ async fn probe(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
     tx.commit().await?;
 
     Job::Transcode { track_id }.enqueue(&ctx.pool).await?;
+    Job::Loudness { track_id }.enqueue(&ctx.pool).await?;
     Ok(format!(
         "probed {} for track {track_id}: {} {}kbps {}Hz, {}ms",
         asset.path,
@@ -195,6 +197,43 @@ async fn probe(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
         info.bitrate.map_or("?".into(), |b| (b / 1000).to_string()),
         info.sample_rate.map_or("?".into(), |r| r.to_string()),
         info.duration_ms.map_or("?".into(), |d| d.to_string()),
+    ))
+}
+
+/// Measures a track from the original while it's still on disk, else the
+/// smaller opus copy, which is within a fraction of a dB
+async fn loudness(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> {
+    let renditions = Track::renditions(track_id, &ctx.pool).await?;
+    let mut assets = Vec::new();
+    for r in &renditions {
+        if let Some(asset) = Asset::get_by_id(r.asset_id, &ctx.pool).await? {
+            let local = local::get(&ctx.config, &asset).await.is_some();
+            assets.push((asset, &r.kind, local));
+        }
+    }
+    let Some((asset, kind, _)) = assets
+        .iter()
+        .max_by_key(|(_, kind, local)| (*local, kind.as_str() == track::OPUS))
+    else {
+        return Ok(format!("skipped, track {track_id} has no files"));
+    };
+    let input = work_dir.join("in");
+    download(ctx, asset, &input).await?;
+    let measured = media::loudness(&input).await?;
+    sqlx::query!(
+        "UPDATE tracks SET loudness_lufs = $1, peak_dbfs = $2 WHERE id = $3",
+        measured.lufs,
+        measured.peak_dbfs,
+        track_id
+    )
+    .execute(&ctx.pool)
+    .await?;
+    Ok(format!(
+        "track {track_id} from its {kind}: {:.1} LUFS, peak {}",
+        measured.lufs,
+        measured
+            .peak_dbfs
+            .map_or("?".into(), |p| format!("{p:.1} dBFS"))
     ))
 }
 

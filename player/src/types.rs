@@ -16,6 +16,24 @@ pub struct QueueItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork: Option<String>,
     pub sources: Sources,
+    /// Songs next to each other from the same album are leveled as one
+    #[specta(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<i64>,
+    /// Once the song's loudness is measured
+    #[specta(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<Gain>,
+}
+
+/// dB to bring a song to the same loudness as others, already kept from clipping
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Gain {
+    /// The song on its own
+    pub track: f32,
+    /// Its album as a whole, so quiet songs on it stay quiet
+    pub album: f32,
 }
 
 /// A song the user queued, `id` tells repeats apart
@@ -118,6 +136,8 @@ pub struct PlayerSnapshot {
     pub loop_mode: LoopMode,
     pub shuffle: bool,
     pub prefer_original: bool,
+    /// Songs play at about the same loudness
+    pub leveling: bool,
     /// Which file is playing
     pub source: Option<SourceKind>,
     /// Changes every time a song starts, even the same one again
@@ -139,6 +159,7 @@ impl Default for PlayerSnapshot {
             loop_mode: LoopMode::Queue,
             shuffle: false,
             prefer_original: false,
+            leveling: true,
             source: None,
             play_id: 0,
         }
@@ -187,6 +208,10 @@ pub enum PlayerCommand {
     /// For songs that start after this
     SetPreferOriginal {
         prefer: bool,
+    },
+    /// For songs that start after this
+    SetLeveling {
+        on: bool,
     },
     /// To the back of the user's queue
     Enqueue {
