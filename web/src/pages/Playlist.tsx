@@ -35,7 +35,8 @@ export const Playlist = () => {
 	const [query, setQuery] = useState('');
 	const [tagIds, setTagIds] = useState<number[]>([]);
 
-	if (error || playlistsError) {
+	// A saved copy is still worth showing when the server can't be reached
+	if (error || (playlistsError && !playlists)) {
 		return (error ?? playlistsError).toString();
 	}
 

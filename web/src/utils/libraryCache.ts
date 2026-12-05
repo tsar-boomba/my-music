@@ -1,16 +1,17 @@
 import { apiUrl } from '../api';
 import { OFFLINE } from '../inApp';
 import { Library } from '../types/Library';
+import { mutate } from 'swr';
 
 // Last library seen, in IndexedDB, so a reload shows it while the fresh one loads
 const DB_NAME = 'my-music';
 const STORE = 'cache';
 const KEY = 'library';
 
-// The bundle's url has its hash, so a copy saved by an older build is skipped
-const BUILD = import.meta.url;
+// Bump when Library's shape changes, so an older copy isn't shown to code that expects the new one
+const FORMAT = 1;
 
-type Saved = { build: string; etag: string | null; library: Library };
+type Saved = { format: number; etag: string | null; library: Library };
 
 let db: Promise<IDBDatabase> | undefined;
 const openDb = () =>
@@ -35,18 +36,26 @@ const run = <T>(mode: IDBTransactionMode, op: (store: IDBObjectStore) => IDBRequ
 export let cachedLibrary: Library | undefined;
 let savedEtag: string | null = null;
 
-/** Reads the saved library, giving up after `timeoutMs` so a slow disk can't hold up the page */
-export const loadCachedLibrary = (timeoutMs = 300): Promise<void> => {
+/** Reads the saved library. Past `timeoutMs` the page goes on, and gets it once it's read if the server hasn't answered */
+export const loadCachedLibrary = (timeoutMs = 1000): Promise<void> => {
 	if (OFFLINE || !('indexedDB' in window)) return Promise.resolve();
+	let late = false;
 	const read = run<Saved | undefined>('readonly', (s) => s.get(KEY)).then(
 		(saved) => {
-			if (saved?.build !== BUILD) return;
+			if (saved?.format !== FORMAT) return;
 			cachedLibrary = saved.library;
 			savedEtag = saved.etag;
+			if (late) mutate<Library>('/library', (current) => current ?? saved.library, { revalidate: false });
 		},
 		console.warn,
 	);
-	return Promise.race([read, new Promise<void>((r) => setTimeout(r, timeoutMs))]);
+	const timeout = new Promise<void>((r) =>
+		setTimeout(() => {
+			late = true;
+			r();
+		}, timeoutMs),
+	);
+	return Promise.race([read, timeout]);
 };
 
 export const clearCachedLibrary = () => {
@@ -65,7 +74,7 @@ export const libraryFetcher = async (path: string): Promise<Library> => {
 	const etag = res.headers.get('etag');
 	if (!etag || etag !== savedEtag) {
 		savedEtag = etag;
-		run('readwrite', (s) => s.put({ build: BUILD, etag, library } satisfies Saved, KEY)).catch(console.warn);
+		run('readwrite', (s) => s.put({ format: FORMAT, etag, library } satisfies Saved, KEY)).catch(console.warn);
 	}
 	return library;
 };

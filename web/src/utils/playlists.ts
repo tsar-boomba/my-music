@@ -1,13 +1,16 @@
 import { OFFLINE } from '../inApp';
 import useSWR, { mutate } from 'swr';
-import { apiFetcher, apiSend } from '../api';
+import { apiSend } from '../api';
+import { saved, savedFetcher } from './saved';
 import { Playlist } from '../types/Playlist';
 import { PlaylistInput } from '../types/PlaylistInput';
 import { RecentPlay } from '../types/RecentPlay';
 
-export const usePlaylists = () => useSWR<Playlist[]>('/playlists', apiFetcher);
+export const usePlaylists = () =>
+	useSWR<Playlist[]>('/playlists', savedFetcher, { fallbackData: saved('/playlists') });
 
-export const useRecentPlays = () => useSWR<RecentPlay[]>('/plays/recent', apiFetcher);
+export const useRecentPlays = () =>
+	useSWR<RecentPlay[]>('/plays/recent', savedFetcher, { fallbackData: saved('/plays/recent') });
 
 const refresh = () => mutate('/playlists');
 

@@ -4,6 +4,7 @@ import useSWR from 'swr';
 import { useNavigate } from 'react-router';
 import { OFFLINE } from '../inApp';
 import { offlineFetch } from '../api/offline';
+import { clearSaved } from './saved';
 
 // Last signed in user, so pages don't wait on the check to show
 const USER_KEY = 'auth-user';
@@ -22,6 +23,7 @@ export const authFetcher = (url: string): Promise<User | undefined> =>
 		(res) => {
 			if (res.status === 401) {
 				localStorage.removeItem(USER_KEY);
+				clearSaved();
 				throw new Error('unauthorized');
 			} else if (res.ok) {
 				return res.json().then((user: User) => {
