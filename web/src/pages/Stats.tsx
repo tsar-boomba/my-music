@@ -9,6 +9,7 @@ import * as classes from '../components/Library/Library.css';
 import { surface } from '../theme.css';
 import { ListenStats } from '../types/ListenStats';
 import { useLibrary } from '../utils/maps';
+import { PublicListening } from '../components/PublicListening';
 
 const RANGES = [
 	{ label: 'Week', value: '7' },
@@ -120,6 +121,8 @@ export const Stats = () => {
 					</Stack>
 				</>
 			)}
+			{/* Only one's own */}
+			{!user && <PublicListening />}
 		</Stack>
 	);
 };

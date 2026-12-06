@@ -5,6 +5,7 @@ mod edit;
 mod jobs;
 mod listens;
 mod playlists;
+mod public;
 mod ranged;
 mod settings;
 mod uploads;
@@ -97,6 +98,11 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/login", post(auth::login))
         .route("/check-auth", get(auth::check_auth))
         .route("/web-build", get(web_build))
+        .route("/now-playing", post(public::now_playing))
+        .route("/me/public-listening", put(public::set_public))
+        .route("/public/{username}/playing", get(public::playing))
+        .route("/public/{username}/recent", get(public::recent))
+        .route("/public/{username}/covers/{asset_id}", get(public::cover))
         .route("/library", get(crud::get_library))
         .route("/uploads", get(uploads::list).post(uploads::create))
         .route("/uploads/{id}", get(uploads::get).delete(uploads::delete))
@@ -218,9 +224,19 @@ async fn get_asset(
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
+    let asset = sized_asset(&state, asset_id, query.size)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    serve_asset(&state, asset, &headers).await
+}
 
-    // Smallest copy that's at least the size asked for, else the original
-    let asset_id = match query.size {
+/// The smallest copy that's at least `size`, else the original
+async fn sized_asset(
+    state: &State,
+    asset_id: i64,
+    size: Option<i64>,
+) -> Result<Option<Asset>, ApiError> {
+    let asset_id = match size {
         Some(size) => sqlx::query_scalar!(
             "SELECT asset_id FROM asset_variants WHERE source_asset_id = $1 AND max_px >= $2 ORDER BY max_px LIMIT 1",
             asset_id,
@@ -232,11 +248,7 @@ async fn get_asset(
         .unwrap_or(asset_id),
         None => asset_id,
     };
-    let asset = Asset::get_by_id(asset_id, &state.sqlite)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-
-    serve_asset(&state, asset, &headers).await
+    Ok(Asset::get_by_id(asset_id, &state.sqlite).await?)
 }
 
 /// Redirects to a presigned url if the backend has them, otherwise serves the bytes

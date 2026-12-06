@@ -53,15 +53,88 @@ pub(crate) struct Listens {
     span: Option<Span>,
     /// With whether the span ended
     tx: mpsc::UnboundedSender<(Listen, bool)>,
+    /// What's playing now, for users who share it
+    now: mpsc::UnboundedSender<NowPlaying>,
 }
+
+/// Said as a song starts, pauses or seeks
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NowPlaying {
+    track_id: Option<i64>,
+    position: f64,
+    playing: bool,
+    /// This player's, so the user's others playing at once aren't mistaken for it
+    device: &'static str,
+    kind: &'static str,
+}
+
+/// Picked once a run
+fn device() -> &'static str {
+    static DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DEVICE.get_or_init(|| {
+        use std::hash::{BuildHasher, RandomState};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!(
+            "{:016x}",
+            RandomState::new().hash_one((nanos, std::process::id()))
+        )
+    })
+}
+
+/// What this is: "Phone", "Laptop", "Desktop", else "Computer"
+fn kind() -> &'static str {
+    static KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    KIND.get_or_init(|| {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            return "Phone";
+        }
+        // Laptops have a battery
+        let battery = if cfg!(target_os = "macos") {
+            std::process::Command::new("/usr/bin/pmset")
+                .args(["-g", "batt"])
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).contains("InternalBattery"))
+        } else if cfg!(target_os = "linux") {
+            std::fs::read_dir("/sys/class/power_supply")
+                .ok()
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .any(|e| e.file_name().to_string_lossy().starts_with("BAT"))
+                })
+        } else {
+            None
+        };
+        match battery {
+            Some(true) => "Laptop",
+            Some(false) => "Desktop",
+            None => "Computer",
+        }
+    })
+}
+
+/// Users who don't share are asked again after this
+const NOT_SHARING: Duration = Duration::from_secs(60 * 60);
 
 impl Listens {
     /// Sends to `url` from a task on the current runtime. Ones not sent yet
     /// are kept in `file`, so they survive the app closing while offline
     pub fn new(client: Client, url: Url, file: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (now, now_rx) = mpsc::unbounded_channel();
+        if let Ok(now_url) = url.join("now-playing") {
+            tokio::spawn(tell(client.clone(), now_url, now_rx));
+        }
         tokio::spawn(send(client, url, file, rx));
-        Self { span: None, tx }
+        Self {
+            span: None,
+            tx,
+            now,
+        }
     }
 
     /// Call on every change, with nothing when nothing's loaded
@@ -83,8 +156,29 @@ impl Listens {
             if let Some(mut span) = self.span.take() {
                 hold(&self.tx, &mut span, true);
             }
+            // Paused or stopped, unless another starts below
+            if !now.as_ref().is_some_and(|n| n.active) {
+                self.now
+                    .send(NowPlaying {
+                        track_id: now.as_ref().map(|n| n.track_id),
+                        position: now.as_ref().map_or(0.0, |n| n.position),
+                        playing: false,
+                        device: device(),
+                        kind: kind(),
+                    })
+                    .ok();
+            }
         }
         if let Some(now) = now.filter(|n| n.active) {
+            self.now
+                .send(NowPlaying {
+                    track_id: Some(now.track_id),
+                    position: now.position,
+                    playing: true,
+                    device: device(),
+                    kind: kind(),
+                })
+                .ok();
             self.span = Some(Span {
                 track_id: now.track_id,
                 play_id: now.play_id,
@@ -121,6 +215,32 @@ fn add(
     pending.insert((listen.started_at, listen.track_id), listen);
     let at = Instant::now() + if ended { Duration::ZERO } else { POST_EVERY };
     *due = Some(due.map_or(at, |due| due.min(at)));
+}
+
+/// Tells the server the latest of what's playing. A burst, like seeking
+/// around, is one request
+async fn tell(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlaying>) {
+    let mut quiet_until: Option<Instant> = None;
+    let mut last: Option<NowPlaying> = None;
+    while let Some(mut now) = rx.recv().await {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while let Ok(newer) = rx.try_recv() {
+            now = newer;
+        }
+        if quiet_until.is_some_and(|until| Instant::now() < until) || last.as_ref() == Some(&now) {
+            continue;
+        }
+        let sent = client.post(url.clone()).json(&now).send().await;
+        match sent.and_then(|res| res.error_for_status()) {
+            Ok(res) => {
+                last = Some(now);
+                // Older servers answer nothing, so keep telling them
+                let wanted = res.json::<bool>().await.unwrap_or(true);
+                quiet_until = (!wanted).then(|| Instant::now() + NOT_SHARING);
+            }
+            Err(err) => tracing::debug!("now playing not sent: {err}"),
+        }
+    }
 }
 
 fn unix_now() -> i64 {
@@ -229,7 +349,12 @@ mod tests {
     #[test]
     fn spans_end_on_pause_seek_and_new_play() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut listens = Listens { span: None, tx };
+        let (now, mut now_rx) = mpsc::unbounded_channel();
+        let mut listens = Listens {
+            span: None,
+            tx,
+            now,
+        };
 
         // Resent at 15s, then ended by a pause
         play(&mut listens, 0.0, 20.0, 1);
@@ -251,5 +376,23 @@ mod tests {
         play(&mut listens, 0.0, 0.5, 3);
         listens.observe(None);
         assert_eq!(sent(&mut rx), []);
+
+        // Now playing: each start and stop, a seek is a start at the new place
+        let said: Vec<_> = std::iter::from_fn(|| now_rx.try_recv().ok())
+            .map(|n| (n.track_id, n.position as i64, n.playing))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (Some(7), 0, true),
+                (Some(7), 20, false),
+                (Some(7), 20, true),
+                (Some(7), 100, true),
+                (Some(7), 0, true),
+                (None, 0, false),
+                (Some(7), 0, true),
+                (None, 0, false),
+            ]
+        );
     }
 }

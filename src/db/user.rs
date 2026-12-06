@@ -37,6 +37,10 @@ pub struct User {
     /// Cookies issued before this, unix ms, no longer sign in
     #[serde(skip)]
     pub signed_out_at: i64,
+
+    /// Anyone can see what they're playing and played last
+    #[serde(skip_deserializing)]
+    pub public_listening: bool,
 }
 
 impl User {

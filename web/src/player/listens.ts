@@ -1,11 +1,17 @@
 import { apiUrl } from '../api';
 import type { NewListen } from '../types/NewListen';
+import type { NowPlaying } from '../types/NowPlaying';
 
 /** Resent this often while playing, so a closed tab loses little */
 const SEND_EVERY_SECS = 15;
 /** Most held while the server can't be reached */
 const MAX_PENDING = 500;
 const STORAGE_KEY = 'player.pendingListens';
+/** Users who don't share what they play are asked again after this */
+const NOT_SHARING_MS = 60 * 60 * 1000;
+/** This tab's, so the user's other players playing at once aren't mistaken for it */
+const DEVICE = Math.random().toString(36).slice(2);
+const KIND = 'Browser';
 
 export type Observed = {
 	trackId: number;
@@ -28,6 +34,10 @@ export class ListenTracker {
 	private span: Span | null = null;
 	private pending = new Map<string, NewListen>();
 	private sending = false;
+	private now: NowPlaying | null = null;
+	private nowTimer: ReturnType<typeof setTimeout> | undefined;
+	private toldNow = '';
+	private quietUntil = 0;
 
 	constructor() {
 		try {
@@ -54,8 +64,11 @@ export class ListenTracker {
 				return;
 			}
 			this.end();
+			// Paused or stopped, unless another starts below
+			if (!now?.active) this.tell({ trackId: now?.trackId, position: now?.position ?? 0, playing: false });
 		}
 		if (now?.active) {
+			this.tell({ trackId: now.trackId, position: now.position, playing: true });
 			this.span = {
 				trackId: now.trackId,
 				playId: now.playId,
@@ -66,6 +79,30 @@ export class ListenTracker {
 				sent: 0,
 			};
 		}
+	}
+
+	/** What's playing, to the server for users who share it. A burst, like seeking around, is one request */
+	private tell(now: NowPlaying) {
+		this.now = { ...now, device: DEVICE, kind: KIND };
+		clearTimeout(this.nowTimer);
+		this.nowTimer = setTimeout(async () => {
+			const said = JSON.stringify(this.now);
+			if (Date.now() < this.quietUntil || said === this.toldNow) return;
+			try {
+				const res = await fetch(apiUrl('/now-playing'), {
+					method: 'POST',
+					credentials: 'include',
+					headers: { 'content-type': 'application/json' },
+					body: said,
+				});
+				if (!res.ok) return;
+				this.toldNow = said;
+				const wanted: boolean = await res.json().catch(() => true);
+				this.quietUntil = wanted ? 0 : Date.now() + NOT_SHARING_MS;
+			} catch {
+				// Not worth holding, the next change says it again
+			}
+		}, 500);
 	}
 
 	/** Leaving sends even mid-send, and outlives the page */

@@ -4,4 +4,8 @@ export type User = { username: string, admin: boolean, createdAt: string, update
 /**
  * Unix seconds
  */
-lastLoginAt: number | null, lastSeenAt: number | null, };
+lastLoginAt: number | null, lastSeenAt: number | null, 
+/**
+ * Anyone can see what they're playing and played last
+ */
+publicListening: boolean, };
