@@ -2,7 +2,7 @@
 	"name": "my-music-app",
 	"private": true,
 	"scripts": {
-		"tauri": "tauri"
+		"tauri": "sh -c 'if [ \"$1\" = dev ]; then shift; exec tauri dev --config tauri.dev.conf.json \"$@\"; fi; exec tauri \"$@\"' tauri"
 	},
 	"devDependencies": {
 		"@tauri-apps/cli": "2.13.0"
