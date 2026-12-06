@@ -738,20 +738,26 @@ impl Server {
             .map_err(|e| e.to_string())
     }
 
-    /// The server's message when it says no. Once more on a new pool when
-    /// connecting failed, a pooled connection may have died. Never when the
-    /// request may have reached the server, so nothing's made twice
+    /// The server's message when it says no. Connecting again on a new pool
+    /// while it fails, through a dead pooled connection or a server
+    /// restarting. Never when the request may have reached the server, so
+    /// nothing's made twice
     async fn send(
         &self,
         req: impl Fn(&Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, String> {
-        let res = match req(&self.net.client()).send().await {
-            Err(err) if err.is_connect() => {
-                tracing::debug!("connecting failed, again on a new pool: {}", describe(&err));
-                req(&self.net.fresh()).send().await
+        let mut res = req(&self.net.client()).send().await;
+        // About half a minute
+        for wait in [0, 1, 2, 4, 8, 15] {
+            match &res {
+                Err(err) if err.is_connect() => {
+                    tracing::debug!("connecting failed, again in {wait}s: {}", describe(err));
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    res = req(&self.net.fresh()).send().await;
+                }
+                _ => break,
             }
-            res => res,
-        };
+        }
         let res = res.map_err(|e| describe(&e))?;
         if res.status().is_success() {
             return Ok(res);
@@ -853,13 +859,24 @@ impl Server {
         let url = self.url(&format!("/uploads/{session_id}"))?;
         for _ in 0..600 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let res = match self.send(|c| c.get(url.clone())).await {
+            let res = match self.net.client().get(url.clone()).send().await {
                 Ok(res) => res,
-                // Gone, so added
-                Err(err) if err == "not found" => return Ok(()),
-                Err(err) => return Err(err),
+                // Only asking, so again until it answers
+                Err(err) => {
+                    tracing::debug!("checking the upload failed: {}", describe(&err));
+                    self.net.fresh();
+                    continue;
+                }
             };
-            let state: CommitState = res.json().await.map_err(|e| e.to_string())?;
+            match res.status() {
+                // Gone, so added
+                reqwest::StatusCode::NOT_FOUND => return Ok(()),
+                status if !status.is_success() => continue,
+                _ => {}
+            }
+            let Ok(state) = res.json::<CommitState>().await else {
+                continue;
+            };
             if let Some(err) = state.commit_error {
                 return Err(err);
             }
