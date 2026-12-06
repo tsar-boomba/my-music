@@ -60,6 +60,7 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
             player_queue,
             player_queue_view,
             native_info,
+            page_visible,
             downloads_status,
             downloads_pin,
             downloads_originals,
@@ -143,6 +144,9 @@ struct Native {
 #[derive(Default)]
 struct PlayerState(tokio::sync::Mutex<Option<Native>>);
 
+/// Whether the page shows. Pages that never say count as showing
+struct PageVisible(tokio::sync::watch::Sender<bool>);
+
 type NativeGuard<'a> = tokio::sync::MappedMutexGuard<'a, Native>;
 
 /// The player and downloads, made on first use. `login` reads the webview's
@@ -187,6 +191,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
             .permission("allow-player-queue")
             .permission("allow-player-queue-view")
             .permission("allow-native-info")
+            .permission("allow-page-visible")
             .permission("allow-downloads-status")
             .permission("allow-downloads-pin")
             .permission("allow-downloads-originals")
@@ -436,6 +441,13 @@ fn set_theme(window: WebviewWindow, dark: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Hidden, e.g. the screen is off, player updates wait until it shows
+#[tauri::command]
+#[specta::specta]
+fn page_visible(state: tauri::State<'_, PageVisible>, visible: bool) {
+    state.0.send_replace(visible);
+}
+
 #[tauri::command]
 #[specta::specta]
 fn native_info(app: AppHandle) -> NativeInfo {
@@ -628,9 +640,9 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
                 .cookie_provider(cookies.clone())
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(20))
+                // Only while a response is coming, pinging idle ones wakes the radio
                 .http2_keep_alive_interval(Duration::from_secs(15))
                 .http2_keep_alive_timeout(Duration::from_secs(10))
-                .http2_keep_alive_while_idle(true)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .build()
                 .expect("a client with fixed settings")
@@ -644,13 +656,32 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     let downloads = Downloads::open(dir, client, server.clone());
     let player = Player::spawn(Net::new(make_client), server, Some(downloads.clone()));
 
-    // Forward what the player does to the page
+    // Forward what the player does to the page. Only the latest once it
+    // shows again, a hidden page would be woken for nothing
     let (app_snapshots, app_events) = (app.clone(), app.clone());
     let mut snapshots = player.snapshots();
+    let mut visible = app.state::<PageVisible>().0.subscribe();
     tauri::async_runtime::spawn(async move {
-        while snapshots.changed().await.is_ok() {
+        let mut unsent = false;
+        loop {
+            tokio::select! {
+                changed = snapshots.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    unsent = true;
+                }
+                changed = visible.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
             let snapshot = snapshots.borrow_and_update().clone();
-            PlayerUpdate(snapshot).emit(&app_snapshots).ok();
+            if unsent && *visible.borrow_and_update() {
+                unsent = false;
+                PlayerUpdate(snapshot).emit(&app_snapshots).ok();
+            }
         }
     });
     let (app_views, mut views) = (app.clone(), player.queue_view());
@@ -707,6 +738,7 @@ pub fn run() {
     let ipc = ipc();
     tauri::Builder::default()
         .manage(PlayerState::default())
+        .manage(PageVisible(tokio::sync::watch::channel(true).0))
         .register_asynchronous_uri_scheme_protocol("offline", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let path = request.uri().path().to_string();

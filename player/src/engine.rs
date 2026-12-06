@@ -41,7 +41,11 @@ use crate::{
     },
 };
 
-const TICK: Duration = Duration::from_millis(250);
+/// Position updates while playing, the page animates between them. Paused
+/// or idle, nothing wakes on a timer
+const TICK: Duration = Duration::from_secs(1);
+/// While loading, so playing shows as soon as the sound starts
+const LOADING_TICK: Duration = Duration::from_millis(50);
 /// Heard this long, or half a shorter song, counts as a play
 const LISTEN_SECS: f64 = 30.0;
 /// Preloading waits this long for the playing song to download first
@@ -235,6 +239,8 @@ impl Engine {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let output = self.output.clone();
+            let ticking = self.state.status == PlayerStatus::Playing;
+            let loading = ticking && output.as_deref().is_some_and(Output::buffering);
             let wake = tokio::select! {
                 command = self.commands.recv() => command.map_or(Wake::Closed, Wake::Command),
                 Some((slot, decoded)) = self.decoded_rx.recv() => Wake::Decoded(slot, decoded),
@@ -245,7 +251,8 @@ impl Engine {
                     }
                 } => Wake::Finished,
                 Some((url, bytes)) = self.artwork_rx.recv() => Wake::Artwork(url, bytes),
-                _ = tick.tick() => Wake::Tick,
+                _ = tick.tick(), if ticking => Wake::Tick,
+                _ = tokio::time::sleep(LOADING_TICK), if loading => Wake::Tick,
             };
             match wake {
                 Wake::Command(command) => self.handle(command),
@@ -523,18 +530,20 @@ impl Engine {
             (generation, 0),
             self.decoded_tx.clone(),
         ));
-        let duration = self
+        // A seek keeps what's known of the song, so nothing flashes empty
+        let same = self
             .current
             .as_ref()
-            .filter(|c| c.play_id == play_id)
-            .and_then(|c| c.duration);
+            .filter(|c| c.play_id == play_id && c.kind == kind);
+        let duration = same.and_then(|c| c.duration);
+        let store = same.and_then(|c| c.store.clone());
         self.current = Some(Current {
             play_id,
             kind,
             generation,
             start: position,
             duration,
-            store: None,
+            store,
             local: is_local,
             failed: false,
             segment: 0,
@@ -824,9 +833,13 @@ impl Engine {
         };
         let downloaded = match (&current.store, current.duration) {
             _ if current.local => f64::MAX,
-            (Some(store), Some(duration)) if store.len > 0 => {
-                // Bytes to seconds as if the bitrate were steady
-                duration * store.downloaded_to() as f64 / store.len as f64 - self.position()
+            (Some(store), Some(duration)) if store.len > 0 && duration > 0.0 => {
+                // Bytes to seconds as if the bitrate were steady. From where
+                // it's playing too, the reader lags right after a seek
+                let len = store.len as f64;
+                let at = (self.position() / duration * len) as u64;
+                let to = store.downloaded_to().max(store.downloaded_from(at));
+                duration * to as f64 / len - self.position()
             }
             _ => 0.0,
         };

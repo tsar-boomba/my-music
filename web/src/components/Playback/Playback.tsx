@@ -1,7 +1,7 @@
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
-import { ActionIcon, Badge, Box, Drawer, Group, Menu, Slider, Stack, Text } from '@mantine/core';
-import { PointerEvent, useRef, useState } from 'react';
+import { ActionIcon, Badge, Box, Drawer, Group, Loader, Menu, Slider, Stack, Text } from '@mantine/core';
+import { PointerEvent, useEffect, useRef, useState } from 'react';
 import * as classes from './Playback.css';
 import {
 	TbArrowsShuffle,
@@ -62,27 +62,55 @@ type Shown = Props & { rendition: Rendition | null };
 const back = (snapshot: PlayerSnapshot) =>
 	player.send(snapshot.position > RESTART_AFTER ? { type: 'seek', seconds: 0 } : { type: 'prev' });
 
-const PlayPause = ({ snapshot, size }: { snapshot: PlayerSnapshot; size: number }) => (
-	<ActionIcon
-		variant='filled'
-		color='orange'
-		radius='100%'
-		size={size}
-		loading={snapshot.status === 'loading'}
-		aria-label={snapshot.status === 'playing' ? 'Pause' : 'Play'}
-		onClick={(e) => {
-			e.stopPropagation();
-			// What it shows, not a toggle, in case the player moved on since
-			player.send({ type: snapshot.status === 'playing' ? 'pause' : 'play' });
-		}}
-	>
-		{snapshot.status === 'playing' ? (
-			<TbPlayerPauseFilled size={size * 0.45} />
-		) : (
-			<TbPlayerPlayFilled size={size * 0.45} />
-		)}
-	</ActionIcon>
-);
+/** True once `on` has held this long */
+const useAfter = (on: boolean, ms: number) => {
+	const [after, setAfter] = useState(false);
+	useEffect(() => {
+		if (!on) return setAfter(false);
+		const timer = setTimeout(() => setAfter(true), ms);
+		return () => clearTimeout(timer);
+	}, [on, ms]);
+	return on && after;
+};
+
+/** Pressable while loading, it's going to play. A spinner only if that drags on */
+const PlayPause = ({ snapshot, size }: { snapshot: PlayerSnapshot; size: number }) => {
+	const playing = snapshot.status === 'playing' || snapshot.status === 'loading';
+	const slow = useAfter(snapshot.status === 'loading', 1000);
+	return (
+		<ActionIcon
+			variant='filled'
+			color='orange'
+			radius='100%'
+			size={size}
+			aria-label={playing ? 'Pause' : 'Play'}
+			onClick={(e) => {
+				e.stopPropagation();
+				// What it shows, not a toggle, in case the player moved on since
+				player.send({ type: playing ? 'pause' : 'play' });
+			}}
+		>
+			{slow ? (
+				<Loader size={size * 0.45} color='white' />
+			) : playing ? (
+				<TbPlayerPauseFilled size={size * 0.45} />
+			) : (
+				<TbPlayerPlayFilled size={size * 0.45} />
+			)}
+		</ActionIcon>
+	);
+};
+
+/** A new song or a jump, which bars snap to instead of sliding there */
+const useJumped = ({ playId, position }: PlayerSnapshot) => {
+	const last = useRef({ playId, position });
+	useEffect(() => {
+		last.current = { playId, position };
+	}, [playId, position]);
+	const gap = position - last.current.position;
+	return playId !== last.current.playId || gap < 0 || gap > 3;
+};
+const SNAP = { transition: 'none' };
 
 const Controls = ({ snapshot, big }: { snapshot: PlayerSnapshot; big?: boolean }) => {
 	const { shuffle, loopMode } = snapshot;
@@ -131,6 +159,7 @@ const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: b
 		return clamp((e.clientX - x) / width, 0, 1);
 	};
 	const played = drag ?? (duration ? position / duration : 0);
+	const snap = useJumped(snapshot) ? SNAP : undefined;
 	const shownSeconds = drag != null ? drag * duration : position;
 
 	const bar = (
@@ -160,9 +189,11 @@ const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: b
 						width: `${duration ? ((position + buffered) / duration) * 100 : 0}%`,
 					}}
 				/>
-				<div className={classes.played} style={{ width: `${played * 100}%` }} />
+				<div className={classes.played} style={{ transform: `scaleX(${played})`, ...snap }} />
 			</div>
-			<div className={classes.thumb} style={{ left: `${played * 100}%` }} />
+			<div className={classes.thumbTrack} style={{ transform: `translateX(${played * 100}%)`, ...snap }}>
+				<div className={classes.thumb} />
+			</div>
 		</div>
 	);
 	const times = [formatSeconds(shownSeconds), duration ? formatSeconds(duration) : '--:--'];
@@ -312,6 +343,7 @@ const MiniPlayer = (props: Shown) => {
 	const { track, album, artist, snapshot } = props;
 	const [open, setOpen] = useState(false);
 	const played = snapshot.duration ? (snapshot.position / snapshot.duration) * 100 : 0;
+	const snap = useJumped(snapshot) ? SNAP : undefined;
 	const skip = skipSwipe((s) => s.el.querySelector<HTMLElement>(`.${classes.miniInfo}`));
 	// Up opens the sheet, sideways skips
 	const swipe = useSwipe({
@@ -329,7 +361,7 @@ const MiniPlayer = (props: Shown) => {
 	return (
 		<>
 			<div ref={swipe} className={classes.mini} role='button' onClick={() => setOpen(true)}>
-				<div className={classes.miniProgress} style={{ width: `${played}%` }} />
+				<div className={classes.miniProgress} style={{ transform: `scaleX(${played / 100})`, ...snap }} />
 				<div className={classes.miniInfo}>
 					<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
 					<Box flex={1} miw={0}>

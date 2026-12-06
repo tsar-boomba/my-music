@@ -16,6 +16,8 @@ export const commands = {
 	playerQueue: (options?: InvokeOptions) => __TAURI_INVOKE<QueueItem[]>("player_queue", undefined, options),
 	playerQueueView: (options?: InvokeOptions) => __TAURI_INVOKE<QueueView>("player_queue_view", undefined, options),
 	nativeInfo: (options?: InvokeOptions) => __TAURI_INVOKE<NativeInfo>("native_info", undefined, options),
+	/**  Hidden, e.g. the screen is off, player updates wait until it shows */
+	pageVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<void>("page_visible", { visible }, options),
 	/**  Also checks the server for changes to what's kept, so opening the app syncs */
 	downloadsStatus: (options?: InvokeOptions) => __TAURI_INVOKE<DownloadStatus>("downloads_status", undefined, options),
 	downloadsPin: (pin: Pin, on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_pin", { pin, on }, options),

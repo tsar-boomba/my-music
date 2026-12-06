@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-page-visible"
+description = "Enables the page_visible command without any pre-configured scope."
+commands.allow = ["page_visible"]
+
+[[permission]]
+identifier = "deny-page-visible"
+description = "Denies the page_visible command without any pre-configured scope."
+commands.deny = ["page_visible"]

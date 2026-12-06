@@ -1,6 +1,6 @@
 import { createContext, ReactNode, RefObject, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import { Playback } from './Playback';
-import { useInterval, useLocalStorage } from '@mantine/hooks';
+import { useLocalStorage } from '@mantine/hooks';
 import { LibraryMaps, artistNames, useLibrary } from '../../utils/maps';
 import { player, usePlayerSnapshot } from '../../player';
 import type { QueueItem } from '../../player/bindings';
@@ -191,14 +191,14 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		const kept = queue.queued.map((q) => ({ id: q.item.trackId, title: q.item.title }));
 		localStorage.setItem(QUEUED_KEY, JSON.stringify(kept));
 	}, [queue]);
-	useInterval(
-		() => {
-			const { index, position } = player.getSnapshot();
-			if (index != null) localStorage.setItem(POSITION_KEY, String(position));
-		},
-		1000,
-		{ autoInvoke: true },
-	);
+	// Saved as it moves, at most once a second while playing. No timer, so nothing runs while it's still
+	const savedAt = useRef(0);
+	useEffect(() => {
+		if (snapshot.index == null) return;
+		if (snapshot.status === 'playing' && Date.now() - savedAt.current < 1000) return;
+		savedAt.current = Date.now();
+		localStorage.setItem(POSITION_KEY, String(snapshot.position));
+	}, [snapshot.position, snapshot.status]);
 	useEffect(
 		() =>
 			player.onEvent((event) => {

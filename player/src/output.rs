@@ -22,7 +22,10 @@ use tokio::sync::Notify;
 /// Queued before playing, at the start and after running dry
 const PREBUFFER_MS: usize = 300;
 /// Most audio decoded ahead
-const QUEUE_MS: usize = 3_000;
+const QUEUE_MS: usize = 10_000;
+/// Decoding starts again once this little is left, so it runs in bursts and
+/// sleeps in between instead of waking for every callback
+const REFILL_MS: usize = 5_000;
 /// Playing with no callbacks this long means the OS stopped the device
 const STALL: Duration = Duration::from_secs(3);
 /// Restarts of a stalled device before giving up until the next play
@@ -110,7 +113,9 @@ struct Shared {
     queue: Mutex<Queue>,
     prebuffer: usize,
     capacity: usize,
-    /// The callback took frames
+    /// Below this the decoder is woken
+    refill: usize,
+    /// The queue is down to `refill`
     space: Notify,
     /// A song finished playing
     finished: Notify,
@@ -142,6 +147,7 @@ impl Shared {
         // Into a new song, so the count starts over
         let mut crossed = false;
         let mut finished = false;
+        let low;
         {
             let mut queue = self.queue.lock().unwrap();
             for frame in out.chunks_exact_mut(channels) {
@@ -188,13 +194,16 @@ impl Shared {
                     [] => {}
                 }
             }
+            low = queue.frames.len() <= self.refill;
         }
         if crossed {
             self.played.store(played, Ordering::Relaxed);
         } else {
             self.played.fetch_add(played, Ordering::Relaxed);
         }
-        self.space.notify_one();
+        if low {
+            self.space.notify_one();
+        }
         if finished || crossed {
             self.finished.notify_one();
         }
@@ -426,6 +435,7 @@ impl Device {
             queue: Mutex::new(Queue::new(QUEUE_MS * per_ms)),
             prebuffer: PREBUFFER_MS * per_ms,
             capacity: QUEUE_MS * per_ms,
+            refill: REFILL_MS * per_ms,
             space: Notify::new(),
             finished: Notify::new(),
             paused: AtomicBool::new(true),
@@ -541,7 +551,13 @@ impl Device {
         let mut restarts = 0;
         let mut rebuilt_at: Option<Instant> = None;
         loop {
-            match controls.recv_timeout(Duration::from_secs(1)) {
+            // Only watched while playing, else asleep until told something
+            let control = if playing {
+                controls.recv_timeout(Duration::from_secs(1))
+            } else {
+                controls.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match control {
                 Ok(Control::Play) => {
                     playing = true;
                     restarts = 0;
@@ -602,6 +618,11 @@ mod session {
             {
                 tracing::warn!("couldn't set the audio session category: {err:?}");
             }
+            // The most iOS allows, ~4096 frames. Fewer wakeups, and only
+            // playing, so the latency doesn't matter
+            if let Err(err) = session.setPreferredIOBufferDuration_error(0.093) {
+                tracing::warn!("couldn't set the audio buffer size: {err:?}");
+            }
         }
     }
 
@@ -630,6 +651,7 @@ mod tests {
             queue: Mutex::new(Queue::new(64)),
             prebuffer,
             capacity: 64,
+            refill: 32,
             space: Notify::new(),
             finished: Notify::new(),
             paused: AtomicBool::new(false),
@@ -686,6 +708,25 @@ mod tests {
         push(&shared, 3.0, 1);
         assert_eq!(pull(&shared, 2), [1.0, 3.0]);
         assert_eq!(shared.queue.lock().unwrap().segment, again);
+    }
+
+    /// Whether the decoder would wake now
+    async fn woken(shared: &Shared) -> bool {
+        tokio::select! {
+            biased;
+            _ = shared.space.notified() => true,
+            _ = std::future::ready(()) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn decoding_waits_for_the_queue_to_run_low() {
+        let shared = shared(0);
+        push(&shared, 1.0, 64);
+        pull(&shared, 16);
+        assert!(!woken(&shared).await);
+        pull(&shared, 16);
+        assert!(woken(&shared).await);
     }
 
     #[test]

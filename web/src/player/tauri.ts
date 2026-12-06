@@ -56,6 +56,13 @@ export class TauriBackend implements PlayerBackend {
 			.then((queue) => {
 				if (!queueUpdated) setQueue(queue);
 			}, console.error);
+
+		// Updates pause while the page is hidden, like with the screen off. Older apps don't know to
+		const visible = () => commands.pageVisible(!document.hidden).catch(() => {});
+		document.addEventListener('visibilitychange', visible);
+		visible();
+		// Positions come once a second, bars animate over that
+		document.documentElement.style.setProperty('--position-ms', '1000ms');
 	}
 
 	send(command: PlayerCommand) {

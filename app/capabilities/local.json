@@ -14,6 +14,7 @@
 		"allow-player-queue",
 		"allow-player-queue-view",
 		"allow-native-info",
+		"allow-page-visible",
 		"allow-downloads-status",
 		"allow-downloads-pin",
 		"allow-downloads-originals",

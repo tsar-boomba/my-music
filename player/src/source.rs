@@ -1,6 +1,7 @@
 //! A song streamed over http into a store of downloaded byte ranges.
 //! Readers share the store, so seeking or starting over reuses what's
-//! downloaded, and only missing bytes are fetched, ahead of the reader
+//! downloaded, and only missing bytes are fetched, ahead of the reader. In
+//! big pieces with nothing open in between, so the phone's radio can sleep
 
 use std::{
     collections::BTreeMap,
@@ -113,7 +114,7 @@ impl Store {
     pub async fn open(net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
         let mut tries = 1;
         let res = loop {
-            match request(&net, &url, 0, tries > 1).await {
+            match request(&net, &url, 0, None, tries > 1).await {
                 Ok(res) => break res,
                 Err(err) if tries < TRIES => {
                     tracing::debug!("opening {url} failed, try {tries}: {err}");
@@ -168,6 +169,11 @@ impl Store {
         state.downloaded_to(state.reader)
     }
 
+    /// The end of the downloaded run `pos` is in
+    pub fn downloaded_from(&self, pos: u64) -> u64 {
+        self.state.lock().unwrap().downloaded_to(pos)
+    }
+
     /// Makes sure the bytes after `pos`'s downloaded run are coming
     fn keep_downloading(self: &Arc<Self>, state: &mut State, pos: u64) {
         let end = state.downloaded_to(pos);
@@ -203,12 +209,21 @@ impl Store {
     }
 }
 
-/// `retry` after one failed, a new pool then in case it was a dead connection
-async fn request(net: &Net, url: &Url, from: u64, retry: bool) -> Result<Response, String> {
+/// Bytes `from..to`, `to` within the song since servers may not cut it
+/// short. `retry` after one failed, a new pool then in case it was a dead
+/// connection
+async fn request(
+    net: &Net,
+    url: &Url,
+    from: u64,
+    to: Option<u64>,
+    retry: bool,
+) -> Result<Response, String> {
     let client = if retry { net.fresh() } else { net.client() };
+    let last = to.map(|to| (to.max(from + 1) - 1).to_string());
     let send = client
         .get(url.clone())
-        .header(RANGE, format!("bytes={from}-"))
+        .header(RANGE, format!("bytes={from}-{}", last.unwrap_or_default()))
         .send();
     let res = tokio::time::timeout(ANSWER, send)
         .await
@@ -220,10 +235,17 @@ async fn request(net: &Net, url: &Url, from: u64, retry: bool) -> Result<Respons
     Ok(res)
 }
 
+/// Where a ranged response ends
+fn range_end(res: &Response) -> Option<u64> {
+    let range = res.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    let (_, last) = range.split_once('/')?.0.split_once('-')?;
+    Some(last.parse::<u64>().ok()? + 1)
+}
+
 /// Fills the store from `from` until it reaches bytes it already has or the
-/// end, waiting while it's far enough ahead of the reader. A dropped
-/// connection is picked up where it stopped, through the server after the
-/// first retry in case a redirect expired
+/// end. Fetches up to `ahead` past the reader, then waits for half of that to
+/// be read before the next piece. A dropped connection is picked up where it
+/// stopped, through the server after the first retry in case a redirect expired
 async fn download(
     store: Weak<Store>,
     id: u64,
@@ -255,8 +277,22 @@ async fn download(
         let mut body = match res.take() {
             Some(res) => res,
             None => {
+                // Wait for room for a big piece
+                let to = loop {
+                    let room = taken.notified();
+                    let Some(store) = store.upgrade() else {
+                        return;
+                    };
+                    let reader = store.state.lock().unwrap().reader;
+                    let ahead = store.ahead.load(Ordering::Relaxed);
+                    if at < reader + ahead / 2 {
+                        break (reader + ahead).min(len);
+                    }
+                    drop(store);
+                    room.await;
+                };
                 let url = if tries == 0 { &url } else { &origin };
-                match request(&net, url, at, tries > 0).await {
+                match request(&net, url, at, Some(to), tries > 0).await {
                     Ok(res)
                         if res.status() == StatusCode::PARTIAL_CONTENT
                             || (at == 0 && res.status() == StatusCode::OK) =>
@@ -276,22 +312,21 @@ async fn download(
                 }
             }
         };
+        // All of it when the server ignored the range
+        let end = range_end(&body).unwrap_or(len).min(len);
         loop {
-            // Wait for room before taking more off the network
-            loop {
-                let room = taken.notified();
+            // Far enough ahead with no end in sight, hang up and come back later
+            {
                 let Some(store) = store.upgrade() else {
                     return;
                 };
                 let reader = store.state.lock().unwrap().reader;
-                if at < reader + store.ahead.load(Ordering::Relaxed) {
+                if at >= reader + store.ahead.load(Ordering::Relaxed) {
                     break;
                 }
-                drop(store);
-                room.await;
             }
             let chunk = match body.chunk().await {
-                Ok(None) if at < len => Err("the connection ended early".to_string()),
+                Ok(None) if at < end => Err("the connection ended early".to_string()),
                 res => res.map_err(|e| e.to_string()),
             };
             let chunk = match chunk {
@@ -316,7 +351,9 @@ async fn download(
             }
             // Stop at the end, or where downloaded bytes start
             let next = state.chunks.range(at..).next().map(|(&start, _)| start);
-            let mut finished = chunk.is_none();
+            // The piece asked for came, maybe not all of the song
+            let piece_done = chunk.is_none();
+            let mut finished = piece_done && (at >= len || next == Some(at));
             if let Some(mut bytes) = chunk {
                 if let Some(next) = next
                     && at + bytes.len() as u64 >= next
@@ -340,6 +377,9 @@ async fn download(
             store.arrived.notify_one();
             if finished {
                 return;
+            }
+            if piece_done {
+                break;
             }
         }
     }
@@ -440,29 +480,37 @@ mod tests {
 
     const BODY: &[u8] = b"the whole song, byte by byte";
 
+    /// Ranges asked for, last byte included
+    type Asked = Arc<Mutex<Vec<(usize, usize)>>>;
+
     /// Answers range requests for `BODY`, or a url nothing answers when `up` is false
-    async fn server(up: bool) -> Url {
+    async fn server(up: bool) -> (Url, Asked) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/song", listener.local_addr().unwrap())).unwrap();
+        let asked = Asked::default();
         if !up {
-            return url;
+            return (url, asked);
         }
+        let log = asked.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                let log = log.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0; 4096];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                    let from: usize = request
+                    let (from, to) = request
                         .lines()
                         .find_map(|l| l.strip_prefix("range: bytes="))
-                        .and_then(|r| r.trim_end_matches('-').parse().ok())
-                        .unwrap_or(0);
-                    let part = &BODY[from..];
+                        .and_then(|r| r.split_once('-'))
+                        .map(|(from, to)| (from.parse().unwrap(), to.parse().ok()))
+                        .unwrap_or((0, None));
+                    let to = to.unwrap_or(BODY.len() - 1);
+                    log.lock().unwrap().push((from, to));
+                    let part = &BODY[from..=to];
                     let head = format!(
-                        "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{}\r\nconnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{to}/{}\r\nconnection: close\r\n\r\n",
                         part.len(),
-                        BODY.len() - 1,
                         BODY.len()
                     );
                     socket.write_all(head.as_bytes()).await.ok();
@@ -470,19 +518,23 @@ mod tests {
                 });
             }
         });
-        url
+        (url, asked)
     }
 
     /// Nothing downloaded, and a download that failed a while ago
     fn failed_earlier(url: Url) -> Arc<Store> {
+        fresh(url, AHEAD, Some("the network was down".into()))
+    }
+
+    fn fresh(url: Url, ahead: u64, error: Option<String>) -> Arc<Store> {
         Arc::new(Store {
             net: Arc::new(Net::new(reqwest::Client::new)),
             origin: url.clone(),
             url,
             len: BODY.len() as u64,
-            ahead: AtomicU64::new(AHEAD),
+            ahead: AtomicU64::new(ahead),
             state: Mutex::new(State {
-                error: Some("the network was down".into()),
+                error,
                 ..Default::default()
             }),
             arrived: Arc::default(),
@@ -492,20 +544,40 @@ mod tests {
 
     #[tokio::test]
     async fn an_old_error_downloads_again() {
-        let store = failed_earlier(server(true).await);
+        let store = failed_earlier(server(true).await.0);
+        assert_eq!(read_all(&store, 64).await, BODY);
+    }
+
+    async fn read_all(store: &Arc<Store>, at_once: usize) -> Vec<u8> {
         let mut reader = store.reader();
         let mut got = Vec::new();
-        let mut buf = [0; 64];
+        let mut buf = vec![0; at_once];
         while got.len() < BODY.len() {
-            let n = reader.read(&mut buf).await.expect("downloads again");
+            let n = reader.read(&mut buf).await.expect("downloads");
             got.extend_from_slice(&buf[..n]);
         }
-        assert_eq!(got, BODY);
+        got
+    }
+
+    #[tokio::test]
+    async fn downloads_in_big_pieces() {
+        let (url, asked) = server(true).await;
+        let store = fresh(url, 8, None);
+        assert_eq!(read_all(&store, 1).await, BODY);
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.len() > 1, "{asked:?}");
+        let mut next = 0;
+        for (from, to) in asked {
+            assert_eq!(from, next, "in order");
+            // At least half of `ahead`, or the rest of the song
+            assert!(to - from + 1 > 4 || to == BODY.len() - 1, "{from}-{to}");
+            next = to + 1;
+        }
     }
 
     #[tokio::test]
     async fn failing_again_is_an_error() {
-        let store = failed_earlier(server(false).await);
+        let store = failed_earlier(server(false).await.0);
         let mut buf = [0; 64];
         assert!(store.reader().read(&mut buf).await.is_err());
     }

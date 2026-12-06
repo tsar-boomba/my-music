@@ -1,8 +1,10 @@
 import { style } from '@vanilla-extract/css';
 import { hover, line } from '../../theme.css';
 
-/** How often the web player reports the position, bars animate over it */
-const POSITION_MS = 250;
+/** How often the position comes, bars animate over it. The app's player sets its own */
+const POSITION_MS = 'var(--position-ms, 250ms)';
+/** Moved by transform, so animating it needs no layout */
+const MOVING = `transform ${POSITION_MS} linear`;
 
 export const bar = style({
 	display: 'grid',
@@ -28,20 +30,31 @@ export const scrubber = style({
 	},
 });
 
+/** Spans the bar, moved along by the played fraction */
+export const thumbTrack = style({
+	position: 'absolute',
+	inset: 0,
+	pointerEvents: 'none',
+	transition: MOVING,
+	selectors: {
+		[`${scrubber}[data-dragging] &`]: { transition: 'none' },
+	},
+});
+
 export const thumb = style({
 	position: 'absolute',
 	top: '50%',
+	left: 0,
 	width: 12,
 	height: 12,
 	borderRadius: '50%',
 	background: 'var(--mantine-primary-color-filled)',
 	transform: 'translate(-50%, -50%) scale(0)',
-	transition: `transform 100ms, left ${POSITION_MS}ms linear`,
+	transition: 'transform 100ms',
 	selectors: {
 		[`${scrubber}:hover &, ${scrubber}[data-dragging] &, ${scrubber}[data-touch] &`]: {
 			transform: 'translate(-50%, -50%) scale(1)',
 		},
-		[`${scrubber}[data-dragging] &`]: { transition: 'none' },
 	},
 });
 
@@ -61,9 +74,10 @@ export const buffered = style({
 
 export const played = style({
 	position: 'absolute',
-	inset: '0 auto 0 0',
+	inset: 0,
+	transformOrigin: 'left',
 	backgroundColor: 'var(--mantine-primary-color-filled)',
-	transition: `width ${POSITION_MS}ms linear`,
+	transition: MOVING,
 	selectors: {
 		[`${scrubber}[data-dragging] &`]: { transition: 'none' },
 	},
@@ -101,9 +115,11 @@ export const miniProgress = style({
 	position: 'absolute',
 	top: -1,
 	left: 0,
+	width: '100%',
 	height: 2,
+	transformOrigin: 'left',
 	backgroundColor: 'var(--mantine-primary-color-filled)',
-	transition: `width ${POSITION_MS}ms linear`,
+	transition: MOVING,
 });
 
 /** Pulled down by hand to close */

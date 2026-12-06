@@ -9,6 +9,7 @@ fn main() {
             "player_queue",
             "player_queue_view",
             "native_info",
+            "page_visible",
             "downloads_status",
             "downloads_pin",
             "downloads_originals",
