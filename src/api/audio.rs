@@ -148,8 +148,9 @@ pub fn populate_from_meta(meta: &mut ParsedMetadata, parsed_meta: &MetadataConta
         matches!(t, StandardTag::TrackTitle(_))
     })
     .map(Arc::from);
-    meta.album =
-        get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::Album(_))).map(Arc::from);
+    let album =
+        get_string_tag(&parsed_meta.tags, |t| matches!(t, StandardTag::Album(_))).map(album_name);
+    meta.album = album.as_ref().map(|(name, _)| Arc::from(name.as_str()));
     meta.album_cover = parsed_meta.visuals.iter().find_map(|v| {
         let media_type = v.media_type.as_deref().unwrap_or_default();
         tracing::debug!("Found visual: {}", media_type);
@@ -183,7 +184,8 @@ pub fn populate_from_meta(meta: &mut ParsedMetadata, parsed_meta: &MetadataConta
     meta.disc_no = number(|t| match t {
         StandardTag::DiscNumber(n) => Some(*n),
         _ => None,
-    });
+    })
+    .or(album.and_then(|(_, disc)| disc));
     // Years and dates like "2024-05-01" or "20240501"
     meta.year = parsed_meta.tags.iter().find_map(|t| match t.std.as_ref()? {
         StandardTag::ReleaseYear(y) | StandardTag::RecordingYear(y) => Some(i64::from(*y)),
@@ -242,6 +244,85 @@ fn parse_artists(tags: &[Tag], title: Option<&str>) -> Vec<String> {
     names
 }
 
+/// Each disc's songs tagged as their own album, like "Name Disc 01" or
+/// "Name [CD 2]", land in one with the disc number. Of names joined by ";",
+/// one without a disc is the whole release's
+fn album_name(raw: &str) -> (String, Option<i64>) {
+    let parts: Vec<&str> = raw.split(';').map(str::trim).collect();
+    let discs: Vec<Option<(&str, i64)>> = parts.iter().map(|p| without_disc(p)).collect();
+    let Some(disc) = discs.iter().flatten().map(|(_, d)| *d).next() else {
+        return (raw.trim().to_string(), None);
+    };
+    let name = parts
+        .iter()
+        .zip(&discs)
+        .find(|(p, d)| d.is_none() && !p.is_empty())
+        .map(|(p, _)| *p)
+        .or_else(|| discs.iter().flatten().map(|(name, _)| *name).next())
+        .unwrap_or(raw);
+    (name.to_string(), Some(disc))
+}
+
+/// The name before a disc at its end, and the disc's number
+fn without_disc(name: &str) -> Option<(&str, i64)> {
+    let name = name.trim_end();
+    let (base, disc) = match name.chars().last()? {
+        close @ (')' | ']' | '}') => {
+            let open = match close {
+                ')' => '(',
+                ']' => '[',
+                _ => '{',
+            };
+            let start = name.rfind(open)?;
+            let (at, disc) = disc_at_end(name[start + 1..name.len() - 1].trim())?;
+            (at == 0).then_some((&name[..start], disc))?
+        }
+        _ => {
+            let (at, disc) = disc_at_end(name)?;
+            (&name[..at], disc)
+        }
+    };
+    let base = base.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | ',' | '_' | '/' | '|' | '~')
+    });
+    (!base.trim().is_empty() && disc > 0).then_some((base.trim(), disc))
+}
+
+/// Where "Disc 2", "CD1" or "Disk 1 of 3" starts at the end, and its number
+fn disc_at_end(s: &str) -> Option<(usize, i64)> {
+    fn digits_at_end(s: &str) -> Option<(&str, i64)> {
+        let rest = s.trim_end_matches(|c: char| c.is_ascii_digit());
+        let n = s[rest.len()..].parse().ok()?;
+        Some((rest, n))
+    }
+    let (mut rest, mut disc) = digits_at_end(s.trim_end())?;
+    // "1 of 3", "1/3"
+    let before = rest.trim_end();
+    let lower = before.to_ascii_lowercase();
+    let of = if lower.ends_with(" of") {
+        Some(&before[..before.len() - 2])
+    } else {
+        before.strip_suffix('/')
+    };
+    if let Some(of) = of
+        && let Some((r, d)) = digits_at_end(of.trim_end())
+        && r.len() < of.trim_end().len()
+    {
+        (rest, disc) = (r, d);
+    }
+    let rest = rest.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '#'));
+    let lower = rest.to_ascii_lowercase();
+    let keyword = ["disc", "disk", "cd"]
+        .into_iter()
+        .find(|k| lower.ends_with(k))?;
+    let at = rest.len() - keyword.len();
+    // A word of its own, not the end of one like "ABCD1"
+    if rest[..at].chars().last().is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    Some((at, disc))
+}
+
 pub fn get_string_tag(tags: &[Tag], is_key: impl Fn(&StandardTag) -> bool) -> Option<&str> {
     tags.iter()
         .find(|t| t.std.as_ref().is_some_and(&is_key))
@@ -249,4 +330,39 @@ pub fn get_string_tag(tags: &[Tag], is_key: impl Fn(&StandardTag) -> bool) -> Op
             RawValue::String(v) => Some(v.as_str()),
             _ => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::album_name;
+
+    #[test]
+    fn album_names_without_discs() {
+        let name = |raw| album_name(raw);
+        assert_eq!(
+            name(
+                "Dragon Quest Symphonic Suite I - IX Disc 01;Dragon Quest Symphonic Suite Scene-Separated I~IX"
+            ),
+            (
+                "Dragon Quest Symphonic Suite Scene-Separated I~IX".into(),
+                Some(1)
+            )
+        );
+        assert_eq!(name("Name Disc 10"), ("Name".into(), Some(10)));
+        assert_eq!(name("Name - Disc 2"), ("Name".into(), Some(2)));
+        assert_eq!(name("Name CD1"), ("Name".into(), Some(1)));
+        assert_eq!(name("Name (Disc 2)"), ("Name".into(), Some(2)));
+        assert_eq!(name("Name [CD 3]"), ("Name".into(), Some(3)));
+        assert_eq!(name("Name: disk 2 of 3"), ("Name".into(), Some(2)));
+        assert_eq!(name("Name, Disc #2"), ("Name".into(), Some(2)));
+        assert_eq!(name("Name (Disc 1/2)"), ("Name".into(), Some(1)));
+        assert_eq!(name("Name Disc 01;Name Disc 01"), ("Name".into(), Some(1)));
+        // Not a disc
+        assert_eq!(name("ABCD1"), ("ABCD1".into(), None));
+        assert_eq!(name("Disc 2"), ("Disc 2".into(), None));
+        assert_eq!(name("Greatest Hits CD"), ("Greatest Hits CD".into(), None));
+        assert_eq!(name("Live (2011)"), ("Live (2011)".into(), None));
+        assert_eq!(name("Love; Hate"), ("Love; Hate".into(), None));
+        assert_eq!(name("Vol. 2"), ("Vol. 2".into(), None));
+    }
 }
