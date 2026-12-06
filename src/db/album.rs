@@ -13,6 +13,11 @@ pub struct Album {
     pub year: Option<i64>,
     pub link: Option<String>,
     pub cover_asset_id: Option<i64>,
+    /// Only to find it again, not sent
+    #[allow(dead_code)]
+    #[serde(skip)]
+    #[ts(skip)]
+    pub musicbrainz_release_id: Option<String>,
     #[ts(type = "string")]
     #[sqlx(try_from = "jiff_sqlx::DateTime")]
     pub created_at: jiff::civil::DateTime,

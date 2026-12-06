@@ -191,6 +191,8 @@ pub struct CdImportStatus {
     running: bool,
     /// Once it's made
     album_id: Option<i64>,
+    /// The album was made by another disc of the release
+    joined: bool,
     title: String,
     tracks: Vec<CdTrackStatus>,
     /// Why it stopped early
@@ -440,6 +442,7 @@ pub async fn cd_import(
         *s = CdImportStatus {
             running: true,
             album_id: None,
+            joined: false,
             title: request.title.trim().to_string(),
             tracks: request
                 .tracks
@@ -524,12 +527,14 @@ impl Job {
             }),
             _ => None,
         };
-        let album_id = self
-            .server
-            .create_album(&self.import.title, &self.import.artists, self.import.year)
-            .await?;
-        state.update(&self.app, |s| s.album_id = Some(album_id));
-        if let Some(cover) = &cover
+        let (album_id, existed) = self.server.create_album(&self.import).await?;
+        state.update(&self.app, |s| {
+            s.album_id = Some(album_id);
+            s.joined = existed;
+        });
+        // Another disc's album keeps the cover it has
+        if !existed
+            && let Some(cover) = &cover
             && let Err(err) = self.server.album_cover(album_id, cover).await
         {
             tracing::warn!("couldn't set the album's cover: {err}");
@@ -726,6 +731,12 @@ struct SessionFile {
 }
 
 #[derive(Deserialize)]
+struct CreatedAlbum {
+    id: i64,
+    existed: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommitState {
     commit_error: Option<String>,
@@ -771,16 +782,18 @@ impl Server {
         })
     }
 
-    async fn create_album(
-        &self,
-        title: &str,
-        artists: &[String],
-        year: Option<i32>,
-    ) -> Result<i64, String> {
-        let body = serde_json::json!({ "title": title.trim(), "artists": artists, "year": year });
+    /// Its id, and whether another disc of the release made it before
+    async fn create_album(&self, import: &CdImport) -> Result<(i64, bool), String> {
+        let body = serde_json::json!({
+            "title": import.title.trim(),
+            "artists": import.artists,
+            "year": import.year,
+            "releaseId": import.release_id,
+        });
         let url = self.url("/albums")?;
         let res = self.send(|c| c.post(url.clone()).json(&body)).await?;
-        res.json().await.map_err(|e| e.to_string())
+        let created: CreatedAlbum = res.json().await.map_err(|e| e.to_string())?;
+        Ok((created.id, created.existed))
     }
 
     async fn album_cover(&self, album_id: i64, cover: &Picture) -> Result<(), String> {

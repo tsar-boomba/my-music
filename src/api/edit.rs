@@ -2,7 +2,7 @@
 
 use axum::{Json, body::Bytes, extract};
 use axum_extra::extract::CookieJar;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     ApiError,
@@ -404,24 +404,106 @@ pub struct NewAlbum {
     artists: Vec<String>,
     #[ts(optional)]
     year: Option<i64>,
+    /// The MusicBrainz release, another disc of it joins its album
+    #[ts(optional)]
+    release_id: Option<String>,
 }
 
-/// Always a new album, even with a title another has, so songs added to it
-/// one at a time land together. Returns its id
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/CreatedAlbum.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedAlbum {
+    id: i64,
+    /// Another disc of the release made it before
+    existed: bool,
+}
+
+/// An album with no release yet, this title and exactly these artists
+async fn same_album(
+    title: &str,
+    artists: &[String],
+    conn: &mut Conn,
+) -> Result<Option<i64>, ApiError> {
+    let names = |names: &mut dyn Iterator<Item = &str>| {
+        let mut names: Vec<String> = names.map(|n| n.trim().to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let wanted = names(&mut artists.iter().map(String::as_str));
+    let ids = sqlx::query_scalar!(
+        "SELECT id FROM albums WHERE title = $1 COLLATE NOCASE AND musicbrainz_release_id IS NULL ORDER BY id",
+        title
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| db::Error::Select("albums", e))?;
+    for id in ids {
+        let theirs = sqlx::query_scalar!(
+            "SELECT artists.name FROM album_artists JOIN artists ON artists.id = album_artists.artist_id WHERE album_artists.album_id = $1",
+            id
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db::Error::Select("album_artists", e))?;
+        if names(&mut theirs.iter().map(String::as_str)) == wanted {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// A new album, even with a title another has, so songs added to it one at a
+/// time land together. One of the same release is used instead, for its other
+/// discs
 pub async fn create_album(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
     Json(new): Json<NewAlbum>,
-) -> Result<Json<i64>, ApiError> {
+) -> Result<Json<CreatedAlbum>, ApiError> {
     authenticate_admin(&state, &cookies).await?;
     let title = non_empty("title", &new.title)?;
+    let release_id = new
+        .release_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
     let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
+    if let Some(release_id) = release_id {
+        if let Some(id) = sqlx::query_scalar!(
+            "SELECT id FROM albums WHERE musicbrainz_release_id = $1 LIMIT 1",
+            release_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Select("albums", e))?
+        {
+            return Ok(Json(CreatedAlbum { id, existed: true }));
+        }
+        // Imported before albums kept their release: the same title and
+        // artists, then it's this release from now on
+        if let Some(id) = same_album(&title, &new.artists, &mut tx).await? {
+            sqlx::query!(
+                "UPDATE albums SET musicbrainz_release_id = $1 WHERE id = $2",
+                release_id,
+                id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Update("albums", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| db::Error::Transaction("albums", e))?;
+            return Ok(Json(CreatedAlbum { id, existed: true }));
+        }
+    }
     let album_id = sqlx::query!(
-        "INSERT INTO albums (title, year) VALUES ($1, $2)",
+        "INSERT INTO albums (title, year, musicbrainz_release_id) VALUES ($1, $2, $3)",
         title,
-        new.year
+        new.year,
+        release_id
     )
     .execute(&mut *tx)
     .await
@@ -446,7 +528,10 @@ pub async fn create_album(
     tx.commit()
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
-    Ok(Json(album_id))
+    Ok(Json(CreatedAlbum {
+        id: album_id,
+        existed: false,
+    }))
 }
 
 /// An image as the album's cover, replacing what it had

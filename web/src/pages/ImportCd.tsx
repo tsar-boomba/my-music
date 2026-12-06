@@ -126,12 +126,13 @@ const Progressing = ({ status, cover }: { status: CdImportStatus; cover: File | 
 	useEffect(() => {
 		if (added) mutate();
 	}, [added, mutate]);
-	// A cover chosen here goes on once the album exists
+	// A cover chosen here goes on once the album exists. Another disc's
+	// album keeps its own
 	useEffect(() => {
-		if (!cover || !status.albumId || coverSent.current === status.albumId) return;
+		if (!cover || !status.albumId || status.joined || coverSent.current === status.albumId) return;
 		coverSent.current = status.albumId;
 		uploadAlbumCover(status.albumId, cover).then(() => mutate(), console.error);
-	}, [cover, status.albumId, mutate]);
+	}, [cover, status.albumId, status.joined, mutate]);
 
 	return (
 		<Stack gap='sm'>
@@ -151,6 +152,11 @@ const Progressing = ({ status, cover }: { status: CdImportStatus; cover: File | 
 					)
 				)}
 			</Group>
+			{status.joined && (
+				<Text size='sm' c='dimmed'>
+					Adding to the album another disc of this release made.
+				</Text>
+			)}
 			{status.error && <Text c='red'>{status.error}</Text>}
 			<Stack gap={0}>
 				{status.tracks.map((t) => (

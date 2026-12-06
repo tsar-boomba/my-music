@@ -106,6 +106,8 @@ export type CdImportStatus = {
 	running: boolean,
 	/**  Once it's made */
 	albumId: number | null,
+	/**  The album was made by another disc of the release */
+	joined: boolean,
 	title: string,
 	tracks: CdTrackStatus[],
 	/**  Why it stopped early */
