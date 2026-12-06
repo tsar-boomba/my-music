@@ -19,6 +19,8 @@ fn main() {
             "go_offline",
             "current_server",
             "change_server",
+            "server_unreachable",
+            "page_timing",
             "cd_drives",
             "cd_disc",
             "cd_release",

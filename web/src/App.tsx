@@ -10,10 +10,16 @@ import { theme } from './theme';
 import { Outlet, useLocation } from 'react-router';
 import { Layout } from './components/Layout';
 import { NativeTheme } from './components/NativeTheme';
+import { useEffect } from 'react';
+import { startupMark } from './utils/startup';
 
 export default function App() {
 	const location = useLocation();
 	const mobile = useIsMobile();
+	// Once it's drawn
+	useEffect(() => {
+		requestAnimationFrame(() => startupMark('first render'));
+	}, []);
 
 	if (location.pathname === '/login') {
 		return (

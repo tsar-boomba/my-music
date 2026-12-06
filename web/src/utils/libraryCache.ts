@@ -2,6 +2,7 @@ import { apiUrl } from '../api';
 import { OFFLINE } from '../inApp';
 import { Library } from '../types/Library';
 import { mutate } from 'swr';
+import { startupMark } from './startup';
 
 // Last library seen, in IndexedDB, so a reload shows it while the fresh one loads
 const DB_NAME = 'my-music';
@@ -71,6 +72,7 @@ export const libraryFetcher = async (path: string): Promise<Library> => {
 	if (res.status === 401) clearCachedLibrary();
 	if (!res.ok) throw new Error(`Bad response ${res.status}`);
 	const library: Library = await res.json();
+	startupMark('library');
 	const etag = res.headers.get('etag');
 	if (!etag || etag !== savedEtag) {
 		savedEtag = etag;

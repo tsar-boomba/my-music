@@ -14,6 +14,9 @@ import { Playlist } from './pages/Playlist.tsx';
 import { authFetcher } from './utils/useAuth.ts';
 import { OFFLINE } from './inApp.ts';
 import { libraryFetcher, loadCachedLibrary } from './utils/libraryCache.ts';
+import { startupMark } from './utils/startup.ts';
+
+startupMark('script');
 
 // Same keys and fetchers as useAuth and useLibrary, so these requests are reused.
 // Their hooks handle failures
@@ -35,7 +38,8 @@ const login = page(() => import('./pages/Login.tsx'), 'Login');
 const importCd = page(() => import('./pages/ImportCd.tsx'), 'ImportCd');
 
 // The saved library first, so the first render can show it
-loadCachedLibrary().then(() =>
+loadCachedLibrary().then(() => {
+	startupMark('cached library');
 	ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
 		<React.StrictMode>
 			<BrowserRouter>
@@ -56,5 +60,5 @@ loadCachedLibrary().then(() =>
 				</Routes>
 			</BrowserRouter>
 		</React.StrictMode>,
-	),
-);
+	);
+});

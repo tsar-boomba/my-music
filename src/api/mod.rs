@@ -12,6 +12,7 @@ mod users;
 mod yt_dlp;
 
 use std::{
+    io,
     ops::{Bound, RangeBounds},
     sync::Arc,
     time::Duration,
@@ -19,7 +20,7 @@ use std::{
 
 use auth::{AUTH_COOKIE, authenticate};
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract,
     extract::DefaultBodyLimit,
@@ -32,7 +33,7 @@ use http::{
     HeaderMap, StatusCode,
     header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, LOCATION},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
 
 use crate::{
@@ -41,8 +42,8 @@ use crate::{
     db::{Asset, Track, track::pick_rendition},
 };
 
-pub use uploads::spawn_cleanup as spawn_upload_cleanup;
 use uploads::DEFAULT_BACKEND;
+pub use uploads::spawn_cleanup as spawn_upload_cleanup;
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -50,11 +51,52 @@ pub struct State {
     sqlite: Pool<Sqlite>,
 }
 
+/// The web app's files, for the native app to keep a copy it starts from
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/WebBuild.ts")]
+pub struct WebBuild {
+    /// Paths from the root, as they're served. Compressed copies under their
+    /// own name
+    files: Vec<String>,
+}
+
+async fn web_build(
+    extract::State(state): extract::State<State>,
+) -> Result<Json<WebBuild>, ApiError> {
+    let root = state.config.web_dir.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(&root) else {
+                    continue;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                files.push(rel.strip_suffix(".gz").unwrap_or(&rel).to_string());
+            }
+        }
+        files.sort();
+        files.dedup();
+        std::io::Result::Ok(files)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    Ok(Json(WebBuild { files }))
+}
+
 pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Result<Router> {
     let state = State { config, sqlite };
     let router = Router::new()
         .route("/login", post(auth::login))
         .route("/check-auth", get(auth::check_auth))
+        .route("/web-build", get(web_build))
         .route("/library", get(crud::get_library))
         .route("/uploads", get(uploads::list).post(uploads::create))
         .route("/uploads/{id}", get(uploads::get).delete(uploads::delete))

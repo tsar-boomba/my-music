@@ -2,7 +2,7 @@ import { User } from '../types/User';
 import { apiUrl } from '../api';
 import useSWR from 'swr';
 import { useNavigate } from 'react-router';
-import { OFFLINE } from '../inApp';
+import { IN_APP, OFFLINE } from '../inApp';
 import { offlineFetch } from '../api/offline';
 import { clearSaved } from './saved';
 
@@ -18,9 +18,23 @@ const savedUser = (): User | undefined => {
 };
 const cachedUser = savedUser();
 
+// The app serves the page itself, so the first check is the first time the
+// server's asked. Not there, the app goes offline or back to setup
+let checked = false;
+const firstCheck = (res: Response) => {
+	if (checked) return false;
+	checked = true;
+	if (!IN_APP || !res.headers.get('x-my-music-offline')) return false;
+	import('../player/bindings')
+		.then(({ commands }) => commands.serverUnreachable())
+		.catch(console.error);
+	return true;
+};
+
 export const authFetcher = (url: string): Promise<User | undefined> =>
 	OFFLINE ? offlineFetch<User>('/check-auth') : fetch(url, { credentials: 'include' }).then(
 		(res) => {
+			if (firstCheck(res)) return undefined;
 			if (res.status === 401) {
 				localStorage.removeItem(USER_KEY);
 				clearSaved();

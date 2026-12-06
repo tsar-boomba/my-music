@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-page-timing"
+description = "Enables the page_timing command without any pre-configured scope."
+commands.allow = ["page_timing"]
+
+[[permission]]
+identifier = "deny-page-timing"
+description = "Denies the page_timing command without any pre-configured scope."
+commands.deny = ["page_timing"]

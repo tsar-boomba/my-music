@@ -437,7 +437,7 @@ pub async fn cd_import(
     }
     let (net, server) = {
         let native = crate::native(&app, &window, &player, true).await?;
-        (native.api.clone(), native.cookies.server.clone())
+        (native.remote.net.clone(), native.remote.server.clone())
     };
     let server = Server { net, base: server };
     let dir = app

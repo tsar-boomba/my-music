@@ -34,6 +34,13 @@ export const commands = {
 	currentServer: (options?: InvokeOptions) => __TAURI_INVOKE<ServerSetup>("current_server", undefined, options),
 	/**  Back to the setup page, to pick another server */
 	changeServer: (options?: InvokeOptions) => __TAURI_INVOKE<null>("change_server", undefined, options),
+	/**
+	 *  The page couldn't reach the server as it started: the offline one if
+	 *  something's downloaded, else setup to pick another
+	 */
+	serverUnreachable: (options?: InvokeOptions) => __TAURI_INVOKE<null>("server_unreachable", undefined, options),
+	/**  How long the page took to get somewhere, to the log */
+	pageTiming: (what: string, ms: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("page_timing", { what, ms }, options),
 	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
 	/**  Reads the disc's track list and finds the releases it could be */
 	cdDisc: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<CdDisc>("cd_disc", { drive }, options),

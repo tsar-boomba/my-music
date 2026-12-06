@@ -1,5 +1,5 @@
 import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { OFFLINE } from '../../inApp';
 import { TbX } from 'react-icons/tb';
 import { useLibrary } from '../../utils/maps';
@@ -13,6 +13,14 @@ export const Downloads = () => {
 	const { library } = useLibrary();
 	const { data: playlists } = usePlaylists();
 	const [offlineError, setOfflineError] = useState('');
+	// The app serves the page, so it's the app that knows the server
+	const [server, setServer] = useState(location.host);
+	useEffect(() => {
+		import('../../player/bindings')
+			.then(({ commands }) => commands.currentServer())
+			.then((setup) => setup.server && setServer(new URL(setup.server).host))
+			.catch(() => {});
+	}, []);
 	if (!status) return null;
 
 	const changeServer = async () => {
@@ -61,7 +69,7 @@ export const Downloads = () => {
 	return (
 		<Stack align='center' p='md' maw={500} mx='auto'>
 			<Group gap='xs'>
-				<Text c='dimmed'>{OFFLINE ? 'Offline' : `Connected to ${location.host}`}</Text>
+				<Text c='dimmed'>{OFFLINE ? 'Offline' : `Connected to ${server}`}</Text>
 				<Button size='xs' variant='light' color='gray' onClick={changeServer}>
 					Change Server
 				</Button>

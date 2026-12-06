@@ -1,18 +1,14 @@
 //! The server's web app in a native window, with playback by the native
 //! player so it keeps going in the background
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use my_music_player::{
     Player, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem, QueueView,
     downloads::{DownloadStatus, Downloads, Pin},
     net::Net,
 };
-use reqwest::{Client, cookie::CookieStore, header::HeaderValue};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Manager, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -22,6 +18,14 @@ use tauri_specta::Event;
 
 #[cfg(desktop)]
 mod cd;
+mod local;
+
+/// When the app started, for how long starting takes
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn since_start() -> Duration {
+    STARTED.get().map(|s| s.elapsed()).unwrap_or_default()
+}
 
 const WINDOW: &str = "main";
 
@@ -76,7 +80,9 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     go_online,
                     go_offline,
                     current_server,
-                    change_server
+                    change_server,
+                    server_unreachable,
+                    page_timing
                     $($command)*
                 ])
                 .events(tauri_specta::collect_events![
@@ -142,31 +148,12 @@ fn save(app: &AppHandle, saved: &Saved) -> Result<(), String> {
     std::fs::write(path, serde_json::to_vec_pretty(saved).unwrap()).map_err(|e| e.to_string())
 }
 
-/// The webview's login cookies, sent only to the server. Never to redirects
-/// like presigned S3 urls
-struct ServerCookies {
-    server: Url,
-    header: Mutex<Option<HeaderValue>>,
-}
-
-impl CookieStore for ServerCookies {
-    fn set_cookies(&self, _: &mut dyn Iterator<Item = &HeaderValue>, _: &Url) {}
-
-    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        (url.origin() == self.server.origin())
-            .then(|| self.header.lock().unwrap().clone())
-            .flatten()
-    }
-}
-
-/// The player and downloads, sharing the login
+/// The player and downloads, sharing the app's login
 struct Native {
     player: Player,
     downloads: Arc<Downloads>,
-    cookies: Arc<ServerCookies>,
-    /// Logged in as the page, for the server's api
-    #[cfg_attr(mobile, allow(dead_code))]
-    api: Arc<Net>,
+    /// The server, its login and connections
+    remote: Arc<local::Remote>,
 }
 
 /// Made for the first command, once the server is known
@@ -178,8 +165,9 @@ struct PageVisible(tokio::sync::watch::Sender<bool>);
 
 type NativeGuard<'a> = tokio::sync::MappedMutexGuard<'a, Native>;
 
-/// The player and downloads, made on first use. `login` reads the webview's
-/// cookies again, for a new queue or downloads, which pick up logins and logouts
+/// The player and downloads, made on first use. In dev the page is the Vite
+/// server's, which keeps the login, so `login` reads it again for a new queue
+/// or downloads
 async fn native<'a>(
     app: &AppHandle,
     window: &WebviewWindow,
@@ -192,12 +180,10 @@ async fn native<'a>(
         *guard = Some(spawn_native(app)?);
     }
     let native = tokio::sync::MutexGuard::map(guard, |n| n.as_mut().expect("just made"));
-    if fresh || login {
-        let host = native.cookies.server.host_str().unwrap_or_default();
+    if tauri::is_dev() && (fresh || login) {
+        let host = native.remote.server.host_str().unwrap_or_default();
         match cookie_header(window, host).await {
-            Ok(header) => {
-                *native.cookies.header.lock().unwrap() = HeaderValue::from_str(&header).ok()
-            }
+            Ok(header) => native.remote.session.replace(&header),
             Err(err) => tracing::warn!("couldn't read the login: {err}"),
         }
     }
@@ -227,7 +213,9 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-offline-data")
         .permission("allow-go-online")
         .permission("allow-go-offline")
-        .permission("allow-change-server");
+        .permission("allow-change-server")
+        .permission("allow-server-unreachable")
+        .permission("allow-page-timing");
     #[cfg(desktop)]
     let capability = [
         "allow-cd-drives",
@@ -245,12 +233,25 @@ fn allow_remote(app: &AppHandle, server: &Url) {
     }
 }
 
-/// Starts the server's web app, letting it use the player
+/// The web app. In dev from the Vite server, else served by the app
 fn open_server(app: &AppHandle, server: &Url) -> Result<(), String> {
-    allow_remote(app, server);
+    if tauri::is_dev() {
+        allow_remote(app, server);
+        return match app.get_webview_window(WINDOW) {
+            Some(window) => window.navigate(server.clone()).map_err(|e| e.to_string()),
+            None => window(app, WebviewUrl::External(server.clone())),
+        };
+    }
+    open_local(app, "/")
+}
+
+/// A page the app serves, letting it use the player
+fn open_local(app: &AppHandle, path: &str) -> Result<(), String> {
+    let url = local::page_url(path);
+    allow_remote(app, &url);
     match app.get_webview_window(WINDOW) {
-        Some(window) => window.navigate(server.clone()).map_err(|e| e.to_string()),
-        None => window(app, WebviewUrl::External(server.clone())),
+        Some(window) => window.navigate(url).map_err(|e| e.to_string()),
+        None => window(app, WebviewUrl::CustomProtocol(url)),
     }
 }
 
@@ -265,6 +266,7 @@ fn window(app: &AppHandle, url: WebviewUrl) -> Result<(), String> {
     #[cfg(mobile)]
     let retry = resolve(app, &url);
     let window = builder.build().map_err(|e| e.to_string())?;
+    tracing::info!("window in {:?}", since_start());
     #[cfg(mobile)]
     if let Some(url) = retry {
         retry_first_load(window, url);
@@ -336,6 +338,7 @@ async fn set_server(
     if changed {
         // Stops what's playing, the next command starts over with this server
         state.0.lock().await.take();
+        local::server_changed(&app);
     }
     open_server(&app, &server)
 }
@@ -428,6 +431,22 @@ async fn player_send(
     // Held across reading cookies so commands stay in order
     let load = matches!(command, PlayerCommand::Load { .. });
     let native = native(&app, &window, &state, load).await?;
+    let mut command = command;
+    // The page's urls are on the app's pages, the player gets them from the server
+    if let PlayerCommand::Load { queue: items, .. } | PlayerCommand::Enqueue { items } =
+        &mut command
+    {
+        for item in items {
+            let urls = [
+                &mut item.artwork,
+                &mut item.sources.original,
+                &mut item.sources.opus,
+            ];
+            for url in urls.into_iter().flatten() {
+                local::to_server(url, &native.remote.server);
+            }
+        }
+    }
     native.player.send(command);
     Ok(())
 }
@@ -487,7 +506,7 @@ async fn downloaded_tracks(
 
 /// The webview's cookies for `host`, as a Cookie header. Matched here since
 /// wry's cookies_for_url drops every cookie for ip hosts
-async fn cookie_header(window: &WebviewWindow, host: &str) -> Result<String, String> {
+pub(crate) async fn cookie_header(window: &WebviewWindow, host: &str) -> Result<String, String> {
     let cookies = webview_cookies(window).await?;
     Ok(cookies
         .iter()
@@ -621,15 +640,7 @@ fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let Some(server) = load_saved(app).server else {
         return Ok(data.join("downloads"));
     };
-    let name: String = format!(
-        "{}-{}",
-        server.host_str().unwrap_or_default(),
-        server.port_or_known_default().unwrap_or_default()
-    )
-    .chars()
-    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-    .collect();
-    let dir = data.join(format!("downloads-{name}"));
+    let dir = data.join(format!("downloads-{}", local::server_key(&server)));
     // From before each server had its own, they're the server set up then
     let old = data.join("downloads");
     if !dir.exists() && old.exists() {
@@ -649,15 +660,15 @@ fn offline_url(app: &AppHandle) -> Url {
 }
 
 fn open_offline(app: &AppHandle) -> Result<(), String> {
-    let url = offline_url(app);
-    // In dev it's the Vite server, not bundled
-    if tauri::is_dev() {
-        allow_remote(app, &url);
+    if !tauri::is_dev() {
+        return open_local(app, "/?offline");
     }
+    // In dev it's the Vite server, not bundled
+    let url = offline_url(app);
+    allow_remote(app, &url);
     match app.get_webview_window(WINDOW) {
         Some(window) => window.navigate(url).map_err(|e| e.to_string()),
-        None if tauri::is_dev() => window(app, WebviewUrl::External(url)),
-        None => window(app, WebviewUrl::App("index.html".into())),
+        None => window(app, WebviewUrl::External(url)),
     }
 }
 
@@ -673,30 +684,27 @@ async fn reachable(server: &Url) -> bool {
     client.get(url).send().await.is_ok()
 }
 
-/// The server's page, or the offline one when it can't be reached and
-/// something's downloaded
-/// The server's page. When it can't be reached, the offline one if something's
-/// downloaded, else setup to pick another
-fn open_start(app: &AppHandle, server: Url) -> Result<(), String> {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let opened = if std::env::var_os("MY_MUSIC_OFFLINE").is_none() && reachable(&server).await {
-            open_server(&app, &server)
-        } else if can_go_offline(&app) {
-            tracing::info!("server unreachable, opening offline");
-            open_offline(&app)
-        } else {
-            tracing::info!("server unreachable, nothing downloaded, opening setup");
-            app.state::<Unreachable>()
-                .0
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            open_setup(&app)
-        };
-        if let Err(err) = opened {
-            tracing::error!("couldn't open the window: {err}");
-        }
-    });
-    Ok(())
+/// The page couldn't reach the server as it started: the offline one if
+/// something's downloaded, else setup to pick another
+#[tauri::command]
+#[specta::specta]
+fn server_unreachable(app: AppHandle) -> Result<(), String> {
+    if can_go_offline(&app) {
+        tracing::info!("server unreachable, opening offline");
+        return open_offline(&app);
+    }
+    tracing::info!("server unreachable, nothing downloaded, opening setup");
+    app.state::<Unreachable>()
+        .0
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    open_setup(&app)
+}
+
+/// How long the page took to get somewhere, to the log
+#[tauri::command]
+#[specta::specta]
+fn page_timing(what: String, ms: f64) {
+    tracing::info!("page {what} at {ms:.0}ms, app at {:?}", since_start());
 }
 
 /// What's saved for offline: library, playlists or user, as JSON
@@ -765,34 +773,15 @@ fn serve_offline(app: &AppHandle, path: &str) -> tauri::http::Response<Vec<u8>> 
 }
 
 fn spawn_native(app: &AppHandle) -> Result<Native, String> {
-    let server = server(app).ok_or("no server set")?;
-    let cookies = Arc::new(ServerCookies {
-        server: server.clone(),
-        header: Mutex::new(None),
-    });
-    // Phones drop connections switching networks or asleep, notice soon
-    let make_client = {
-        let cookies = cookies.clone();
-        move || {
-            Client::builder()
-                .cookie_provider(cookies.clone())
-                .connect_timeout(Duration::from_secs(10))
-                .read_timeout(Duration::from_secs(20))
-                // Only while a response is coming, pinging idle ones wakes the radio
-                .http2_keep_alive_interval(Duration::from_secs(15))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
-                .pool_idle_timeout(Duration::from_secs(60))
-                .build()
-                .expect("a client with fixed settings")
-        }
-    };
+    let remote = local::remote(app).ok_or("no server set")?;
+    let server = remote.server.clone();
+    let make_client = local::Remote::client_maker(&server, &remote.session);
     let client = make_client();
     let dir = downloads_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
     let downloads = Downloads::open(dir, client.clone(), server.clone());
-    let api = Arc::new(Net::new(make_client.clone()));
     let player = Player::spawn(Net::new(make_client), server, Some(downloads.clone()));
 
     // Forward what the player does to the page. Only the latest once it
@@ -849,8 +838,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     Ok(Native {
         player,
         downloads,
-        cookies,
-        api,
+        remote,
     })
 }
 
@@ -869,6 +857,7 @@ fn exclude_from_backup(dir: &std::path::Path) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    STARTED.get_or_init(std::time::Instant::now);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -880,6 +869,12 @@ pub fn run() {
         .manage(PlayerState::default())
         .manage(PageVisible(tokio::sync::watch::channel(true).0))
         .manage(Unreachable(Default::default()))
+        .manage(local::Local::default())
+        .register_asynchronous_uri_scheme_protocol(local::SCHEME, |ctx, request, responder| {
+            local::handle(ctx.app_handle().clone(), request, move |res| {
+                responder.respond(res)
+            });
+        })
         .register_asynchronous_uri_scheme_protocol("offline", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let path = request.uri().path().to_string();
@@ -894,7 +889,13 @@ pub fn run() {
             add_menu(app.handle())?;
             let handle = app.handle();
             match server(handle) {
-                Some(server) => open_start(handle, server)?,
+                // Straight away, the page finds out whether the server's there
+                Some(server) => {
+                    open_server(handle, &server)?;
+                    if !tauri::is_dev() {
+                        tauri::async_runtime::spawn(local::update_web(handle.clone()));
+                    }
+                }
                 None => open_setup(handle)?,
             }
             Ok(())
