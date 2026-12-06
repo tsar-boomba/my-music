@@ -32,6 +32,7 @@ const page = <K extends string>(load: () => Promise<Record<K, ComponentType>>, n
 const settings = page(() => import('./pages/Settings.tsx'), 'Settings');
 const stats = page(() => import('./pages/Stats.tsx'), 'Stats');
 const login = page(() => import('./pages/Login.tsx'), 'Login');
+const importCd = page(() => import('./pages/ImportCd.tsx'), 'ImportCd');
 
 // The saved library first, so the first render can show it
 loadCachedLibrary().then(() =>
@@ -50,6 +51,7 @@ loadCachedLibrary().then(() =>
 						<Route path='stats' element={stats} />
 						<Route path='settings' element={settings} />
 						<Route path='login' element={login} />
+						<Route path='import-cd' element={importCd} />
 					</Route>
 				</Routes>
 			</BrowserRouter>

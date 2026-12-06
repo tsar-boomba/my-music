@@ -1,6 +1,6 @@
 //! Library edits, each queues `write_tags` for the tracks whose files change
 
-use axum::{Json, extract};
+use axum::{Json, body::Bytes, extract};
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Deserializer};
 
@@ -391,19 +391,106 @@ pub async fn find_album_cover(
     let Some((original, data)) = found else {
         return Ok(Json(false));
     };
+    set_album_cover(&state, &album, &original.storage_backend_name, data.into()).await?;
+    Ok(Json(true))
+}
 
-    let Some(backend) =
-        StorageBackend::get_by_name(&original.storage_backend_name, &state.sqlite).await?
-    else {
-        return Err(ApiError::BadRequest(format!(
-            "no storage named {}",
-            original.storage_backend_name
-        )));
-    };
-    let cover = Asset::find_or_store_cover(&backend, data.into(), &state.sqlite).await?;
-    if album.cover_asset_id == Some(cover.id) {
-        return Ok(Json(true));
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/NewAlbum.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct NewAlbum {
+    title: String,
+    #[serde(default)]
+    artists: Vec<String>,
+    #[ts(optional)]
+    year: Option<i64>,
+}
+
+/// Always a new album, even with a title another has, so songs added to it
+/// one at a time land together. Returns its id
+pub async fn create_album(
+    extract::State(state): extract::State<State>,
+    cookies: CookieJar,
+    Json(new): Json<NewAlbum>,
+) -> Result<Json<i64>, ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let title = non_empty("title", &new.title)?;
+    let mut tx = db::begin_write(&state.sqlite)
+        .await
+        .map_err(|e| db::Error::Transaction("albums", e))?;
+    let album_id = sqlx::query!(
+        "INSERT INTO albums (title, year) VALUES ($1, $2)",
+        title,
+        new.year
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db::Error::Insert("albums", e))?
+    .last_insert_rowid();
+    for (position, artist_id) in artist_ids(&new.artists, &mut tx)
+        .await?
+        .into_iter()
+        .enumerate()
+    {
+        let position = position as i64;
+        sqlx::query!(
+            "INSERT INTO album_artists (album_id, artist_id, position) VALUES ($1, $2, $3)",
+            album_id,
+            artist_id,
+            position
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Insert("album_artists", e))?;
     }
+    tx.commit()
+        .await
+        .map_err(|e| db::Error::Transaction("albums", e))?;
+    Ok(Json(album_id))
+}
+
+/// An image as the album's cover, replacing what it had
+pub async fn upload_album_cover(
+    extract::State(state): extract::State<State>,
+    extract::Path(album_id): extract::Path<i64>,
+    cookies: CookieJar,
+    body: Bytes,
+) -> Result<(), ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    let Some(album) = Album::get_by_id(album_id, &state.sqlite).await? else {
+        return Err(ApiError::NotFound);
+    };
+    if !matches!(
+        image::guess_format(&body),
+        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP)
+    ) {
+        return Err(ApiError::BadRequest(
+            "covers can be jpeg, png or webp".into(),
+        ));
+    }
+    set_album_cover(&state, &album, super::DEFAULT_BACKEND, body).await
+}
+
+/// Stores the art, unless it's stored already, and makes it the album's.
+/// Its songs with the same art show the album's from then on
+async fn set_album_cover(
+    state: &State,
+    album: &Album,
+    backend: &str,
+    data: Bytes,
+) -> Result<(), ApiError> {
+    let album_id = album.id;
+    let Some(backend) = StorageBackend::get_by_name(backend, &state.sqlite).await? else {
+        return Err(ApiError::BadRequest(format!("no storage named {backend}")));
+    };
+    let cover = Asset::find_or_store_cover(&backend, data, &state.sqlite).await?;
+    if album.cover_asset_id == Some(cover.id) {
+        return Ok(());
+    }
+    let track_ids = sqlx::query_scalar!("SELECT id FROM tracks WHERE album_id = $1", album_id)
+        .fetch_all(&state.sqlite)
+        .await
+        .map_err(select("tracks"))?;
 
     let mut tx = db::begin_write(&state.sqlite)
         .await
@@ -425,7 +512,7 @@ pub async fn find_album_cover(
     tx.commit()
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
-    Ok(Json(true))
+    Ok(())
 }
 
 /// Deletes a cover and its sizes once nothing shows it

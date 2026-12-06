@@ -38,3 +38,15 @@ export const apiSend = async <T = void>(path: string, method: string, body?: unk
 	const text = await res.text();
 	return (text ? JSON.parse(text) : undefined) as T;
 };
+
+/** An image file as the album's cover */
+export const uploadAlbumCover = async (albumId: number, file: Blob) => {
+	if (OFFLINE) throw new Error("You're offline, changes need the server");
+	const res = await fetch(apiUrl(`/albums/${albumId}/cover`), {
+		method: 'PUT',
+		credentials: 'include',
+		headers: { 'content-type': file.type || 'application/octet-stream' },
+		body: file,
+	});
+	if (!res.ok) throw new Error((await res.text()) || `Bad response ${res.status}`);
+};

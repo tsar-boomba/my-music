@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cd-release"
+description = "Enables the cd_release command without any pre-configured scope."
+commands.allow = ["cd_release"]
+
+[[permission]]
+identifier = "deny-cd-release"
+description = "Denies the cd_release command without any pre-configured scope."
+commands.deny = ["cd_release"]

@@ -20,6 +20,9 @@ use tauri::{
 };
 use tauri_specta::Event;
 
+#[cfg(desktop)]
+mod cd;
+
 const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
@@ -31,6 +34,8 @@ const NATIVE_API: u32 = 0;
 pub struct NativeInfo {
     api: u32,
     version: String,
+    /// Can import CDs. Missing from builds before it
+    cd: bool,
 }
 
 /// The player's state, whenever it changes
@@ -51,30 +56,48 @@ pub struct DownloadsUpdate(DownloadStatus);
 
 /// Commands and events, also what the TypeScript bindings are made from
 fn ipc() -> tauri_specta::Builder<tauri::Wry> {
-    tauri_specta::Builder::<tauri::Wry>::new()
-        .commands(tauri_specta::collect_commands![
-            set_server,
-            set_theme,
-            player_send,
-            player_snapshot,
-            player_queue,
-            player_queue_view,
-            native_info,
-            page_visible,
-            downloads_status,
-            downloads_pin,
-            downloads_originals,
-            downloaded_tracks,
-            offline_data,
-            go_online,
-            go_offline
-        ])
-        .events(tauri_specta::collect_events![
-            PlayerUpdate,
-            QueueUpdate,
-            PlayerNotice,
-            DownloadsUpdate
-        ])
+    macro_rules! ipc {
+        ([$($command:tt)*], [$($event:tt)*]) => {
+            tauri_specta::Builder::<tauri::Wry>::new()
+                .commands(tauri_specta::collect_commands![
+                    set_server,
+                    set_theme,
+                    player_send,
+                    player_snapshot,
+                    player_queue,
+                    player_queue_view,
+                    native_info,
+                    page_visible,
+                    downloads_status,
+                    downloads_pin,
+                    downloads_originals,
+                    downloaded_tracks,
+                    offline_data,
+                    go_online,
+                    go_offline
+                    $($command)*
+                ])
+                .events(tauri_specta::collect_events![
+                    PlayerUpdate,
+                    QueueUpdate,
+                    PlayerNotice,
+                    DownloadsUpdate
+                    $($event)*
+                ])
+        };
+    }
+    // CDs only on desktop, the page asks `native_info` first
+    #[cfg(desktop)]
+    let builder = ipc!(
+        [
+            , cd::cd_drives, cd::cd_disc, cd::cd_release, cd::cd_import,
+            cd::cd_import_status, cd::cd_cancel
+        ],
+        [, cd::CdImportUpdate]
+    );
+    #[cfg(mobile)]
+    let builder = ipc!([], []);
+    builder
         // Ids and indexes are nowhere near 2^53
         .dangerously_cast_bigints_to_number()
         // Positions and volumes are never NaN, so just `number`
@@ -138,6 +161,9 @@ struct Native {
     player: Player,
     downloads: Arc<Downloads>,
     cookies: Arc<ServerCookies>,
+    /// Logged in as the page, for the server's api
+    #[cfg_attr(mobile, allow(dead_code))]
+    client: Client,
 }
 
 /// Made for the first command, once the server is known
@@ -180,27 +206,36 @@ fn allow_remote(app: &AppHandle, server: &Url) {
     let mut origin = server.clone();
     origin.set_path("/*");
     origin.set_query(None);
-    let added = app.add_capability(
-        CapabilityBuilder::new("server")
-            .remote(origin.to_string())
-            .window(WINDOW)
-            .permission("core:event:default")
-            .permission("allow-set-theme")
-            .permission("allow-player-send")
-            .permission("allow-player-snapshot")
-            .permission("allow-player-queue")
-            .permission("allow-player-queue-view")
-            .permission("allow-native-info")
-            .permission("allow-page-visible")
-            .permission("allow-downloads-status")
-            .permission("allow-downloads-pin")
-            .permission("allow-downloads-originals")
-            .permission("allow-downloaded-tracks")
-            .permission("allow-offline-data")
-            .permission("allow-go-online")
-            .permission("allow-go-offline"),
-    );
-    if let Err(err) = added {
+    let capability = CapabilityBuilder::new("server")
+        .remote(origin.to_string())
+        .window(WINDOW)
+        .permission("core:event:default")
+        .permission("allow-set-theme")
+        .permission("allow-player-send")
+        .permission("allow-player-snapshot")
+        .permission("allow-player-queue")
+        .permission("allow-player-queue-view")
+        .permission("allow-native-info")
+        .permission("allow-page-visible")
+        .permission("allow-downloads-status")
+        .permission("allow-downloads-pin")
+        .permission("allow-downloads-originals")
+        .permission("allow-downloaded-tracks")
+        .permission("allow-offline-data")
+        .permission("allow-go-online")
+        .permission("allow-go-offline");
+    #[cfg(desktop)]
+    let capability = [
+        "allow-cd-drives",
+        "allow-cd-disc",
+        "allow-cd-release",
+        "allow-cd-import",
+        "allow-cd-import-status",
+        "allow-cd-cancel",
+    ]
+    .into_iter()
+    .fold(capability, |c, p| c.permission(p));
+    if let Err(err) = app.add_capability(capability) {
         tracing::warn!("couldn't allow {origin}: {err}");
     }
 }
@@ -454,6 +489,7 @@ fn native_info(app: AppHandle) -> NativeInfo {
     NativeInfo {
         api: NATIVE_API,
         version: app.package_info().version.to_string(),
+        cd: cfg!(desktop),
     }
 }
 
@@ -653,7 +689,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
-    let downloads = Downloads::open(dir, client, server.clone());
+    let downloads = Downloads::open(dir, client.clone(), server.clone());
     let player = Player::spawn(Net::new(make_client), server, Some(downloads.clone()));
 
     // Forward what the player does to the page. Only the latest once it
@@ -711,6 +747,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         player,
         downloads,
         cookies,
+        client,
     })
 }
 
@@ -747,6 +784,8 @@ pub fn run() {
         .invoke_handler(ipc.invoke_handler())
         .setup(move |app| {
             ipc.mount_events(app);
+            #[cfg(desktop)]
+            app.manage(cd::CdState::default());
             let handle = app.handle();
             match server(handle) {
                 Some(server) => open_start(handle, server)?,

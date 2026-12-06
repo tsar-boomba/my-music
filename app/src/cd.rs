@@ -1,0 +1,851 @@
+//! Importing audio CDs on desktop: read the disc, find it on MusicBrainz with
+//! English names next to the originals, then make the album on the server and
+//! add each song to it as it's read off the disc
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use my_music_cd::{
+    Drive, Toc,
+    flac::Picture,
+    lookup::MusicBrainz,
+    metadata::{Credit, DiscMetadata, TrackTags},
+    names::{LatinSource, Name},
+    rip::RipOptions,
+};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+use tauri_specta::Event;
+
+const CAA: &str = "https://coverartarchive.org";
+
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdDrive {
+    path: String,
+    has_audio_cd: bool,
+}
+
+/// A name as on the disc, and its English or romanized version if there's one
+#[derive(Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdName {
+    original: String,
+    latin: Option<String>,
+    /// Made up from the sort name or kana, not from MusicBrainz's data
+    guess: bool,
+    /// Where the Latin version came from
+    source: Option<String>,
+}
+
+impl From<&Name> for CdName {
+    fn from(name: &Name) -> Self {
+        Self {
+            original: name.original.clone(),
+            latin: name.latin.as_ref().map(|l| l.value.clone()),
+            guess: name.latin.as_ref().is_some_and(|l| l.guess),
+            source: name.latin.as_ref().map(|l| source(l.source).into()),
+        }
+    }
+}
+
+fn source(source: LatinSource) -> &'static str {
+    match source {
+        LatinSource::PseudoRelease => "the English track list",
+        LatinSource::Alias => "the artist's English name",
+        LatinSource::PseudoCredit => "the English track list's credit",
+        LatinSource::ArtistName => "the artist's own name",
+        LatinSource::ReleaseGroupAlias => "the album's English name",
+        LatinSource::SortName => "the artist's sort name, a guess",
+        LatinSource::Romaji => "read out as romaji, a guess",
+    }
+}
+
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdCredit {
+    name: CdName,
+    artists: Vec<CdName>,
+}
+
+impl From<&Credit> for CdCredit {
+    fn from(credit: &Credit) -> Self {
+        Self {
+            name: (&credit.name).into(),
+            artists: credit.artists.iter().map(|a| (&a.name).into()).collect(),
+        }
+    }
+}
+
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdTocTrack {
+    number: u8,
+    seconds: f64,
+}
+
+/// A release the disc could be
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdRelease {
+    id: String,
+    title: String,
+    artist: String,
+    date: Option<String>,
+    country: Option<String>,
+    label: Option<String>,
+    catalog_number: Option<String>,
+    disc_number: u32,
+    disc_count: u32,
+    /// Matched by disc id, not just a similar track list
+    exact: bool,
+}
+
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdDisc {
+    drive: String,
+    disc_id: Option<String>,
+    tracks: Vec<CdTocTrack>,
+    releases: Vec<CdRelease>,
+    /// Adds the disc to MusicBrainz, for when it isn't there
+    submit_url: Option<String>,
+}
+
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdTrack {
+    number: u8,
+    seconds: f64,
+    title: CdName,
+    artist: CdCredit,
+}
+
+/// A release's names for the disc
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdAlbum {
+    release_id: String,
+    title: CdName,
+    artist: CdCredit,
+    year: Option<i32>,
+    disc_number: u32,
+    disc_count: u32,
+    cover_url: Option<String>,
+    tracks: Vec<CdTrack>,
+}
+
+/// What to import, as the user settled it
+#[derive(Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdImport {
+    release_id: Option<String>,
+    title: String,
+    artists: Vec<String>,
+    year: Option<i32>,
+    /// MusicBrainz's cover, into the album and every file
+    cover: bool,
+    tracks: Vec<CdImportTrack>,
+}
+
+#[derive(Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdImportTrack {
+    number: u8,
+    title: String,
+    artists: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum CdStage {
+    Waiting,
+    Ripping,
+    Uploading,
+    Added,
+    Failed,
+}
+
+#[derive(Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdTrackStatus {
+    number: u8,
+    title: String,
+    stage: CdStage,
+    /// Of ripping, 0 to 1
+    progress: f64,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CdImportStatus {
+    running: bool,
+    /// Once it's made
+    album_id: Option<i64>,
+    title: String,
+    tracks: Vec<CdTrackStatus>,
+    /// Why it stopped early
+    error: Option<String>,
+}
+
+/// How an import is going, whenever that changes
+#[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
+pub struct CdImportUpdate(CdImportStatus);
+
+/// The disc read last and the release picked for it
+#[derive(Default)]
+pub struct CdState {
+    disc: Mutex<Option<(String, Toc)>>,
+    meta: Mutex<Option<DiscMetadata>>,
+    status: Mutex<CdImportStatus>,
+    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    mb: tokio::sync::OnceCell<Arc<MusicBrainz>>,
+}
+
+impl CdState {
+    async fn mb(&self, app: &AppHandle) -> Result<Arc<MusicBrainz>, String> {
+        let agent = format!("my-music/{}", app.package_info().version);
+        self.mb
+            .get_or_try_init(|| async { MusicBrainz::new(&agent).map(Arc::new) })
+            .await
+            .cloned()
+            .map_err(|e| e.to_string())
+    }
+
+    fn update(&self, app: &AppHandle, change: impl FnOnce(&mut CdImportStatus)) {
+        let status = {
+            let mut status = self.status.lock().unwrap();
+            change(&mut status);
+            status.clone()
+        };
+        CdImportUpdate(status).emit(app).ok();
+    }
+
+    fn track(&self, app: &AppHandle, number: u8, change: impl FnOnce(&mut CdTrackStatus)) {
+        self.update(app, |s| {
+            if let Some(t) = s.tracks.iter_mut().find(|t| t.number == number) {
+                change(t);
+            }
+        });
+    }
+}
+
+/// Drive I/O blocks
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> my_music_cd::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+fn seconds(sectors: u32) -> f64 {
+    f64::from(sectors) / 75.0
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn cd_drives() -> Result<Vec<CdDrive>, String> {
+    let drives = blocking(my_music_cd::list_drives).await?;
+    Ok(drives
+        .into_iter()
+        .map(|d| CdDrive {
+            path: d.path,
+            has_audio_cd: d.has_audio_cd,
+        })
+        .collect())
+}
+
+/// Reads the disc's track list and finds the releases it could be
+#[tauri::command]
+#[specta::specta]
+pub async fn cd_disc(
+    app: AppHandle,
+    state: tauri::State<'_, CdState>,
+    drive: String,
+) -> Result<CdDisc, String> {
+    let path = drive.clone();
+    let toc = blocking(move || Drive::open(&path)?.read_toc()).await?;
+    let releases = state
+        .mb(&app)
+        .await?
+        .candidates(&toc)
+        .await
+        .map_err(|e| e.to_string())?;
+    let disc = CdDisc {
+        drive: drive.clone(),
+        disc_id: toc.musicbrainz_id(),
+        tracks: toc
+            .audio_tracks()
+            .map(|t| CdTocTrack {
+                number: t.number,
+                seconds: seconds(t.sectors),
+            })
+            .collect(),
+        releases: releases
+            .into_iter()
+            .map(|r| CdRelease {
+                id: r.id,
+                title: r.title,
+                artist: r.artist,
+                date: r.date,
+                country: r.country,
+                label: r.label,
+                catalog_number: r.catalog_number,
+                disc_number: r.disc_number,
+                disc_count: r.disc_count,
+                exact: r.exact,
+            })
+            .collect(),
+        submit_url: submit_url(&toc),
+    };
+    *state.disc.lock().unwrap() = Some((drive, toc));
+    *state.meta.lock().unwrap() = None;
+    Ok(disc)
+}
+
+fn submit_url(toc: &Toc) -> Option<String> {
+    let id = toc.musicbrainz_id()?;
+    let toc_param = toc.musicbrainz_toc()?;
+    let tracks = toc.audio_tracks().count();
+    Some(format!(
+        "https://musicbrainz.org/cdtoc/attach?id={id}&tracks={tracks}&toc={toc_param}"
+    ))
+}
+
+/// A release's names for the disc read last
+#[tauri::command]
+#[specta::specta]
+pub async fn cd_release(
+    app: AppHandle,
+    state: tauri::State<'_, CdState>,
+    release_id: String,
+) -> Result<CdAlbum, String> {
+    let toc = state
+        .disc
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(_, toc)| toc.clone())
+        .ok_or("read the disc first")?;
+    let meta = state
+        .mb(&app)
+        .await?
+        .disc_metadata(&release_id, &toc)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("that release doesn't have this disc")?;
+    let lengths: Vec<f64> = toc.audio_tracks().map(|t| seconds(t.sectors)).collect();
+    let album = CdAlbum {
+        release_id: meta.release_id.clone(),
+        title: (&meta.album).into(),
+        artist: (&meta.album_artist).into(),
+        year: year(meta.date.as_deref()),
+        disc_number: meta.disc_number,
+        disc_count: meta.disc_count,
+        cover_url: meta
+            .has_front_cover
+            .then(|| format!("{CAA}/release/{}/front-500", meta.release_id)),
+        tracks: meta
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| CdTrack {
+                number: t.number,
+                seconds: lengths.get(i).copied().unwrap_or_default(),
+                title: (&t.title).into(),
+                artist: (&t.artist).into(),
+            })
+            .collect(),
+    };
+    *state.meta.lock().unwrap() = Some(meta);
+    Ok(album)
+}
+
+fn year(date: Option<&str>) -> Option<i32> {
+    date?.get(..4)?.parse().ok()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn cd_import_status(state: tauri::State<'_, CdState>) -> CdImportStatus {
+    state.status.lock().unwrap().clone()
+}
+
+/// Stops after the song being read
+#[tauri::command]
+#[specta::specta]
+pub fn cd_cancel(state: tauri::State<'_, CdState>) {
+    if let Some(cancel) = &*state.cancel.lock().unwrap() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Makes the album, then reads each song off the disc and adds it, reading
+/// the next while the last uploads. Goes on in the background, see
+/// `CdImportUpdate`
+#[tauri::command]
+#[specta::specta]
+pub async fn cd_import(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    player: tauri::State<'_, crate::PlayerState>,
+    state: tauri::State<'_, CdState>,
+    request: CdImport,
+) -> Result<(), String> {
+    if state.status.lock().unwrap().running {
+        return Err("a disc is already being imported".into());
+    }
+    let (drive, toc) = state
+        .disc
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("read the disc first")?;
+    let meta = state
+        .meta
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|m| Some(&m.release_id) == request.release_id.as_ref());
+    if request.title.trim().is_empty() || request.tracks.is_empty() {
+        return Err("pick some songs and give the album a title".into());
+    }
+    let (client, server) = {
+        let native = crate::native(&app, &window, &player, true).await?;
+        (native.client.clone(), native.cookies.server.clone())
+    };
+    let server = Server {
+        client,
+        base: server,
+    };
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("cd")
+        .join(toc.musicbrainz_id().unwrap_or_else(|| "disc".into()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    *state.cancel.lock().unwrap() = Some(cancel.clone());
+    state.update(&app, |s| {
+        *s = CdImportStatus {
+            running: true,
+            album_id: None,
+            title: request.title.trim().to_string(),
+            tracks: request
+                .tracks
+                .iter()
+                .map(|t| CdTrackStatus {
+                    number: t.number,
+                    title: t.title.clone(),
+                    stage: CdStage::Waiting,
+                    progress: 0.0,
+                    error: None,
+                })
+                .collect(),
+            error: None,
+        }
+    });
+
+    let mb = state.mb(&app).await?;
+    tauri::async_runtime::spawn(async move {
+        let job = Job {
+            app: app.clone(),
+            server,
+            drive,
+            toc,
+            meta,
+            import: request,
+            dir: dir.clone(),
+            cancel,
+        };
+        let res = job.run(&mb).await;
+        let state = app.state::<CdState>();
+        let failed = state
+            .status
+            .lock()
+            .unwrap()
+            .tracks
+            .iter()
+            .any(|t| t.stage != CdStage::Added);
+        // Kept to look into when something went wrong
+        if res.is_ok() && !failed {
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        state.update(&app, |s| {
+            s.running = false;
+            s.error = res.err();
+            for t in &mut s.tracks {
+                if t.stage == CdStage::Waiting {
+                    t.stage = CdStage::Failed;
+                    t.error = Some("not imported".into());
+                }
+            }
+        });
+        *state.cancel.lock().unwrap() = None;
+    });
+    Ok(())
+}
+
+struct Job {
+    app: AppHandle,
+    server: Server,
+    drive: String,
+    toc: Toc,
+    meta: Option<DiscMetadata>,
+    import: CdImport,
+    dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+/// A song read off the disc, ready to add
+struct Ripped {
+    number: u8,
+    path: PathBuf,
+    tags: TrackTags,
+}
+
+impl Job {
+    async fn run(self, mb: &MusicBrainz) -> Result<(), String> {
+        let state = self.app.state::<CdState>();
+        let cover = match (&self.meta, self.import.cover) {
+            (Some(meta), true) => mb.front_cover(meta).await.unwrap_or_else(|err| {
+                tracing::warn!("couldn't get the cover: {err}");
+                None
+            }),
+            _ => None,
+        };
+        let album_id = self
+            .server
+            .create_album(&self.import.title, &self.import.artists, self.import.year)
+            .await?;
+        state.update(&self.app, |s| s.album_id = Some(album_id));
+        if let Some(cover) = &cover
+            && let Err(err) = self.server.album_cover(album_id, cover).await
+        {
+            tracing::warn!("couldn't set the album's cover: {err}");
+        }
+
+        // One read ahead of what's uploading
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Ripped>(1);
+        let ripping = {
+            let tracks: Vec<(u8, TrackTags)> = self
+                .import
+                .tracks
+                .iter()
+                .map(|t| (t.number, self.tags(t)))
+                .collect();
+            let (app, drive, toc, dir, cancel) = (
+                self.app.clone(),
+                self.drive.clone(),
+                self.toc.clone(),
+                self.dir.clone(),
+                self.cancel.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                rip_all(
+                    &app,
+                    &drive,
+                    &toc,
+                    &dir,
+                    tracks,
+                    cover.as_ref(),
+                    &cancel,
+                    tx,
+                )
+            })
+        };
+
+        while let Some(ripped) = rx.recv().await {
+            let number = ripped.number;
+            state.track(&self.app, number, |t| t.stage = CdStage::Uploading);
+            let added = self.server.add_song(album_id, &ripped, &self.import).await;
+            state.track(&self.app, number, |t| match added {
+                Ok(()) => t.stage = CdStage::Added,
+                Err(err) => {
+                    t.stage = CdStage::Failed;
+                    t.error = Some(err);
+                }
+            });
+            std::fs::remove_file(&ripped.path).ok();
+        }
+        ripping.await.map_err(|e| e.to_string())?
+    }
+
+    /// The release's tags with the user's names in place, the disc's own
+    /// names kept in ORIGINAL_* when they were changed
+    fn tags(&self, track: &CdImportTrack) -> TrackTags {
+        let index = self
+            .meta
+            .as_ref()
+            .and_then(|m| m.tracks.iter().position(|t| t.number == track.number));
+        let mut tags = match (&self.meta, index) {
+            (Some(meta), Some(i)) => meta.track_tags(i, false).unwrap_or_default(),
+            _ => TrackTags {
+                track_number: u32::from(track.number),
+                track_total: self.toc.audio_tracks().count() as u32,
+                disc_number: 1,
+                disc_total: 1,
+                ..Default::default()
+            },
+        };
+        let differs = |chosen: &str, original: &str| (chosen != original).then(|| original.into());
+        let title = track.title.trim().to_string();
+        let artist = track.artists.join(", ");
+        let album = self.import.title.trim().to_string();
+        tags.original_title = differs(&title, &tags.title).filter(|o: &String| !o.is_empty());
+        tags.original_artist = differs(&artist, &tags.artist).filter(|o: &String| !o.is_empty());
+        tags.original_album = differs(&album, &tags.album).filter(|o: &String| !o.is_empty());
+        tags.title = title;
+        tags.artist = artist;
+        tags.artists = track.artists.clone();
+        tags.album = album;
+        tags.album_artist = self.import.artists.join(", ");
+        tags.album_artists = self.import.artists.clone();
+        if let Some(year) = self.import.year {
+            // A full date stays when it's the same year
+            if tags.date.as_deref().and_then(|d| d.get(..4)) != Some(&year.to_string()) {
+                tags.date = Some(year.to_string());
+            }
+        }
+        tags
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rip_all(
+    app: &AppHandle,
+    drive: &str,
+    toc: &Toc,
+    dir: &Path,
+    tracks: Vec<(u8, TrackTags)>,
+    cover: Option<&Picture>,
+    cancel: &AtomicBool,
+    tx: tokio::sync::mpsc::Sender<Ripped>,
+) -> Result<(), String> {
+    let state = app.state::<CdState>();
+    let drive = Drive::open(drive).map_err(|e| e.to_string())?;
+    let options = RipOptions::default();
+    for (number, tags) in tracks {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let Some(track) = toc.tracks.iter().find(|t| t.number == number) else {
+            state.track(app, number, |t| {
+                t.stage = CdStage::Failed;
+                t.error = Some("not on this disc".into());
+            });
+            continue;
+        };
+        state.track(app, number, |t| t.stage = CdStage::Ripping);
+        let name: String = tags
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(60)
+            .collect();
+        let path = dir.join(format!("{number:02} {}.flac", name.trim()));
+        let mut shown = 0.0;
+        let ripped = drive.rip_to_flac(
+            track,
+            &path,
+            &tags.vorbis_comments(),
+            cover,
+            &options,
+            |p| {
+                let done = f64::from(p.sectors_done) / f64::from(p.sectors_total.max(1));
+                // A few updates a second is plenty
+                if done - shown >= 0.02 || done >= 1.0 {
+                    shown = done;
+                    state.track(app, number, |t| t.progress = done);
+                }
+                !cancel.load(Ordering::Relaxed)
+            },
+        );
+        match ripped {
+            Ok(_) => {
+                let ripped = Ripped { number, path, tags };
+                if tx.blocking_send(ripped).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(my_music_cd::Error::Cancelled) => return Err("cancelled".into()),
+            Err(err) => state.track(app, number, |t| {
+                t.stage = CdStage::Failed;
+                t.error = Some(err.to_string());
+            }),
+        }
+    }
+    Ok(())
+}
+
+/// The server's api, logged in as the page is
+struct Server {
+    client: Client,
+    base: Url,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    id: i64,
+    files: Vec<SessionFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionFile {
+    id: i64,
+    status: String,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommitState {
+    commit_error: Option<String>,
+}
+
+impl Server {
+    fn url(&self, path: &str) -> Result<Url, String> {
+        self.base
+            .join(&format!("/api{path}"))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The server's message when it says no
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let res = req.send().await.map_err(|e| e.to_string())?;
+        if res.status().is_success() {
+            return Ok(res);
+        }
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        Err(if text.is_empty() {
+            status.to_string()
+        } else {
+            text
+        })
+    }
+
+    async fn create_album(
+        &self,
+        title: &str,
+        artists: &[String],
+        year: Option<i32>,
+    ) -> Result<i64, String> {
+        let body = serde_json::json!({ "title": title.trim(), "artists": artists, "year": year });
+        let res = self
+            .send(self.client.post(self.url("/albums")?).json(&body))
+            .await?;
+        res.json().await.map_err(|e| e.to_string())
+    }
+
+    async fn album_cover(&self, album_id: i64, cover: &Picture) -> Result<(), String> {
+        let url = self.url(&format!("/albums/{album_id}/cover"))?;
+        self.send(self.client.put(url).body(cover.data.clone()))
+            .await
+            .map(|_| ())
+    }
+
+    /// One upload per song, added straight into the album
+    async fn add_song(
+        &self,
+        album_id: i64,
+        song: &Ripped,
+        import: &CdImport,
+    ) -> Result<(), String> {
+        let data = tokio::fs::read(&song.path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let name = song
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new = serde_json::json!({
+            "files": [{ "name": name, "size": data.len(), "mimeType": "audio/flac" }],
+        });
+        let session: Session = self
+            .send(self.client.post(self.url("/uploads")?).json(&new))
+            .await?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let file_id = session.files.first().ok_or("the upload has no file")?.id;
+        let url = self.url(&format!("/uploads/{}/files/{file_id}", session.id))?;
+        let landed: Session = self
+            .send(self.client.put(url).body(data))
+            .await?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let file = landed.files.first().ok_or("the upload has no file")?;
+        if file.status != "ready" {
+            let session = self.url(&format!("/uploads/{}", session.id))?;
+            self.send(self.client.delete(session)).await.ok();
+            return Err(match file.status.as_str() {
+                "duplicate" => "already in the library".into(),
+                _ => file.error.clone().unwrap_or(file.status.clone()),
+            });
+        }
+
+        let tags = &song.tags;
+        let commit = serde_json::json!({
+            "tracks": [{
+                "fileId": file_id,
+                "title": tags.title,
+                "album": import.title.trim(),
+                "albumId": album_id,
+                "albumArtists": import.artists,
+                "artists": tags.artists,
+                "trackNo": tags.track_number,
+                "discNo": tags.disc_number,
+                "year": import.year,
+                "tagIds": [],
+            }],
+        });
+        let url = self.url(&format!("/uploads/{}/commit", session.id))?;
+        self.send(self.client.post(url).json(&commit)).await?;
+        self.committed(session.id).await
+    }
+
+    /// Adding runs on the server after commit answers. The session is gone
+    /// once the song's in, or says why it isn't
+    async fn committed(&self, session_id: i64) -> Result<(), String> {
+        let url = self.url(&format!("/uploads/{session_id}"))?;
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let res = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if res.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            let state: CommitState = res.json().await.map_err(|e| e.to_string())?;
+            if let Some(err) = state.commit_error {
+                return Err(err);
+            }
+        }
+        Err("the server is still adding it".into())
+    }
+}

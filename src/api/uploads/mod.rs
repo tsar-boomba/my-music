@@ -42,7 +42,7 @@ const ALLOWED_MIME_TYPES: [&str; 6] = [
 ];
 /// For album covers
 const IMAGE_MIME_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
-const DEFAULT_BACKEND: &str = "init";
+pub(super) const DEFAULT_BACKEND: &str = "init";
 const SESSION_TTL: &str = "-24 hours";
 
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -152,6 +152,10 @@ pub struct CommitTrack {
     file_id: i64,
     title: String,
     album: Option<String>,
+    /// Into this album instead of one found by title
+    #[serde(default)]
+    #[ts(optional)]
+    album_id: Option<i64>,
     album_artists: Vec<String>,
     artists: Vec<String>,
     track_no: Option<i64>,

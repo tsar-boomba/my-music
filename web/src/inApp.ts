@@ -21,3 +21,13 @@ export const NATIVE_API: Promise<number> = IN_APP
 			),
 		)
 	: Promise.resolve(0);
+
+/** The app can import CDs, only on desktop and in builds that know how */
+export const NATIVE_CD: Promise<boolean> = IN_APP
+	? import('./player/bindings').then(({ commands }) =>
+			commands.nativeInfo().then(
+				(info) => !!info.cd,
+				() => false,
+			),
+		)
+	: Promise.resolve(false);

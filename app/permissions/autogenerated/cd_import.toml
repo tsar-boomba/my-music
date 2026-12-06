@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cd-import"
+description = "Enables the cd_import command without any pre-configured scope."
+commands.allow = ["cd_import"]
+
+[[permission]]
+identifier = "deny-cd-import"
+description = "Denies the cd_import command without any pre-configured scope."
+commands.deny = ["cd_import"]

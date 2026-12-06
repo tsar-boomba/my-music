@@ -31,10 +31,25 @@ export const commands = {
 	goOnline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_online", undefined, options),
 	/**  To the bundled page, playing what's downloaded */
 	goOffline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_offline", undefined, options),
+	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
+	/**  Reads the disc's track list and finds the releases it could be */
+	cdDisc: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<CdDisc>("cd_disc", { drive }, options),
+	/**  A release's names for the disc read last */
+	cdRelease: (releaseId: string, options?: InvokeOptions) => __TAURI_INVOKE<CdAlbum>("cd_release", { releaseId }, options),
+	/**
+	 *  Makes the album, then reads each song off the disc and adds it, reading
+	 *  the next while the last uploads. Goes on in the background, see
+	 *  `CdImportUpdate`
+	 */
+	cdImport: (request: CdImport, options?: InvokeOptions) => __TAURI_INVOKE<null>("cd_import", { request }, options),
+	cdImportStatus: (options?: InvokeOptions) => __TAURI_INVOKE<CdImportStatus>("cd_import_status", undefined, options),
+	/**  Stops after the song being read */
+	cdCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cd_cancel", undefined, options),
 };
 
 /** Events */
 export const events = {
+	cdImportUpdate: makeEvent<CdImportUpdate, CdImportUpdate>("cd-import-update"),
 	downloadsUpdate: makeEvent<DownloadsUpdate, DownloadsUpdate>("downloads-update"),
 	playerNotice: makeEvent<PlayerNotice, PlayerNotice>("player-notice"),
 	playerUpdate: makeEvent<PlayerUpdate, PlayerUpdate>("player-update"),
@@ -42,6 +57,115 @@ export const events = {
 };
 
 /* Types */
+/**  A release's names for the disc */
+export type CdAlbum = {
+	releaseId: string,
+	title: CdName,
+	artist: CdCredit,
+	year: number | null,
+	discNumber: number,
+	discCount: number,
+	coverUrl: string | null,
+	tracks: CdTrack[],
+};
+
+export type CdCredit = {
+	name: CdName,
+	artists: CdName[],
+};
+
+export type CdDisc = {
+	drive: string,
+	discId: string | null,
+	tracks: CdTocTrack[],
+	releases: CdRelease[],
+	/**  Adds the disc to MusicBrainz, for when it isn't there */
+	submitUrl: string | null,
+};
+
+export type CdDrive = {
+	path: string,
+	hasAudioCd: boolean,
+};
+
+/**  What to import, as the user settled it */
+export type CdImport = {
+	releaseId: string | null,
+	title: string,
+	artists: string[],
+	year: number | null,
+	/**  MusicBrainz's cover, into the album and every file */
+	cover: boolean,
+	tracks: CdImportTrack[],
+};
+
+export type CdImportStatus = {
+	running: boolean,
+	/**  Once it's made */
+	albumId: number | null,
+	title: string,
+	tracks: CdTrackStatus[],
+	/**  Why it stopped early */
+	error: string | null,
+};
+
+export type CdImportTrack = {
+	number: number,
+	title: string,
+	artists: string[],
+};
+
+/**  How an import is going, whenever that changes */
+export type CdImportUpdate = CdImportStatus;
+
+/**  A name as on the disc, and its English or romanized version if there's one */
+export type CdName = {
+	original: string,
+	latin: string | null,
+	/**  Made up from the sort name or kana, not from MusicBrainz's data */
+	guess: boolean,
+	/**  Where the Latin version came from */
+	source: string | null,
+};
+
+/**  A release the disc could be */
+export type CdRelease = {
+	id: string,
+	title: string,
+	artist: string,
+	date: string | null,
+	country: string | null,
+	label: string | null,
+	catalogNumber: string | null,
+	discNumber: number,
+	discCount: number,
+	/**  Matched by disc id, not just a similar track list */
+	exact: boolean,
+};
+
+export type CdStage = "waiting" | "ripping" | "uploading" | "added" | "failed";
+
+export type CdTocTrack = {
+	number: number,
+	seconds: number,
+};
+
+export type CdTrack = {
+	number: number,
+	seconds: number,
+	title: CdName,
+	artist: CdCredit,
+};
+
+export type CdTrackStatus = {
+	number: number,
+	title: string,
+	stage: CdStage,
+	/**  Of ripping, 0 to 1 */
+	progress: number,
+	error: string | null,
+};
+
 /**  What's kept and how it's going */
 export type DownloadStatus = {
 	pins: Pin[],
@@ -77,6 +201,8 @@ export type LoopMode = "queue" | "song";
 export type NativeInfo = {
 	api: number,
 	version: string,
+	/**  Can import CDs. Missing from builds before it */
+	cd: boolean,
 };
 
 /**  Something to keep downloaded */

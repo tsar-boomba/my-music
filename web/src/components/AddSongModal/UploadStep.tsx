@@ -1,7 +1,10 @@
 import { Button, Group, List, Progress, SegmentedControl, Stack, Text, Textarea } from '@mantine/core';
-import { TbUpload, TbX, TbMusic } from 'react-icons/tb';
+import { TbDisc, TbUpload, TbX, TbMusic } from 'react-icons/tb';
 import { Dropzone as MantineDropzone, DropzoneProps, FileWithPath } from '@mantine/dropzone';
-import { Dispatch, SetStateAction } from 'react';
+import { Dispatch, SetStateAction, useEffect, useState } from 'react';
+import { closeAllModals } from '@mantine/modals';
+import { useNavigate } from 'react-router';
+import { NATIVE_CD } from '../../inApp';
 import { commitPercent, commitText, sessionProgress, uploadTitle } from './uploadMusic';
 import { ProgressBar, formatMb, statusText } from './parts';
 import { AddSongs } from './useAddSongs';
@@ -34,6 +37,11 @@ export const UploadStep = ({ add }: { add: AddSongs }) => {
 		discard,
 		cancel,
 	} = add;
+	const navigate = useNavigate();
+	const [cd, setCd] = useState(false);
+	useEffect(() => {
+		NATIVE_CD.then(setCd);
+	}, []);
 	const beingAdded = uploads?.filter((u) => u.adding) ?? [];
 	const waiting = uploads?.filter((u) => !u.adding) ?? [];
 
@@ -90,6 +98,19 @@ export const UploadStep = ({ add }: { add: AddSongs }) => {
 				</Stack>
 			)}
 			<Dropzone loading={loading} setFiles={setFiles} />
+			{cd && !session && (
+				<Button
+					variant='light'
+					color='gray'
+					leftSection={<TbDisc />}
+					onClick={() => {
+						closeAllModals();
+						navigate('/import-cd');
+					}}
+				>
+					Import a CD
+				</Button>
+			)}
 			{!session && !!files.length && (
 				<List>
 					{files.map(({ name }, i) => (

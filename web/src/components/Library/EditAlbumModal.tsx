@@ -1,8 +1,8 @@
-import { Button, Group, NumberInput, Stack, TagsInput, Text, TextInput } from '@mantine/core';
+import { Button, FileButton, Group, NumberInput, Stack, TagsInput, Text, TextInput } from '@mantine/core';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
-import { apiSend } from '../../api';
+import { apiSend, uploadAlbumCover } from '../../api';
 import { AlbumPatch } from '../../types/AlbumPatch';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
 import { useLibrary } from '../../utils/maps';
@@ -40,6 +40,23 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 			const found = await apiSend<boolean>(`/albums/${album.id}/find-cover`, 'POST');
 			setCover(found ? 'Found the cover in its songs.' : 'None of its songs have art.');
 			if (found) await mutate();
+		} catch (e) {
+			console.error(e);
+			setError(String(e));
+		} finally {
+			setSaving(false);
+		}
+	};
+
+	const chooseCover = async (file: File | null) => {
+		if (!file) return;
+		setSaving(true);
+		setError('');
+		setCover('');
+		try {
+			await uploadAlbumCover(album.id, file);
+			setCover('Cover changed.');
+			await mutate();
 		} catch (e) {
 			console.error(e);
 			setError(String(e));
@@ -117,6 +134,13 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				<Button variant='light' color='gray' size='xs' loading={saving} onClick={findCover}>
 					Find Cover
 				</Button>
+				<FileButton onChange={chooseCover} accept='image/jpeg,image/png,image/webp'>
+					{(props) => (
+						<Button {...props} variant='light' color='gray' size='xs' loading={saving}>
+							Upload Cover
+						</Button>
+					)}
+				</FileButton>
 				{cover && <Text size='sm'>{cover}</Text>}
 			</Group>
 			{error && <Text c='red'>{error}</Text>}

@@ -25,6 +25,10 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
 
+# Importing CDs, desktop only
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+my-music-cd = { path = "../cd" }
+
 # Reads the webview's cookies without blocking the main thread
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = "0.6.2"

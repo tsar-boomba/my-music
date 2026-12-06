@@ -12,6 +12,7 @@ const TITLES: Record<string, string> = {
 	'/albums': 'Albums',
 	'/artists': 'Artists',
 	'/stats': 'Stats',
+	'/import-cd': 'Import CD',
 	'/settings': 'Settings',
 };
 

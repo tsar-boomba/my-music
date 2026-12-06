@@ -17,6 +17,12 @@ fn main() {
             "offline_data",
             "go_online",
             "go_offline",
+            "cd_drives",
+            "cd_disc",
+            "cd_release",
+            "cd_import",
+            "cd_import_status",
+            "cd_cancel",
         ]),
     ))
     .expect("tauri build failed");

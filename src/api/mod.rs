@@ -42,6 +42,7 @@ use crate::{
 };
 
 pub use uploads::spawn_cleanup as spawn_upload_cleanup;
+use uploads::DEFAULT_BACKEND;
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -76,7 +77,12 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
             "/albums/{id}",
             patch(edit::patch_album).delete(edit::delete_album),
         )
+        .route("/albums", post(edit::create_album))
         .route("/albums/{id}/find-cover", post(edit::find_album_cover))
+        .route(
+            "/albums/{id}/cover",
+            put(edit::upload_album_cover).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         // POST so a cross-site link can't trigger it
         .route(
             "/albums/populate-covers",

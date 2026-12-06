@@ -113,6 +113,11 @@ pub async fn commit(
         if track.title.trim().is_empty() {
             return Err(ApiError::BadRequest("titles can't be empty".into()));
         }
+        if let Some(album_id) = track.album_id
+            && Album::get_by_id(album_id, &state.sqlite).await?.is_none()
+        {
+            return Err(ApiError::BadRequest(format!("no album {album_id}")));
+        }
         let Some(meta) = file.meta.as_deref() else {
             return Err(ApiError::BadRequest(format!(
                 "file {} isn't a song",
@@ -630,9 +635,10 @@ async fn insert_tracks(
             .as_deref()
             .map(str::trim)
             .filter(|a| !a.is_empty());
-        let album_id = match album {
-            Some(album) => Some(Album::find_or_create(album, &mut tx).await?.0),
-            None => None,
+        let album_id = match (track.album_id, album) {
+            (Some(album_id), _) => Some(album_id),
+            (None, Some(album)) => Some(Album::find_or_create(album, &mut tx).await?.0),
+            (None, None) => None,
         };
 
         if let Some(album_id) = album_id {
