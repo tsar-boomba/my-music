@@ -6,7 +6,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	/**  From the setup page */
+	/**  From the setup page. Another server gets its own player and downloads */
 	setServer: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_server", { url }, options),
 	/**  Window chrome follows the page's light or dark mode */
 	setTheme: (dark: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_theme", { dark }, options),
@@ -31,6 +31,9 @@ export const commands = {
 	goOnline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_online", undefined, options),
 	/**  To the bundled page, playing what's downloaded */
 	goOffline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_offline", undefined, options),
+	currentServer: (options?: InvokeOptions) => __TAURI_INVOKE<ServerSetup>("current_server", undefined, options),
+	/**  Back to the setup page, to pick another server */
+	changeServer: (options?: InvokeOptions) => __TAURI_INVOKE<null>("change_server", undefined, options),
 	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
 	/**  Reads the disc's track list and finds the releases it could be */
 	cdDisc: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<CdDisc>("cd_disc", { drive }, options),
@@ -302,6 +305,14 @@ export type QueueView = {
 export type QueuedItem = {
 	id: number,
 	item: QueueItem,
+};
+
+/**  What the setup page shows */
+export type ServerSetup = {
+	/**  The one set up, if any */
+	server: string | null,
+	/**  It couldn't be reached and nothing's downloaded to play offline */
+	unreachable: boolean,
 };
 
 export type SourceKind = "original" | "opus";

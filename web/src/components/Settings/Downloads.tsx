@@ -1,5 +1,6 @@
 import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
 import { useState } from 'react';
+import { OFFLINE } from '../../inApp';
 import { TbX } from 'react-icons/tb';
 import { useLibrary } from '../../utils/maps';
 import { usePlaylists } from '../../utils/playlists';
@@ -13,6 +14,16 @@ export const Downloads = () => {
 	const { data: playlists } = usePlaylists();
 	const [offlineError, setOfflineError] = useState('');
 	if (!status) return null;
+
+	const changeServer = async () => {
+		setOfflineError('');
+		try {
+			const { commands } = await import('../../player/bindings');
+			await commands.changeServer();
+		} catch {
+			setOfflineError('Update the app to change servers');
+		}
+	};
 
 	const goOffline = async () => {
 		setOfflineError('');
@@ -49,6 +60,12 @@ export const Downloads = () => {
 
 	return (
 		<Stack align='center' p='md' maw={500} mx='auto'>
+			<Group gap='xs'>
+				<Text c='dimmed'>{OFFLINE ? 'Offline' : `Connected to ${location.host}`}</Text>
+				<Button size='xs' variant='light' color='gray' onClick={changeServer}>
+					Change Server
+				</Button>
+			</Group>
 			<Group gap='xs'>
 				{status.syncing && <Loader size='xs' />}
 				<Text>

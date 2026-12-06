@@ -21,6 +21,8 @@
 		"allow-downloaded-tracks",
 		"allow-offline-data",
 		"allow-go-online",
-		"allow-go-offline"
+		"allow-go-offline",
+		"allow-current-server",
+		"allow-change-server"
 	]
 }

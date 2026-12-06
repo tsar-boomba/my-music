@@ -17,6 +17,8 @@ fn main() {
             "offline_data",
             "go_online",
             "go_offline",
+            "current_server",
+            "change_server",
             "cd_drives",
             "cd_disc",
             "cd_release",

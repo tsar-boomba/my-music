@@ -74,7 +74,9 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     downloaded_tracks,
                     offline_data,
                     go_online,
-                    go_offline
+                    go_offline,
+                    current_server,
+                    change_server
                     $($command)*
                 ])
                 .events(tauri_specta::collect_events![
@@ -223,7 +225,8 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-downloaded-tracks")
         .permission("allow-offline-data")
         .permission("allow-go-online")
-        .permission("allow-go-offline");
+        .permission("allow-go-offline")
+        .permission("allow-change-server");
     #[cfg(desktop)]
     let capability = [
         "allow-cd-drives",
@@ -303,10 +306,14 @@ fn retry_first_load(window: WebviewWindow, url: Url) {
     });
 }
 
-/// From the setup page
+/// From the setup page. Another server gets its own player and downloads
 #[tauri::command]
 #[specta::specta]
-fn set_server(app: AppHandle, url: String) -> Result<(), String> {
+async fn set_server(
+    app: AppHandle,
+    state: tauri::State<'_, PlayerState>,
+    url: String,
+) -> Result<(), String> {
     let url = url.trim();
     let with_scheme = if url.contains("://") {
         url.to_string()
@@ -317,13 +324,95 @@ fn set_server(app: AppHandle, url: String) -> Result<(), String> {
     if !matches!(server.scheme(), "http" | "https") {
         return Err("use an http or https address".into());
     }
+    let changed = load_saved(&app).server.map(|s| s.origin()) != Some(server.origin());
     save(
         &app,
         &Saved {
             server: Some(server.clone()),
         },
     )?;
+    if changed {
+        // Stops what's playing, the next command starts over with this server
+        state.0.lock().await.take();
+    }
     open_server(&app, &server)
+}
+
+/// Whether setup opened because the server couldn't be reached
+struct Unreachable(std::sync::atomic::AtomicBool);
+
+/// What the setup page shows
+#[derive(Serialize, specta::Type)]
+pub struct ServerSetup {
+    /// The one set up, if any
+    server: Option<String>,
+    /// It couldn't be reached and nothing's downloaded to play offline
+    unreachable: bool,
+}
+
+#[tauri::command]
+#[specta::specta]
+fn current_server(app: AppHandle, state: tauri::State<'_, Unreachable>) -> ServerSetup {
+    ServerSetup {
+        server: load_saved(&app).server.map(|s| s.to_string()),
+        unreachable: state.0.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Back to the setup page, to pick another server
+#[tauri::command]
+#[specta::specta]
+fn change_server(app: AppHandle) -> Result<(), String> {
+    app.state::<Unreachable>()
+        .0
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    open_setup(&app)
+}
+
+/// "Change Server…" in the app menu, there whatever the server's page is
+#[cfg(target_os = "macos")]
+fn add_menu(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
+        let change = MenuItem::with_id(app, "change-server", "Change Server…", true, None::<&str>)?;
+        // After About
+        app_menu.insert(&PredefinedMenuItem::separator(app)?, 1)?;
+        app_menu.insert(&change, 2)?;
+    }
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, event| {
+        if event.id() == "change-server"
+            && let Err(err) = change_server(app.clone())
+        {
+            tracing::error!("couldn't open setup: {err}");
+        }
+    });
+    Ok(())
+}
+
+/// A bundled page. In dev it's the Vite server, not bundled
+fn local_url(app: &AppHandle, path: &str) -> Url {
+    let base = match &app.config().build.dev_url {
+        Some(dev) if tauri::is_dev() => dev.clone(),
+        _ if cfg!(any(windows, target_os = "android")) => {
+            Url::parse("http://tauri.localhost/").expect("a fixed url")
+        }
+        _ => Url::parse("tauri://localhost/").expect("a fixed url"),
+    };
+    base.join(path).expect("a fixed path")
+}
+
+fn open_setup(app: &AppHandle) -> Result<(), String> {
+    let url = local_url(app, "/setup.html");
+    if tauri::is_dev() {
+        allow_remote(app, &url);
+    }
+    match app.get_webview_window(WINDOW) {
+        Some(window) => window.navigate(url).map_err(|e| e.to_string()),
+        None if tauri::is_dev() => window(app, WebviewUrl::External(url)),
+        None => window(app, WebviewUrl::App("setup.html".into())),
+    }
 }
 
 #[tauri::command]
@@ -521,17 +610,30 @@ async fn player_snapshot(state: tauri::State<'_, PlayerState>) -> Result<PlayerS
     })
 }
 
+/// One per server, each has its own ids
 fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        // Dev servers' ids aren't the real one's
-        .join(if tauri::is_dev() {
-            "downloads-dev"
-        } else {
-            "downloads"
-        }))
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if tauri::is_dev() {
+        return Ok(data.join("downloads-dev"));
+    }
+    let Some(server) = load_saved(app).server else {
+        return Ok(data.join("downloads"));
+    };
+    let name: String = format!(
+        "{}-{}",
+        server.host_str().unwrap_or_default(),
+        server.port_or_known_default().unwrap_or_default()
+    )
+    .chars()
+    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+    .collect();
+    let dir = data.join(format!("downloads-{name}"));
+    // From before each server had its own, they're the server set up then
+    let old = data.join("downloads");
+    if !dir.exists() && old.exists() {
+        std::fs::rename(&old, &dir).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
 }
 
 /// Something's downloaded, so there's something to show offline
@@ -541,14 +643,7 @@ fn can_go_offline(app: &AppHandle) -> bool {
 
 /// The bundled web app, which runs from what's downloaded
 fn offline_url(app: &AppHandle) -> Url {
-    let base = match &app.config().build.dev_url {
-        Some(dev) if tauri::is_dev() => dev.clone(),
-        _ if cfg!(any(windows, target_os = "android")) => {
-            Url::parse("http://tauri.localhost/").expect("a fixed url")
-        }
-        _ => Url::parse("tauri://localhost/").expect("a fixed url"),
-    };
-    base.join("/?offline").expect("a fixed path")
+    local_url(app, "/?offline")
 }
 
 fn open_offline(app: &AppHandle) -> Result<(), String> {
@@ -578,17 +673,22 @@ async fn reachable(server: &Url) -> bool {
 
 /// The server's page, or the offline one when it can't be reached and
 /// something's downloaded
+/// The server's page. When it can't be reached, the offline one if something's
+/// downloaded, else setup to pick another
 fn open_start(app: &AppHandle, server: Url) -> Result<(), String> {
-    if !can_go_offline(app) {
-        return open_server(app, &server);
-    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let opened = if std::env::var_os("MY_MUSIC_OFFLINE").is_none() && reachable(&server).await {
             open_server(&app, &server)
-        } else {
+        } else if can_go_offline(&app) {
             tracing::info!("server unreachable, opening offline");
             open_offline(&app)
+        } else {
+            tracing::info!("server unreachable, nothing downloaded, opening setup");
+            app.state::<Unreachable>()
+                .0
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            open_setup(&app)
         };
         if let Err(err) = opened {
             tracing::error!("couldn't open the window: {err}");
@@ -776,6 +876,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(PlayerState::default())
         .manage(PageVisible(tokio::sync::watch::channel(true).0))
+        .manage(Unreachable(Default::default()))
         .register_asynchronous_uri_scheme_protocol("offline", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let path = request.uri().path().to_string();
@@ -786,10 +887,12 @@ pub fn run() {
             ipc.mount_events(app);
             #[cfg(desktop)]
             app.manage(cd::CdState::default());
+            #[cfg(target_os = "macos")]
+            add_menu(app.handle())?;
             let handle = app.handle();
             match server(handle) {
                 Some(server) => open_start(handle, server)?,
-                None => window(handle, WebviewUrl::App("setup.html".into()))?,
+                None => open_setup(handle)?,
             }
             Ok(())
         })

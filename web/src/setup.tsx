@@ -1,7 +1,7 @@
 // The app's first page, asking which server to open. Bundled in the app
 import '@mantine/core/styles.css';
-import { Button, Center, MantineProvider, Stack, Text, TextInput } from '@mantine/core';
-import { useState } from 'react';
+import { Button, Center, Group, MantineProvider, Stack, Text, TextInput } from '@mantine/core';
+import { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { NativeTheme } from './components/NativeTheme';
 import { commands } from './player/bindings';
@@ -11,6 +11,15 @@ const Setup = () => {
 	const [url, setUrl] = useState('');
 	const [connecting, setConnecting] = useState(false);
 	const [error, setError] = useState('');
+	// Changing servers, it can go back to the one it has
+	const [current, setCurrent] = useState<string | null>(null);
+	useEffect(() => {
+		commands.currentServer().then(({ server, unreachable }) => {
+			setCurrent(server);
+			if (server) setUrl(server);
+			if (server && unreachable) setError(`Couldn't reach ${new URL(server).host}`);
+		}, console.error);
+	}, []);
 
 	return (
 		<Center h='100vh'>
@@ -38,9 +47,26 @@ const Setup = () => {
 					onChange={(e) => setUrl(e.currentTarget.value)}
 				/>
 				{error && <Text c='red'>{error}</Text>}
-				<Button type='submit' loading={connecting}>
-					Connect
-				</Button>
+				{current && (
+					<Text size='xs' c='dimmed'>
+						Songs downloaded from each server stay with it.
+					</Text>
+				)}
+				<Group grow>
+					{current && (
+						<Button
+							variant='light'
+							color='gray'
+							disabled={connecting}
+							onClick={() => commands.goOnline().catch((e) => setError(String(e)))}
+						>
+							Cancel
+						</Button>
+					)}
+					<Button type='submit' loading={connecting}>
+						Connect
+					</Button>
+				</Group>
 			</Stack>
 		</Center>
 	);

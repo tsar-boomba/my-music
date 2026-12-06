@@ -12,6 +12,7 @@ import { apiUrl } from '../api';
 import { useNavigate } from 'react-router';
 import { mutate } from 'swr';
 import { User } from '../types/User';
+import { IN_APP, OFFLINE } from '../inApp';
 
 export const Login = () => {
 	const { register, handleSubmit } = useForm<{
@@ -69,6 +70,20 @@ export const Login = () => {
 				<Button type='submit' loading={loggingIn}>
 					Login
 				</Button>
+				{IN_APP && !OFFLINE && (
+					<Button
+						variant='subtle'
+						color='gray'
+						size='xs'
+						onClick={() =>
+							import('../player/bindings')
+								.then(({ commands }) => commands.changeServer())
+								.catch(() => setError('Update the app to change servers'))
+						}
+					>
+						Change Server
+					</Button>
+				)}
 			</Stack>
 		</Center>
 	);
