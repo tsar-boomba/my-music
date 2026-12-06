@@ -31,6 +31,57 @@ pub fn list_drives() -> Result<Vec<DriveInfo>> {
         .collect())
 }
 
+/// Opens the tray or pushes the disc out, with the OS's own tool, which also
+/// unmounts it first
+pub fn eject(path: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("diskutil");
+        c.args(["eject", path]);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        // `\\.\D:` to `D:`
+        let letter = path.trim_start_matches(r"\\.\").trim_end_matches('\\');
+        if letter.len() != 2
+            || !letter.ends_with(':')
+            || !letter.as_bytes()[0].is_ascii_alphabetic()
+        {
+            return Err(Error::Eject(format!("{path} isn't a drive letter")));
+        }
+        let mut c = std::process::Command::new("powershell");
+        c.args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{letter}').InvokeVerb('Eject')"
+            ),
+        ]);
+        // No console window flashing
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = {
+        let mut c = std::process::Command::new("eject");
+        c.arg(path);
+        c
+    };
+    let out = command.output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(Error::Eject(if text.is_empty() {
+            out.status.to_string()
+        } else {
+            text
+        }))
+    }
+}
+
 pub struct Drive {
     path: String,
     reader: CdReader,

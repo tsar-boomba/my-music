@@ -25,6 +25,7 @@ fn main() {
             "cd_import",
             "cd_import_status",
             "cd_cancel",
+            "cd_eject",
         ]),
     ))
     .expect("tauri build failed");

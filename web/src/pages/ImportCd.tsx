@@ -273,6 +273,15 @@ export const ImportCd = () => {
 		setError('');
 	};
 
+	// Out with this disc, then wait for the next
+	const another = () =>
+		run('Ejecting…', async () => {
+			const ejected = drive ? commands.cdEject(drive).then(() => '', String) : Promise.resolve('');
+			const failed = await ejected;
+			reset();
+			if (failed) setError(`${failed}. Eject the disc yourself.`);
+		});
+
 	const setAll = (on: boolean) => {
 		setLatin(on);
 		if (!form) return;
@@ -308,7 +317,7 @@ export const ImportCd = () => {
 		<Group justify='space-between'>
 			{!mobile && <Title order={2}>Import CD</Title>}
 			{(disc || status) && !status?.running && (
-				<Button size='xs' variant='light' color='gray' onClick={reset}>
+				<Button size='xs' variant='light' color='gray' onClick={status ? another : reset} loading={busy === 'Ejecting…'}>
 					{status ? 'Import Another' : 'Read Again'}
 				</Button>
 			)}

@@ -93,7 +93,8 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
     let builder = ipc!(
         [
             , cd::cd_drives, cd::cd_disc, cd::cd_release, cd::cd_import,
-            cd::cd_import_status, cd::cd_cancel
+            cd::cd_import_status, cd::cd_cancel,
+                cd::cd_eject
         ],
         [, cd::CdImportUpdate]
     );
@@ -235,6 +236,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         "allow-cd-import",
         "allow-cd-import-status",
         "allow-cd-cancel",
+        "allow-cd-eject",
     ]
     .into_iter()
     .fold(capability, |c, p| c.permission(p));

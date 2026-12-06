@@ -48,6 +48,8 @@ export const commands = {
 	cdImportStatus: (options?: InvokeOptions) => __TAURI_INVOKE<CdImportStatus>("cd_import_status", undefined, options),
 	/**  Stops after the song being read */
 	cdCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cd_cancel", undefined, options),
+	/**  Out of the drive, for the next one */
+	cdEject: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cd_eject", { drive }, options),
 };
 
 /** Events */

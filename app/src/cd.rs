@@ -268,6 +268,18 @@ pub async fn cd_drives() -> Result<Vec<CdDrive>, String> {
         .collect())
 }
 
+/// Out of the drive, for the next one
+#[tauri::command]
+#[specta::specta]
+pub async fn cd_eject(state: tauri::State<'_, CdState>, drive: String) -> Result<(), String> {
+    if state.status.lock().unwrap().running {
+        return Err("a disc is being imported".into());
+    }
+    blocking(move || my_music_cd::eject(&drive)).await?;
+    *state.disc.lock().unwrap() = None;
+    Ok(())
+}
+
 /// Reads the disc's track list and finds the releases it could be
 #[tauri::command]
 #[specta::specta]

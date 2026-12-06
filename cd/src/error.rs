@@ -12,6 +12,8 @@ pub enum Error {
     Flac(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("couldn't eject: {0}")]
+    Eject(String),
     #[cfg(feature = "lookup")]
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),

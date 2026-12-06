@@ -11,6 +11,6 @@ pub mod names;
 pub mod rip;
 pub mod toc;
 
-pub use drive::{Drive, DriveInfo, list_drives};
+pub use drive::{Drive, DriveInfo, eject, list_drives};
 pub use error::{Error, Result};
 pub use toc::{Toc, TocTrack};
