@@ -19,6 +19,7 @@ use my_music_cd::{
     names::{LatinSource, Name},
     rip::RipOptions,
 };
+use my_music_player::net::Net;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -420,14 +421,11 @@ pub async fn cd_import(
     if request.title.trim().is_empty() || request.tracks.is_empty() {
         return Err("pick some songs and give the album a title".into());
     }
-    let (client, server) = {
+    let (net, server) = {
         let native = crate::native(&app, &window, &player, true).await?;
-        (native.client.clone(), native.cookies.server.clone())
+        (native.api.clone(), native.cookies.server.clone())
     };
-    let server = Server {
-        client,
-        base: server,
-    };
+    let server = Server { net, base: server };
     let dir = app
         .path()
         .app_cache_dir()
@@ -698,8 +696,19 @@ fn rip_all(
 
 /// The server's api, logged in as the page is
 struct Server {
-    client: Client,
+    net: Arc<Net>,
     base: Url,
+}
+
+/// With what's under it, reqwest's own says little
+fn describe(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        text = format!("{text}: {err}");
+        source = err.source();
+    }
+    text
 }
 
 #[derive(Deserialize)]
@@ -729,9 +738,21 @@ impl Server {
             .map_err(|e| e.to_string())
     }
 
-    /// The server's message when it says no
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
-        let res = req.send().await.map_err(|e| e.to_string())?;
+    /// The server's message when it says no. Once more on a new pool when
+    /// connecting failed, a pooled connection may have died. Never when the
+    /// request may have reached the server, so nothing's made twice
+    async fn send(
+        &self,
+        req: impl Fn(&Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, String> {
+        let res = match req(&self.net.client()).send().await {
+            Err(err) if err.is_connect() => {
+                tracing::debug!("connecting failed, again on a new pool: {}", describe(&err));
+                req(&self.net.fresh()).send().await
+            }
+            res => res,
+        };
+        let res = res.map_err(|e| describe(&e))?;
         if res.status().is_success() {
             return Ok(res);
         }
@@ -751,15 +772,14 @@ impl Server {
         year: Option<i32>,
     ) -> Result<i64, String> {
         let body = serde_json::json!({ "title": title.trim(), "artists": artists, "year": year });
-        let res = self
-            .send(self.client.post(self.url("/albums")?).json(&body))
-            .await?;
+        let url = self.url("/albums")?;
+        let res = self.send(|c| c.post(url.clone()).json(&body)).await?;
         res.json().await.map_err(|e| e.to_string())
     }
 
     async fn album_cover(&self, album_id: i64, cover: &Picture) -> Result<(), String> {
         let url = self.url(&format!("/albums/{album_id}/cover"))?;
-        self.send(self.client.put(url).body(cover.data.clone()))
+        self.send(|c| c.put(url.clone()).body(cover.data.clone()))
             .await
             .map(|_| ())
     }
@@ -782,8 +802,9 @@ impl Server {
         let new = serde_json::json!({
             "files": [{ "name": name, "size": data.len(), "mimeType": "audio/flac" }],
         });
+        let uploads = self.url("/uploads")?;
         let session: Session = self
-            .send(self.client.post(self.url("/uploads")?).json(&new))
+            .send(|c| c.post(uploads.clone()).json(&new))
             .await?
             .json()
             .await
@@ -791,7 +812,7 @@ impl Server {
         let file_id = session.files.first().ok_or("the upload has no file")?.id;
         let url = self.url(&format!("/uploads/{}/files/{file_id}", session.id))?;
         let landed: Session = self
-            .send(self.client.put(url).body(data))
+            .send(|c| c.put(url.clone()).body(data.clone()))
             .await?
             .json()
             .await
@@ -799,7 +820,7 @@ impl Server {
         let file = landed.files.first().ok_or("the upload has no file")?;
         if file.status != "ready" {
             let session = self.url(&format!("/uploads/{}", session.id))?;
-            self.send(self.client.delete(session)).await.ok();
+            self.send(|c| c.delete(session.clone())).await.ok();
             return Err(match file.status.as_str() {
                 "duplicate" => "already in the library".into(),
                 _ => file.error.clone().unwrap_or(file.status.clone()),
@@ -822,7 +843,7 @@ impl Server {
             }],
         });
         let url = self.url(&format!("/uploads/{}/commit", session.id))?;
-        self.send(self.client.post(url).json(&commit)).await?;
+        self.send(|c| c.post(url.clone()).json(&commit)).await?;
         self.committed(session.id).await
     }
 
@@ -832,15 +853,12 @@ impl Server {
         let url = self.url(&format!("/uploads/{session_id}"))?;
         for _ in 0..600 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let res = self
-                .client
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if res.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(());
-            }
+            let res = match self.send(|c| c.get(url.clone())).await {
+                Ok(res) => res,
+                // Gone, so added
+                Err(err) if err == "not found" => return Ok(()),
+                Err(err) => return Err(err),
+            };
             let state: CommitState = res.json().await.map_err(|e| e.to_string())?;
             if let Some(err) = state.commit_error {
                 return Err(err);

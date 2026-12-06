@@ -165,7 +165,7 @@ struct Native {
     cookies: Arc<ServerCookies>,
     /// Logged in as the page, for the server's api
     #[cfg_attr(mobile, allow(dead_code))]
-    client: Client,
+    api: Arc<Net>,
 }
 
 /// Made for the first command, once the server is known
@@ -790,6 +790,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
     let downloads = Downloads::open(dir, client.clone(), server.clone());
+    let api = Arc::new(Net::new(make_client.clone()));
     let player = Player::spawn(Net::new(make_client), server, Some(downloads.clone()));
 
     // Forward what the player does to the page. Only the latest once it
@@ -847,7 +848,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         player,
         downloads,
         cookies,
-        client,
+        api,
     })
 }
 
