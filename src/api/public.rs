@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     Json, extract,
-    http::{HeaderMap, HeaderValue, header::ACCESS_CONTROL_ALLOW_ORIGIN},
+    http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::CookieJar;
@@ -175,14 +175,6 @@ struct RecentlyPlayed {
     played_at: String,
 }
 
-/// Readable from any site
-fn public(body: impl IntoResponse) -> Response {
-    let mut res = body.into_response();
-    res.headers_mut()
-        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    res
-}
-
 /// Users who haven't opted in look like no one
 async fn sharing(state: &State, username: &str) -> Result<(), ApiError> {
     let public = sqlx::query_scalar!(
@@ -294,14 +286,14 @@ pub async fn playing(
         break;
     }
     let Some((track, progress, kind)) = found else {
-        return Ok(public(Json(None::<Playing>)));
+        return Ok(Json(None::<Playing>).into_response());
     };
     let progress_secs = if track.duration > 0.0 {
         progress.min(track.duration)
     } else {
         progress
     };
-    Ok(public(Json(Some(Playing {
+    Ok(Json(Some(Playing {
         device: Device {
             id: None,
             is_active: true,
@@ -322,7 +314,8 @@ pub async fn playing(
         shuffled: false,
         playing: track,
         progress_secs,
-    }))))
+    }))
+    .into_response())
 }
 
 /// Most recent songs heard for a while, newest first
@@ -367,7 +360,7 @@ pub async fn recent(
             break;
         }
     }
-    Ok(public(Json(recent)))
+    Ok(Json(recent).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,5 +429,5 @@ pub async fn cover(
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
     );
-    Ok(public(res))
+    Ok(res)
 }

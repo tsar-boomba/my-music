@@ -16,7 +16,7 @@ use tower_http::{
         CompressionLayer, Predicate,
         predicate::{NotForContentType, SizeAbove},
     },
-    cors::{AllowHeaders, CorsLayer},
+    cors::{AllowHeaders, AllowOrigin, CorsLayer},
     normalize_path::NormalizePathLayer,
     trace::TraceLayer,
 };
@@ -61,13 +61,18 @@ async fn server(config: Config) -> color_eyre::Result<()> {
     let cors_layer = if cfg!(debug_assertions) {
         CorsLayer::very_permissive().expose_headers([SET_COOKIE])
     } else {
+        let own = HeaderValue::try_from(
+            config
+                .domain
+                .host()
+                .ok_or(eyre!("config.domain must have a host"))?,
+        )?;
+        // What users share is for any site, like a portfolio's now playing
+        let public = format!("{}/api/public/", config.domain.path().trim_end_matches('/'));
         CorsLayer::new()
-            .allow_origin(HeaderValue::try_from(
-                config
-                    .domain
-                    .host()
-                    .ok_or(eyre!("config.domain must have a host"))?,
-            )?)
+            .allow_origin(AllowOrigin::predicate(move |origin, request| {
+                *origin == own || request.uri.path().starts_with(&public)
+            }))
             .expose_headers([SET_COOKIE])
             .allow_headers(AllowHeaders::mirror_request())
             .allow_methods([
