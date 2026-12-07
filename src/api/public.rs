@@ -222,12 +222,16 @@ async fn track(state: &State, username: &str, track_id: i64) -> Result<Option<Tr
     .map_err(|e| db::Error::Select("track_artists", e))?
     .into_iter()
     .map(|a| Artist {
-        url: Some(a.link.unwrap_or_else(|| {
-            let mut url = reqwest::Url::parse("https://musicbrainz.org/search?type=artist")
-                .expect("a fixed url");
-            url.query_pairs_mut().append_pair("query", &a.name);
-            url.to_string()
-        })),
+        url: Some(
+            a.link
+                .filter(|link| public_link(state, link))
+                .unwrap_or_else(|| {
+                    let mut url = reqwest::Url::parse("https://musicbrainz.org/search?type=artist")
+                        .expect("a fixed url");
+                    url.query_pairs_mut().append_pair("query", &a.name);
+                    url.to_string()
+                }),
+        ),
         name: a.name,
     })
     .collect();
@@ -238,6 +242,18 @@ async fn track(state: &State, username: &str, track_id: i64) -> Result<Option<Tr
         url: None,
         duration: row.duration_ms.unwrap_or_default() as f64 / 1000.0,
     }))
+}
+
+/// Only to pages anyone can open: a whole http(s) url, not one of this
+/// server's, which need a login
+fn public_link(state: &State, link: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(link) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .is_some_and(|host| Some(host) != state.config.domain.host())
 }
 
 fn cover_url(state: &State, username: &str, asset_id: i64) -> Option<String> {
