@@ -294,12 +294,29 @@ pub async fn patch_album(
 }
 
 /// Its tracks stay, without an album. Ones without their own art keep the album's cover
+#[derive(Debug, Deserialize)]
+pub struct DeleteAlbumQuery {
+    /// Its songs and their files too, not only left without an album
+    #[serde(default)]
+    tracks: bool,
+}
+
 pub async fn delete_album(
     extract::State(state): extract::State<State>,
     extract::Path(album_id): extract::Path<i64>,
+    extract::Query(query): extract::Query<DeleteAlbumQuery>,
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
+    if query.tracks {
+        let track_ids = sqlx::query_scalar!("SELECT id FROM tracks WHERE album_id = $1", album_id)
+            .fetch_all(&state.sqlite)
+            .await
+            .map_err(select("tracks"))?;
+        for id in track_ids {
+            Track::delete_w_assets(id, &state.sqlite).await?;
+        }
+    }
     let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;

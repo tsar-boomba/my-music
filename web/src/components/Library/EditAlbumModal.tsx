@@ -1,4 +1,4 @@
-import { Button, FileButton, Group, NumberInput, Stack, TagsInput, Text, TextInput } from '@mantine/core';
+import { Button, Checkbox, FileButton, Group, NumberInput, Stack, TagsInput, Text, TextInput } from '@mantine/core';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -29,6 +29,7 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState('');
 	const [confirming, setConfirming] = useState(false);
+	const [withSongs, setWithSongs] = useState(false);
 	const [cover, setCover] = useState('');
 	const navigate = useNavigate();
 
@@ -93,7 +94,7 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 		setSaving(true);
 		setError('');
 		try {
-			await apiSend(`/albums/${album.id}`, 'DELETE');
+			await apiSend(`/albums/${album.id}${withSongs ? '?tracks=true' : ''}`, 'DELETE');
 			await mutate();
 			closeAllModals();
 			navigate('/albums');
@@ -144,7 +145,18 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				{cover && <Text size='sm'>{cover}</Text>}
 			</Group>
 			{error && <Text c='red'>{error}</Text>}
-			{confirming && <Text size='sm'>Its songs stay in the library without an album.</Text>}
+			{confirming &&
+				(tracks.length ? (
+					<Checkbox
+						label={`Also delete its ${tracks.length === 1 ? 'song' : `${tracks.length} songs`} and their files`}
+						description={withSongs ? "This can't be undone" : 'Otherwise they stay in the library without an album'}
+						color='red'
+						checked={withSongs}
+						onChange={(e) => setWithSongs(e.currentTarget.checked)}
+					/>
+				) : (
+					<Text size='sm'>It has no songs.</Text>
+				))}
 			<Group justify='center'>
 				<Button color='red' variant='light' loading={saving} onClick={confirming ? remove : () => setConfirming(true)}>
 					{confirming ? 'Confirm Delete' : 'Delete'}
