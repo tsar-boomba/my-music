@@ -60,6 +60,8 @@ struct State {
     /// By offset, never overlapping
     chunks: BTreeMap<u64, bytes::Bytes>,
     size: u64,
+    /// Downloaded from the start up to here, with no gap
+    prefix: u64,
     /// Where the latest read was
     reader: u64,
     download: Option<Download>,
@@ -103,6 +105,7 @@ impl State {
                 return;
             }
             self.size -= chunk.len() as u64;
+            self.prefix = self.prefix.min(start);
             self.chunks.remove(&start);
         }
     }
@@ -110,11 +113,12 @@ impl State {
 
 impl Store {
     /// Starts downloading from the beginning, which also says how long it is.
-    /// Stays up to `ahead` bytes ahead of reading
+    /// Stays up to `ahead` bytes ahead of reading. Only `ahead` is asked for,
+    /// so the connection is free for the next piece instead of hung up on
     pub async fn open(net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
         let mut tries = 1;
         let res = loop {
-            match request(&net, &url, 0, None, tries > 1).await {
+            match request(&net, &url, 0, Some(ahead), tries > 1).await {
                 Ok(res) => break res,
                 Err(err) if tries < TRIES => {
                     tracing::debug!("opening {url} failed, try {tries}: {err}");
@@ -177,7 +181,7 @@ impl Store {
     /// The whole song, once it's all downloaded and none was let go
     pub fn all(&self) -> Option<Vec<bytes::Bytes>> {
         let state = self.state.lock().unwrap();
-        if state.downloaded_to(0) < self.len {
+        if state.prefix < self.len {
             return None;
         }
         Some(state.chunks.values().cloned().collect())
@@ -374,6 +378,9 @@ async fn download(
                     tries = 0;
                     state.size += bytes.len() as u64;
                     state.chunks.insert(at, bytes.clone());
+                    while let Some(chunk) = state.chunks.get(&state.prefix) {
+                        state.prefix += chunk.len() as u64;
+                    }
                     at += bytes.len() as u64;
                 }
             }

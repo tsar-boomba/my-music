@@ -50,6 +50,11 @@ impl Queue {
         }
     }
 
+    /// Songs left to play through, the loaded and the user's
+    pub fn songs(&self) -> usize {
+        self.order.len() + self.user.len()
+    }
+
     pub fn playing_queued(&self) -> bool {
         self.playing.is_some()
     }

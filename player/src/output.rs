@@ -53,6 +53,9 @@ struct Queue {
     segment: u64,
     /// The last segment handed out by `chain`
     chained: u64,
+    /// The segment whose decoder fills the end of the queue. None after an
+    /// unchain, so a decoder that's going away can't add to the next song
+    tail: Option<u64>,
     /// Silent until `prebuffer` frames are in
     buffering: bool,
     /// The decoder has queued the last of the song
@@ -71,6 +74,7 @@ impl Queue {
             marks: VecDeque::new(),
             segment: 0,
             chained: 0,
+            tail: Some(0),
             buffering: true,
             ended: false,
             finished: false,
@@ -85,6 +89,7 @@ impl Queue {
         // e.g. looping the song was turned off after it was all queued
         self.ended = false;
         self.chained += 1;
+        self.tail = Some(self.chained);
         self.marks.push_back(Mark {
             at: self.pushed,
             segment: self.chained,
@@ -105,6 +110,7 @@ impl Queue {
         self.marks.pop_back();
         self.frames.truncate((at - self.popped) as usize);
         self.pushed = at;
+        self.tail = None;
         true
     }
 }
@@ -135,6 +141,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// The route went away, the engine pauses as soon as it's woken
+    fn lose(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+        self.finished.notify_one();
+    }
+
     fn pull<T: SizedSample + FromSample<f32>>(&self, out: &mut [T], channels: usize) {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         if self.paused.load(Ordering::Relaxed) {
@@ -195,11 +207,12 @@ impl Shared {
                 }
             }
             low = queue.frames.len() <= self.refill;
-        }
-        if crossed {
-            self.played.store(played, Ordering::Relaxed);
-        } else {
-            self.played.fetch_add(played, Ordering::Relaxed);
+            // Under the lock, so a flush in between doesn't count old frames
+            if crossed {
+                self.played.store(played, Ordering::Relaxed);
+            } else {
+                self.played.fetch_add(played, Ordering::Relaxed);
+            }
         }
         if low {
             self.space.notify_one();
@@ -216,6 +229,10 @@ enum Control {
     Pause,
     /// The OS says the stream is broken
     Rebuild,
+    /// The default device changed, maybe from headphones to the speakers
+    Route,
+    /// The device went away, like headphones on Android. Rebuilt, paused
+    Lost,
     Stop,
 }
 
@@ -275,6 +292,7 @@ impl Output {
         queue.marks.clear();
         queue.segment = 0;
         queue.chained = 0;
+        queue.tail = Some(0);
         queue.buffering = true;
         queue.ended = false;
         queue.finished = false;
@@ -282,15 +300,19 @@ impl Output {
         queue.generation
     }
 
-    /// Waits for room, then queues `frames`. False once `generation` is stale
-    pub async fn push(&self, generation: u64, frames: &[Frame]) -> bool {
+    /// Waits for room, then queues `frames`. False once `generation` is
+    /// stale, or `segment` is no longer the one filling the queue
+    pub async fn push(&self, (generation, segment): (u64, u64), frames: &[Frame]) -> bool {
         loop {
             {
                 let mut queue = self.shared.queue.lock().unwrap();
-                if queue.generation != generation {
+                if queue.generation != generation || queue.tail != Some(segment) {
                     return false;
                 }
-                if queue.frames.len() < self.shared.capacity {
+                // Within what it was made for, growing it would be under the lock
+                if queue.frames.is_empty()
+                    || queue.frames.len() + frames.len() <= self.shared.capacity
+                {
                     queue.frames.extend(frames);
                     queue.pushed += frames.len() as u64;
                     if queue.frames.len() >= self.shared.prebuffer {
@@ -489,14 +511,22 @@ impl Device {
                 move |out: &mut [T], _| shared.pull(out, channels),
                 move |err| match err.kind() {
                     ErrorKind::Xrun => tracing::debug!("output stream: {err}"),
+                    ErrorKind::DeviceNotAvailable if cfg!(target_os = "android") => {
+                        tracing::info!("output device went away: {err}");
+                        errors.send(Control::Lost).ok();
+                    }
                     ErrorKind::StreamInvalidated | ErrorKind::DeviceNotAvailable => {
                         tracing::warn!("output stream broke: {err}");
                         errors.send(Control::Rebuild).ok();
                     }
-                    // Only phones say this, and only when the route went away
+                    // iOS says this only when the route went away
                     ErrorKind::DeviceChanged if cfg!(target_os = "ios") => {
                         tracing::info!("output route went away: {err}");
-                        lost.lost.store(true, Ordering::Relaxed);
+                        lost.lose();
+                    }
+                    ErrorKind::DeviceChanged => {
+                        tracing::info!("output device changed: {err}");
+                        errors.send(Control::Route).ok();
                     }
                     _ => tracing::warn!("output stream error: {err}"),
                 },
@@ -579,6 +609,23 @@ impl Device {
                         self.play();
                     }
                 }
+                Ok(Control::Route) => {
+                    // Unplugged headphones leave the speakers, which shouldn't
+                    // suddenly play out loud. Plugging some in plays on
+                    if playing && on_speakers() {
+                        playing = false;
+                        self.pause();
+                        self.shared.lose();
+                    }
+                }
+                Ok(Control::Lost) => {
+                    self.rebuild();
+                    if playing {
+                        playing = false;
+                        self.pause();
+                        self.shared.lose();
+                    }
+                }
                 Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -598,10 +645,26 @@ impl Device {
                     tracing::warn!("the audio output won't run, pausing");
                     playing = false;
                     self.shared.stalled.store(true, Ordering::Relaxed);
+                    self.shared.finished.notify_one();
                 }
             }
         }
     }
+}
+
+/// The Mac's own speakers are the default output. They're what's left when
+/// headphones go, cpal says nothing more than the name
+fn on_speakers() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.description().ok())
+        .is_some_and(|d| {
+            let name = d.name();
+            name.ends_with("Speakers") || name == "Built-in Output"
+        })
 }
 
 /// The phone's audio session: music, so it plays in the background and with
@@ -708,6 +771,27 @@ mod tests {
         push(&shared, 3.0, 1);
         assert_eq!(pull(&shared, 2), [1.0, 3.0]);
         assert_eq!(shared.queue.lock().unwrap().segment, again);
+    }
+
+    #[tokio::test]
+    async fn an_unchained_song_cant_add_more() {
+        let output = Output {
+            shared: Arc::new(shared(0)),
+            rate: 48_000,
+            control: mpsc::channel().0,
+        };
+        let generation = output.flush();
+        assert!(output.push((generation, 0), &[[1.0; 2]; 2]).await);
+        let segment = output.chain(generation, 1.0).unwrap();
+        assert!(output.push((generation, segment), &[[2.0; 2]; 2]).await);
+        // The current song finished pushing, it can't add to the next one
+        assert!(!output.push((generation, 0), &[[9.0; 2]]).await);
+        assert!(output.unchain(generation, segment));
+        // Its decoder may still be running for a moment
+        assert!(!output.push((generation, segment), &[[9.0; 2]]).await);
+        let again = output.chain(generation, 1.0).unwrap();
+        assert!(output.push((generation, again), &[[3.0; 2]]).await);
+        assert_eq!(pull(&output.shared, 3), [1.0, 1.0, 3.0]);
     }
 
     /// Whether the decoder would wake now

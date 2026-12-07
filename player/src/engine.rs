@@ -147,6 +147,9 @@ pub(crate) struct Engine {
     chained: Option<Chained>,
     /// Opened for the first song
     output: Option<Arc<Output>>,
+    /// Being opened ahead of a play, off this thread since Bluetooth can take seconds
+    opening: Option<std::sync::mpsc::Receiver<Result<Output, String>>>,
+    opened: Arc<tokio::sync::Notify>,
     queue: Queue,
     /// Settings and status, the rest is filled in by `publish`
     state: PlayerSnapshot,
@@ -156,6 +159,8 @@ pub(crate) struct Engine {
     /// When the current play started
     started: Instant,
     songs: Vec<Song>,
+    /// Songs in a row with nothing to play, skipped up to the queue's length
+    unplayable: usize,
     /// Songs streamed in full
     cache: Option<Arc<SongCache>>,
     /// The play preloads were picked for
@@ -190,6 +195,7 @@ enum Wake {
     Decoded(Slot, Decoded),
     Finished,
     Artwork(String, Bytes),
+    Opened,
     Tick,
     Closed,
 }
@@ -230,12 +236,15 @@ impl Engine {
             decoded_rx,
             chained: None,
             output: None,
+            opening: None,
+            opened: Arc::default(),
             queue: Queue::default(),
             state: PlayerSnapshot::default(),
             current: None,
             listened: Listened::default(),
             started: Instant::now(),
             songs: Vec::new(),
+            unplayable: 0,
             preloaded_for: None,
             media,
             shown: None,
@@ -262,6 +271,7 @@ impl Engine {
                     }
                 } => Wake::Finished,
                 Some((url, bytes)) = self.artwork_rx.recv() => Wake::Artwork(url, bytes),
+                _ = self.opened.notified(), if self.opening.is_some() => Wake::Opened,
                 _ = tick.tick(), if ticking => Wake::Tick,
                 _ = tokio::time::sleep(LOADING_TICK), if loading => Wake::Tick,
             };
@@ -272,6 +282,14 @@ impl Engine {
                 Wake::Artwork(url, bytes) => {
                     if let Some(artwork) = self.artwork.as_mut().filter(|a| a.url == url) {
                         artwork.bytes = Some(bytes);
+                    }
+                }
+                Wake::Opened => {
+                    if let Some(Ok(opened)) = self.opening.as_ref().map(|rx| rx.try_recv()) {
+                        self.opening = None;
+                        if let Err(err) = self.install(opened) {
+                            tracing::debug!("opening the audio output early failed: {err}");
+                        }
                     }
                 }
                 Wake::Tick => {}
@@ -320,8 +338,9 @@ impl Engine {
             }
             PlayerCommand::Next => self.next(),
             PlayerCommand::Prev => {
-                self.chained = None;
                 if self.queue.prev() {
+                    // play_from flushes what was decoded behind the song
+                    self.chained = None;
                     self.queue_changed();
                     self.start(0.0, true);
                 }
@@ -386,8 +405,8 @@ impl Engine {
                 }
             }
             PlayerCommand::PlayQueued { queued, index } => {
-                self.chained = None;
                 if self.queue.play(queued, index) {
+                    self.chained = None;
                     self.queue_changed();
                     self.start(0.0, true);
                 }
@@ -412,11 +431,16 @@ impl Engine {
     /// Opening the audio device takes a while the first time, done before
     /// it's needed. Not started, so nothing else playing is interrupted
     fn open_output(&mut self) {
-        if self.output.is_none()
-            && let Err(err) = self.output()
-        {
-            tracing::debug!("opening the audio output early failed: {err}");
+        if self.output.is_some() || self.opening.is_some() {
+            return;
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opened = self.opened.clone();
+        tokio::task::spawn_blocking(move || {
+            tx.send(Output::new()).ok();
+            opened.notify_one();
+        });
+        self.opening = Some(rx);
     }
 
     /// Starts downloading a song that's likely to play, only the latest one
@@ -503,8 +527,8 @@ impl Engine {
     }
 
     fn next(&mut self) {
-        self.chained = None;
         if self.queue.next(self.state.shuffle) {
+            self.chained = None;
             self.queue_changed();
             self.start(0.0, true);
         }
@@ -546,10 +570,11 @@ impl Engine {
         let Some(item) = self.queue.current() else {
             return;
         };
-        let Some(kind) = self.choose(item, keep) else {
-            self.error(format!("{} has no files to play", item.title));
-            return;
-        };
+        let kind = self.choose(item, keep);
+        let title = item.title.clone();
+        let url = kind
+            .and_then(|kind| item.sources.get(kind))
+            .and_then(|url| self.base.join(url).ok());
         self.state.index = self.queue.index();
         self.state.track_id = Some(item.track_id);
         self.state.queued = self.queue.playing_queued();
@@ -560,7 +585,51 @@ impl Engine {
             last: position,
             ..Default::default()
         };
+        self.trim_songs(url.as_ref());
+        let Some(kind) = kind else {
+            // Like a deleted song. It shows, stopped, then the next plays
+            self.chained = None;
+            if let Some(output) = &self.output {
+                output.flush();
+                output.set_paused(true);
+            }
+            self.state.source = None;
+            self.state.status = PlayerStatus::Paused;
+            self.error(format!("{title} has no files to play"));
+            if play && self.unplayable < self.queue.songs() {
+                self.unplayable += 1;
+                self.next();
+            }
+            return;
+        };
+        self.unplayable = 0;
         self.play_from(kind, position, play);
+    }
+
+    /// A new play: songs not next to it stop downloading, ones that are
+    /// keep only a head start
+    fn trim_songs(&mut self, playing: Option<&Url>) {
+        let near: Vec<Url> = [
+            self.queue.peek_next(self.state.shuffle),
+            self.queue.peek_prev(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let kind = self.choose(item, None)?;
+            self.base.join(item.sources.get(kind)?).ok()
+        })
+        .collect();
+        self.songs
+            .retain(|s| s.prepared || Some(&s.url) == playing || near.contains(&s.url));
+        for song in &self.songs {
+            if !song.prepared
+                && Some(&song.url) != playing
+                && let Some(store) = song.store.get()
+            {
+                store.set_ahead(PRELOAD_AHEAD);
+            }
+        }
     }
 
     /// `keep` if it has it, else what's downloaded, else the preferred one
@@ -798,7 +867,18 @@ impl Engine {
         if let Some(output) = &self.output {
             return Ok(output.clone());
         }
-        let output = Arc::new(Output::new()?);
+        // Needed now, so whatever's left of an early open is waited for
+        let opened = match self.opening.take() {
+            Some(rx) => rx
+                .recv()
+                .unwrap_or_else(|_| Err("audio thread died".into())),
+            None => Output::new(),
+        };
+        self.install(opened)
+    }
+
+    fn install(&mut self, opened: Result<Output, String>) -> Result<Arc<Output>, String> {
+        let output = Arc::new(opened?);
         tracing::info!("audio output at {} Hz", output.rate);
         self.output = Some(output.clone());
         self.apply_volume();
@@ -1271,7 +1351,6 @@ async fn decode_inner(
     slot: Slot,
     tx: &mpsc::UnboundedSender<(Slot, Decoded)>,
 ) -> Result<(), String> {
-    let generation = slot.0;
     let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
         Input::Stream { net, store, url } => {
             let store = open(&store, net, url, AHEAD).await?;
@@ -1349,7 +1428,7 @@ async fn decode_inner(
                 .process(&audio, &mut frames)
                 .map_err(|e| e.to_string())?;
         }
-        if !output.push(generation, &frames).await {
+        if !output.push(slot, &frames).await {
             // Skipped or seeked past us
             return Ok(());
         }
@@ -1377,3 +1456,4 @@ mod tests {
         assert_eq!(opus_pre_skip(&params), 0);
     }
 }
+

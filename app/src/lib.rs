@@ -836,8 +836,15 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     });
     let mut events = player.events();
     tauri::async_runtime::spawn(async move {
-        while let Ok(event) = events.recv().await {
-            PlayerNotice(event).emit(&app_events).ok();
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    PlayerNotice(event).emit(&app_events).ok();
+                }
+                // Missed some in a burst, the rest still matter
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
         }
     });
     // Many changes a second while downloading, the page needs a few

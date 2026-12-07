@@ -272,7 +272,11 @@ async fn serve_asset(
     let range = match headers
         .typed_get::<headers::Range>()
         .and_then(|range| range.satisfiable_ranges(meta.content_length()).next())
-    {
+        // An end past the file means up to its end
+        .map(|(start, end)| match end {
+            Bound::Included(end) if end >= meta.content_length() => (start, Bound::Unbounded),
+            end => (start, end),
+        }) {
         Some(range) => {
             status = StatusCode::PARTIAL_CONTENT;
             range
