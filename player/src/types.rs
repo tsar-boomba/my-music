@@ -235,6 +235,14 @@ pub enum PlayerCommand {
     },
     /// Empties the user's queue
     ClearQueued,
+    /// Likely to be played next, like a song being pressed. Starts
+    /// downloading it so playing starts sooner
+    Prepare {
+        item: QueueItem,
+    },
+    /// A request is likely soon, like when the page is touched. Opens a
+    /// connection to the server if there's none
+    Warm,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]

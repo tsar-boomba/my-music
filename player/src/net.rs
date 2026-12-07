@@ -11,6 +11,8 @@ use reqwest::Client;
 
 /// Wall time, which keeps counting while the phone sleeps
 const QUIET: Duration = Duration::from_secs(60);
+/// Used this lately, the connection is likely still open
+const WARM: Duration = Duration::from_secs(10);
 
 pub struct Net {
     make: Box<dyn Fn() -> Client + Send + Sync>,
@@ -41,6 +43,23 @@ impl Net {
         }
         state.1 = now;
         state.0.clone()
+    }
+
+    /// Opens a connection to `url` ahead of a request that's likely soon,
+    /// unless one was used lately
+    pub fn warm(&self, url: reqwest::Url) {
+        let quiet = {
+            let state = self.state.lock().unwrap();
+            SystemTime::now()
+                .duration_since(state.1)
+                .map_or(true, |quiet| quiet > WARM)
+        };
+        if quiet {
+            let client = self.client();
+            tokio::spawn(async move {
+                client.head(url).send().await.ok();
+            });
+        }
     }
 
     /// After a request failed, it may have been on a dead connection

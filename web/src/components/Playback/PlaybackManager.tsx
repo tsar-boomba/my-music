@@ -21,6 +21,8 @@ export type SessionInit = {
 export type PlayingManagerContext = {
 	startSession: (session: SessionInit) => void;
 	addToQueue: (songs: SessionTrack[]) => void;
+	/** Likely to play soon, like when it's pressed */
+	prepare: (song: SessionTrack) => void;
 	playing: SessionTrack | null;
 };
 
@@ -35,8 +37,10 @@ const playbackContext = createContext<{
 	playing: () => SessionTrack | null;
 	startSession: (session: SessionInit) => void;
 	addToQueue: (songs: SessionTrack[]) => void;
+	prepare: (song: SessionTrack) => void;
 }>({
 	playing: () => null,
+	prepare: () => {},
 	startSession: (_) => console.log('default setPlaying unreachable'),
 	addToQueue: (_) => console.log('default addToQueue unreachable'),
 });
@@ -80,6 +84,7 @@ export const PlaybackManagerProvider = ({
 				playing: () => ref.current.playing,
 				startSession: (session: SessionInit) => ref.current.startSession(session),
 				addToQueue: (songs: SessionTrack[]) => ref.current.addToQueue(songs),
+				prepare: (song: SessionTrack) => ref.current.prepare(song),
 			}}
 		>
 			{children}
@@ -96,7 +101,7 @@ const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
 	}
 	const album = track.albumId != null ? library.albums.get(track.albumId) : undefined;
 	const cover = track.coverAssetId ?? album?.coverAssetId;
-	const has = (kind: string) => track.renditions.some((r) => r.kind === kind);
+	const file = (kind: string) => track.renditions.find((r) => r.kind === kind);
 	return {
 		trackId: track.id,
 		title: track.title,
@@ -104,8 +109,8 @@ const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
 		album: album?.title ?? '',
 		artwork: cover != null ? assetUrl(cover, 700) : undefined,
 		sources: {
-			original: has('original') ? streamUrl(track.id, 'original') : undefined,
-			opus: has('opus') ? streamUrl(track.id, 'opus') : undefined,
+			original: file('original') && streamUrl(track.id, 'original', file('original')?.assetId),
+			opus: file('opus') && streamUrl(track.id, 'opus', file('opus')?.assetId),
 		},
 		albumId: track.albumId ?? undefined,
 		gain: trackGain(library, track),
@@ -137,6 +142,9 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 			position: 0,
 			autoplay: true,
 		});
+	};
+	ref.current.prepare = (song) => {
+		if (library) player.prepare?.(queueItem(library, song));
 	};
 	ref.current.addToQueue = (added) => {
 		if (!library) return;

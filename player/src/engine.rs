@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::listens::{Listens, Observed};
-use crate::net::Net;
+use crate::{cache::SongCache, net::Net};
 use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
@@ -59,7 +59,14 @@ struct Song {
     url: Url,
     store: Cell,
     _preload: Option<Task>,
+    /// Pressed but not played (yet)
+    prepared: bool,
+    /// Put in the cache
+    cached: bool,
 }
+
+/// For a pressed song, enough to start
+const PREPARE_AHEAD: u64 = 256 * 1024;
 
 async fn open(store: &Cell, net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Store>, String> {
     store
@@ -149,6 +156,8 @@ pub(crate) struct Engine {
     /// When the current play started
     started: Instant,
     songs: Vec<Song>,
+    /// Songs streamed in full
+    cache: Option<Arc<SongCache>>,
     /// The play preloads were picked for
     preloaded_for: Option<u32>,
     media: Box<dyn MediaControls>,
@@ -191,6 +200,7 @@ impl Engine {
         net: Arc<Net>,
         base: Url,
         downloads: Option<Arc<Downloads>>,
+        cache: Option<Arc<SongCache>>,
         commands: mpsc::UnboundedReceiver<PlayerCommand>,
         snapshots: watch::Sender<PlayerSnapshot>,
         queue_tx: watch::Sender<Arc<Vec<QueueItem>>>,
@@ -210,6 +220,7 @@ impl Engine {
             net,
             base,
             downloads,
+            cache,
             commands,
             snapshots,
             queue_tx,
@@ -267,6 +278,7 @@ impl Engine {
                 Wake::Closed => break,
             }
             self.watch_output();
+            self.cache_downloaded();
             self.track_listening();
             self.observe_listens();
             self.preload();
@@ -383,6 +395,82 @@ impl Engine {
             PlayerCommand::ClearQueued => {
                 self.queue.clear_queued();
                 self.queue_changed();
+            }
+            PlayerCommand::Prepare { item } => {
+                self.open_output();
+                self.prepare(&item);
+            }
+            PlayerCommand::Warm => {
+                self.open_output();
+                if let Ok(url) = self.base.join("/api/check-auth") {
+                    self.net.warm(url);
+                }
+            }
+        }
+    }
+
+    /// Opening the audio device takes a while the first time, done before
+    /// it's needed. Not started, so nothing else playing is interrupted
+    fn open_output(&mut self) {
+        if self.output.is_none()
+            && let Err(err) = self.output()
+        {
+            tracing::debug!("opening the audio output early failed: {err}");
+        }
+    }
+
+    /// Starts downloading a song that's likely to play, only the latest one
+    fn prepare(&mut self, item: &QueueItem) {
+        let Some(kind) = self.choose(item, None) else {
+            return;
+        };
+        let Some(url) = item
+            .sources
+            .get(kind)
+            .and_then(|url| self.base.join(url).ok())
+        else {
+            return;
+        };
+        if self.local_file(item.track_id, kind).is_some()
+            || self.cache.as_ref().is_some_and(|c| c.has(&url))
+        {
+            return;
+        }
+        self.songs.retain(|s| !s.prepared || s.url == url);
+        if self.songs.iter().any(|s| s.url == url) {
+            return;
+        }
+        tracing::debug!("preparing {url}");
+        let store = Cell::default();
+        let task = tokio::spawn({
+            let (store, net, url) = (store.clone(), self.net.clone(), url.clone());
+            async move {
+                if let Err(err) = open(&store, net, url.clone(), PREPARE_AHEAD).await {
+                    tracing::debug!("preparing {url} failed: {err}");
+                }
+            }
+        });
+        self.songs.push(Song {
+            url,
+            store,
+            _preload: Some(Task(task)),
+            prepared: true,
+            cached: false,
+        });
+    }
+
+    /// Songs that downloaded in full go in the cache
+    fn cache_downloaded(&mut self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        for song in &mut self.songs {
+            if song.cached {
+                continue;
+            }
+            if let Some(all) = song.store.get().and_then(|store| store.all()) {
+                song.cached = true;
+                cache.save(&song.url, all);
             }
         }
     }
@@ -558,19 +646,28 @@ impl Engine {
         };
     }
 
-    /// The downloaded file, else the stream, sharing what's preloaded
+    /// The downloaded file, else the cached one, else the stream, sharing
+    /// what's preloaded
     fn input(&mut self, track_id: i64, kind: SourceKind, url: Url) -> (Input, bool) {
         if let Some(path) = self.local_file(track_id, kind) {
             return (Input::File(path), true);
         }
-        let store = match self.songs.iter().find(|s| s.url == url) {
-            Some(song) => song.store.clone(),
+        if let Some(path) = self.cache.as_ref().and_then(|c| c.get(&url)) {
+            return (Input::File(path), true);
+        }
+        let store = match self.songs.iter_mut().find(|s| s.url == url) {
+            Some(song) => {
+                song.prepared = false;
+                song.store.clone()
+            }
             None => {
                 let store = Cell::default();
                 self.songs.push(Song {
                     url: url.clone(),
                     store: store.clone(),
                     _preload: None,
+                    prepared: false,
+                    cached: false,
                 });
                 store
             }
@@ -887,7 +984,8 @@ impl Engine {
                     }
                     item.sources.get(kind)
                 })
-                .and_then(|url| self.base.join(url).ok());
+                .and_then(|url| self.base.join(url).ok())
+                .filter(|url| !self.cache.as_ref().is_some_and(|c| c.has(url)));
             if let Some(url) = url
                 && !wanted.contains(&url)
             {
@@ -921,6 +1019,8 @@ impl Engine {
                         url,
                         store,
                         _preload: Some(Task(task)),
+                        prepared: false,
+                        cached: false,
                     });
                 }
             }

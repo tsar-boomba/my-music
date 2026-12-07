@@ -11,6 +11,7 @@ export const Layout = ({ children }: { children?: ReactNode }) => {
 		playing: null,
 		startSession: () => console.log('default setplaying unreachable'),
 		addToQueue: () => console.log('default addToQueue unreachable'),
+		prepare: () => {},
 	});
 	const playbackManager = useMemo(() => <PlaybackManager ref={playbackRef} />, []);
 	const Shell = mobile ? MobileLayout : DesktopLayout;

@@ -63,6 +63,23 @@ export class TauriBackend implements PlayerBackend {
 		visible();
 		// Positions come once a second, bars animate over that
 		document.documentElement.style.setProperty('--position-ms', '1000ms');
+
+		// A press is likely followed by something from the server, a connection
+		// is opened while the finger's still down. Older apps don't know to
+		let warmed = 0;
+		document.addEventListener(
+			'pointerdown',
+			() => {
+				if (Date.now() - warmed < 5000) return;
+				warmed = Date.now();
+				commands.playerSend({ type: 'warm' }).catch(() => {});
+			},
+			{ capture: true, passive: true },
+		);
+	}
+
+	prepare(item: QueueItem) {
+		commands.playerSend({ type: 'prepare', item: withAbsoluteUrls(item) }).catch(() => {});
 	}
 
 	send(command: PlayerCommand) {

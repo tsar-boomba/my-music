@@ -174,6 +174,15 @@ impl Store {
         self.state.lock().unwrap().downloaded_to(pos)
     }
 
+    /// The whole song, once it's all downloaded and none was let go
+    pub fn all(&self) -> Option<Vec<bytes::Bytes>> {
+        let state = self.state.lock().unwrap();
+        if state.downloaded_to(0) < self.len {
+            return None;
+        }
+        Some(state.chunks.values().cloned().collect())
+    }
+
     /// Makes sure the bytes after `pos`'s downloaded run are coming
     fn keep_downloading(self: &Arc<Self>, state: &mut State, pos: u64) {
         let end = state.downloaded_to(pos);

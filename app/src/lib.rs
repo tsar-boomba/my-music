@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use my_music_player::{
     Player, PlayerCommand, PlayerEvent, PlayerSnapshot, QueueItem, QueueView,
+    cache::SongCache,
     downloads::{DownloadStatus, Downloads, Pin},
     net::Net,
 };
@@ -433,18 +434,21 @@ async fn player_send(
     let native = native(&app, &window, &state, load).await?;
     let mut command = command;
     // The page's urls are on the app's pages, the player gets them from the server
-    if let PlayerCommand::Load { queue: items, .. } | PlayerCommand::Enqueue { items } =
-        &mut command
-    {
-        for item in items {
-            let urls = [
-                &mut item.artwork,
-                &mut item.sources.original,
-                &mut item.sources.opus,
-            ];
-            for url in urls.into_iter().flatten() {
-                local::to_server(url, &native.remote.server);
-            }
+    let items = match &mut command {
+        PlayerCommand::Load { queue: items, .. } | PlayerCommand::Enqueue { items } => {
+            items.iter_mut().collect()
+        }
+        PlayerCommand::Prepare { item } => vec![item],
+        _ => Vec::new(),
+    };
+    for item in items {
+        let urls = [
+            &mut item.artwork,
+            &mut item.sources.original,
+            &mut item.sources.opus,
+        ];
+        for url in urls.into_iter().flatten() {
+            local::to_server(url, &native.remote.server);
         }
     }
     native.player.send(command);
@@ -782,7 +786,18 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
     let downloads = Downloads::open(dir, client.clone(), server.clone());
-    let player = Player::spawn(Net::new(make_client), server, Some(downloads.clone()));
+    // Urls hold the server, so each server's songs are apart
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .map(|dir| SongCache::new(dir.join("songs")));
+    let player = Player::spawn(
+        Net::new(make_client),
+        server,
+        Some(downloads.clone()),
+        cache,
+    );
 
     // Forward what the player does to the page. Only the latest once it
     // shows again, a hidden page would be woken for nothing

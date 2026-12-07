@@ -6,8 +6,9 @@ export const BASE_URL = import.meta.env.DEV ? `http://${HOST}` : ''; // TODO: ge
 
 export const apiUrl = (path: string) => `${BASE_URL}/api${path}`;
 /** Always pass prefer, else a transcode finishing mid-song swaps the file under the player */
-export const streamUrl = (trackId: number, prefer: string) =>
-	apiUrl(`/tracks/${trackId}/stream?prefer=${prefer}`);
+/** `version` is the file's, so a song whose file changed isn't played from an old copy */
+export const streamUrl = (trackId: number, prefer: string, version?: number) =>
+	apiUrl(`/tracks/${trackId}/stream?prefer=${prefer}${version != null ? `&v=${version}` : ''}`);
 /** Covers have 300 and 700 sizes, the closest one at least this big is served */
 export const assetUrl = (assetId: number, size?: number) =>
 	OFFLINE ? offlineCoverUrl(assetId) : apiUrl(`/assets/${assetId}${size ? `?size=${size}` : ''}`);

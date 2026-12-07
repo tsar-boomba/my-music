@@ -55,7 +55,7 @@ export const TrackList = ({
 	/** Shown instead of the duration */
 	detail?: (track: LibraryTrack, index: number) => ReactNode;
 }) => {
-	const { startSession } = usePlayback();
+	const { startSession, prepare } = usePlayback();
 	const { library } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
 	const playingId = usePlayingTrackId();
@@ -85,6 +85,8 @@ export const TrackList = ({
 					role='button'
 					className={classes.row}
 					data-dragging={dragging || undefined}
+					// Downloading starts while it's pressed, so it plays sooner on the click
+					onPointerDown={(e) => e.button === 0 && prepare({ id: track.id, title: track.title })}
 					onClick={() => startSession({ songs: tracks, start: i })}
 				>
 					{handle}

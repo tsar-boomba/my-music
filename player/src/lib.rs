@@ -1,6 +1,7 @@
 //! Native playback for my-music. The same commands, snapshots and events as
 //! the web player, so the ui doesn't care which one it talks to
 
+pub mod cache;
 pub mod downloads;
 mod engine;
 mod listens;
@@ -31,7 +32,13 @@ pub struct Player {
 impl Player {
     /// `net`'s clients carry the login, relative stream urls resolve against
     /// `base`. Songs in `downloads` play from their files
-    pub fn spawn(net: net::Net, base: Url, downloads: Option<Arc<downloads::Downloads>>) -> Self {
+    /// Songs streamed in full are kept in `cache`
+    pub fn spawn(
+        net: net::Net,
+        base: Url,
+        downloads: Option<Arc<downloads::Downloads>>,
+        cache: Option<cache::SongCache>,
+    ) -> Self {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (queue_tx, queue) = watch::channel(Arc::default());
@@ -42,6 +49,7 @@ impl Player {
             Arc::new(net),
             base,
             downloads,
+            cache.map(Arc::new),
             commands_rx,
             snapshots_tx,
             queue_tx,

@@ -243,7 +243,17 @@ position: number; autoplay: boolean } | { type: "play" } | { type: "pause" } | {
 /**  Plays one from `QueueView`, skipping the user's songs before it */
 { type: "playQueued"; queued: boolean; index: number } | 
 /**  Empties the user's queue */
-{ type: "clearQueued" };
+{ type: "clearQueued" } | 
+/**
+ *  Likely to be played next, like a song being pressed. Starts
+ *  downloading it so playing starts sooner
+ */
+{ type: "prepare"; item: QueueItem } | 
+/**
+ *  A request is likely soon, like when the page is touched. Opens a
+ *  connection to the server if there's none
+ */
+{ type: "warm" };
 
 export type PlayerEvent = 
 /**  Heard for 30s or half the song, seeks don't count. Once per play */
