@@ -181,11 +181,12 @@ pub fn populate_from_meta(meta: &mut ParsedMetadata, parsed_meta: &MetadataConta
         StandardTag::TrackNumber(n) => Some(*n),
         _ => None,
     });
-    meta.disc_no = number(|t| match t {
+    // A disc in the album's name wins: each disc tagged as its own album
+    // says it's disc 1
+    meta.disc_no = album.and_then(|(_, disc)| disc).or(number(|t| match t {
         StandardTag::DiscNumber(n) => Some(*n),
         _ => None,
-    })
-    .or(album.and_then(|(_, disc)| disc));
+    }));
     // Years and dates like "2024-05-01" or "20240501"
     meta.year = parsed_meta.tags.iter().find_map(|t| match t.std.as_ref()? {
         StandardTag::ReleaseYear(y) | StandardTag::RecordingYear(y) => Some(i64::from(*y)),

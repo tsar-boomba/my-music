@@ -1,7 +1,7 @@
 import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { notifications } from '@mantine/notifications';
-import { ReactNode, useEffect, useRef, useState } from 'react';
+import { Fragment, ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
 import { TbCircleCheckFilled, TbDots, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
 import { usePlayback, usePlayingTrackId } from '../Playback';
@@ -132,9 +132,22 @@ export const TrackList = ({
 	};
 
 	if (!actions) {
+		// An album on more than one disc says where each starts
+		const discs = numbered && new Set(tracks.map((t) => t.discNo ?? 1)).size > 1;
 		return (
 			<div>
-				{tracks.slice(0, limit).map((track, i) => row(track, i))}
+				{tracks.slice(0, limit).map((track, i) =>
+					discs && (i === 0 || (tracks[i - 1].discNo ?? 1) !== (track.discNo ?? 1)) ? (
+						<Fragment key={`${track.id}-${i}`}>
+							<Text size='sm' fw={600} c='dimmed' px='xs' pt={i ? 'md' : 0} pb={4}>
+								Disc {track.discNo ?? 1}
+							</Text>
+							{row(track, i)}
+						</Fragment>
+					) : (
+						row(track, i)
+					),
+				)}
 				{limit < tracks.length && <div ref={end} />}
 			</div>
 		);
