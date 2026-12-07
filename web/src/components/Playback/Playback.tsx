@@ -1,7 +1,7 @@
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
 import { ActionIcon, Badge, Box, Drawer, Group, Loader, Menu, Slider, Stack, Text } from '@mantine/core';
-import { PointerEvent, useEffect, useRef, useState } from 'react';
+import { PointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as classes from './Playback.css';
 import {
 	TbArrowsShuffle,
@@ -101,14 +101,19 @@ const PlayPause = ({ snapshot, size }: { snapshot: PlayerSnapshot; size: number 
 	);
 };
 
-/** A new song or a jump, which bars snap to instead of sliding there */
+/** A new song or a jump, which bars snap to instead of sliding there. For a
+ * moment after, since another update in the same frame (like loading to
+ * playing) would turn the slide back on before the snap is drawn */
 const useJumped = ({ playId, position }: PlayerSnapshot) => {
 	const last = useRef({ playId, position });
-	useEffect(() => {
-		last.current = { playId, position };
-	}, [playId, position]);
+	const snapUntil = useRef(0);
 	const gap = position - last.current.position;
-	return playId !== last.current.playId || gap < 0 || gap > 3;
+	const jumped = playId !== last.current.playId || gap < 0 || gap > 3;
+	useLayoutEffect(() => {
+		if (jumped) snapUntil.current = performance.now() + 150;
+		last.current = { playId, position };
+	});
+	return jumped || performance.now() < snapUntil.current;
 };
 const SNAP = { transition: 'none' };
 
