@@ -11,6 +11,7 @@ export const commands = {
 	/**  Window chrome follows the page's light or dark mode */
 	setTheme: (dark: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_theme", { dark }, options),
 	playerSend: (command: PlayerCommand, options?: InvokeOptions) => __TAURI_INVOKE<null>("player_send", { command }, options),
+	/**  Starts the player, so what it saved from the last run shows */
 	playerSnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<PlayerSnapshot>("player_snapshot", undefined, options),
 	/**  The songs loaded, which another page (offline or online) may have chosen */
 	playerQueue: (options?: InvokeOptions) => __TAURI_INVOKE<QueueItem[]>("player_queue", undefined, options),
@@ -239,9 +240,18 @@ position: number; autoplay: boolean } | { type: "play" } | { type: "pause" } | {
  *  Within the user's queue or the loaded songs left, as `QueueView`
  *  lists them. Never between the two
  */
-{ type: "moveQueued"; queued: boolean; from: number; to: number } | { type: "removeQueued"; queued: boolean; index: number } | 
+{ type: "moveQueued"; queued: boolean; from: number; to: number; 
+/**
+ *  The song's `QueuedItem` id, or its index in the loaded songs. Found
+ *  by it if given, the list may have moved on since it was shown
+ */
+id?: number | null } | { type: "removeQueued"; queued: boolean; index: number; 
+/**  As in `MoveQueued` */
+id?: number | null } | 
 /**  Plays one from `QueueView`, skipping the user's songs before it */
-{ type: "playQueued"; queued: boolean; index: number } | 
+{ type: "playQueued"; queued: boolean; index: number; 
+/**  As in `MoveQueued` */
+id?: number | null } | 
 /**  Empties the user's queue */
 { type: "clearQueued" } | 
 /**
@@ -257,7 +267,9 @@ position: number; autoplay: boolean } | { type: "play" } | { type: "pause" } | {
 
 export type PlayerEvent = 
 /**  Heard for 30s or half the song, seeks don't count. Once per play */
-{ type: "listened"; trackId: number } | { type: "error"; message: string };
+{ type: "listened"; trackId: number; 
+/**  The player told the server itself */
+recorded?: boolean } | { type: "error"; message: string };
 
 /**  Plays to count and errors to show */
 export type PlayerNotice = PlayerEvent;

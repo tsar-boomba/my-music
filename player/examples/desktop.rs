@@ -172,7 +172,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
             match event {
-                PlayerEvent::Listened { track_id } => println!("listened to {track_id}"),
+                PlayerEvent::Listened { track_id, .. } => println!("listened to {track_id}"),
                 PlayerEvent::Error { message } => println!("error: {message}"),
             }
         }

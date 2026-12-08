@@ -511,7 +511,14 @@ impl Device {
                 move |out: &mut [T], _| shared.pull(out, channels),
                 move |err| match err.kind() {
                     ErrorKind::Xrun => tracing::debug!("output stream: {err}"),
-                    ErrorKind::DeviceNotAvailable if cfg!(target_os = "android") => {
+                    // Unplugged, the default moves on to whatever's left
+                    ErrorKind::DeviceNotAvailable
+                        if cfg!(any(
+                            target_os = "android",
+                            target_os = "windows",
+                            target_os = "linux"
+                        )) =>
+                    {
                         tracing::info!("output device went away: {err}");
                         errors.send(Control::Lost).ok();
                     }
@@ -652,10 +659,14 @@ impl Device {
     }
 }
 
-/// The Mac's own speakers are the default output. They're what's left when
-/// headphones go, cpal says nothing more than the name
+/// The computer's own speakers are the default output. They're what's left
+/// when headphones go, cpal says nothing more than the name. Linux names
+/// say nothing, so any change counts
 fn on_speakers() -> bool {
-    if !cfg!(target_os = "macos") {
+    if cfg!(target_os = "linux") {
+        return true;
+    }
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return false;
     }
     cpal::default_host()
@@ -663,6 +674,10 @@ fn on_speakers() -> bool {
         .and_then(|d| d.description().ok())
         .is_some_and(|d| {
             let name = d.name();
+            if cfg!(target_os = "windows") {
+                // Like "Speakers (Realtek(R) Audio)"
+                return name.starts_with("Speakers");
+            }
             name.ends_with("Speakers") || name == "Built-in Output"
         })
 }

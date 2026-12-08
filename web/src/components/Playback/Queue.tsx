@@ -68,7 +68,7 @@ export const Queue = () => {
 		);
 	};
 
-	const list = (queued: boolean, ids: { key: string; trackId: number }[]) => {
+	const list = (queued: boolean, ids: { key: string; id: number; trackId: number }[]) => {
 		const item = (i: number, drag: DraggableProvided, state: DraggableStateSnapshot) => (
 			<div
 				ref={drag.innerRef}
@@ -86,8 +86,8 @@ export const Queue = () => {
 			>
 				{row(
 					ids[i].trackId,
-					() => player.send({ type: 'playQueued', queued, index: i }),
-					() => player.send({ type: 'removeQueued', queued, index: i }),
+					() => player.send({ type: 'playQueued', queued, index: i, id: ids[i].id }),
+					() => player.send({ type: 'removeQueued', queued, index: i, id: ids[i].id }),
 					<Center
 						{...drag.dragHandleProps}
 						c='dimmed'
@@ -130,12 +130,13 @@ export const Queue = () => {
 				? { ...shown, queued: moved(shown.queued, source.index, destination.index) }
 				: { ...shown, next: moved(shown.next, source.index, destination.index) },
 		);
-		player.send({ type: 'moveQueued', queued, from: source.index, to: destination.index });
+		const id = queued ? shown.queued[source.index]?.id : next[source.index]?.id;
+		player.send({ type: 'moveQueued', queued, from: source.index, to: destination.index, id });
 	};
 
 	const next = shown.next.slice(0, SHOWN).flatMap((index) => {
 		const song = songs[index];
-		return song ? [{ key: `n-${index}`, trackId: song.id }] : [];
+		return song ? [{ key: `n-${index}`, id: index, trackId: song.id }] : [];
 	});
 
 	return (
@@ -159,7 +160,7 @@ export const Queue = () => {
 						</Group>
 						{list(
 							true,
-							shown.queued.map((q) => ({ key: `q-${q.id}`, trackId: q.item.trackId })),
+							shown.queued.map((q) => ({ key: `q-${q.id}`, id: q.id, trackId: q.item.trackId })),
 						)}
 					</div>
 				)}

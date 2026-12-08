@@ -21,8 +21,8 @@ export class TauriBackend implements PlayerBackend {
 
 	constructor() {
 		// Events are newer than what was asked for before they came
-		let updated = false;
-		let queueUpdated = false;
+		let updates = 0;
+		let queueUpdates = 0;
 		const set = (snapshot: PlayerSnapshot) => {
 			this.snapshot = snapshot;
 			this.listeners.forEach((listener) => listener());
@@ -34,11 +34,11 @@ export class TauriBackend implements PlayerBackend {
 		// Listening first, so no change falls between asking and listening
 		const listening = Promise.all([
 			events.playerUpdate.listen((e) => {
-				updated = true;
+				updates++;
 				set(e.payload);
 			}),
 			events.queueUpdate.listen((e) => {
-				queueUpdated = true;
+				queueUpdates++;
 				setQueue(e.payload);
 			}),
 			events.playerNotice.listen((e) => {
@@ -46,21 +46,27 @@ export class TauriBackend implements PlayerBackend {
 				this.eventListeners.forEach((listener) => listener(e.payload));
 			}),
 		]).catch(console.error);
-		this.ready = listening
-			.then(() => commands.playerSnapshot())
-			.then((snapshot) => {
-				if (!updated) set(snapshot);
+		const refresh = () => {
+			const [seen, queueSeen] = [updates, queueUpdates];
+			commands.playerQueueView().then((queue) => {
+				if (queueUpdates === queueSeen) setQueue(queue);
 			}, console.error);
-		listening
-			.then(() => commands.playerQueueView())
-			.then((queue) => {
-				if (!queueUpdated) setQueue(queue);
+			return commands.playerSnapshot().then((snapshot) => {
+				if (updates === seen) set(snapshot);
 			}, console.error);
+		};
+		this.ready = listening.then(refresh);
 
-		// Updates pause while the page is hidden, like with the screen off. Older apps don't know to
-		const visible = () => commands.pageVisible(!document.hidden).catch(() => {});
+		// Updates pause while the page is hidden, like with the screen off. Older
+		// apps don't know to. Once it shows, asked for, as some sent while it
+		// slept can be lost
+		const visible = () => {
+			commands.pageVisible(!document.hidden).catch(() => {});
+			if (!document.hidden) listening.then(refresh);
+		};
 		document.addEventListener('visibilitychange', visible);
-		visible();
+		window.addEventListener('pageshow', visible);
+		commands.pageVisible(!document.hidden).catch(() => {});
 		// Positions come once a second, bars animate over that
 		document.documentElement.style.setProperty('--position-ms', '1000ms');
 
@@ -82,10 +88,14 @@ export class TauriBackend implements PlayerBackend {
 		commands.playerSend({ type: 'prepare', item: withAbsoluteUrls(item) }).catch(() => {});
 	}
 
+	/** Each call is its own task in the app, so one waits for the last to keep them in order */
+	private sending: Promise<unknown> = Promise.resolve();
+
 	send(command: PlayerCommand) {
 		if (command.type === 'load') command = { ...command, queue: command.queue.map(withAbsoluteUrls) };
 		if (command.type === 'enqueue') command = { ...command, items: command.items.map(withAbsoluteUrls) };
-		commands.playerSend(command).catch(console.error);
+		const sent = this.sending.then(() => commands.playerSend(command));
+		this.sending = sent.catch(console.error);
 	}
 
 	getSnapshot = () => this.snapshot;

@@ -5,6 +5,7 @@ import { LibraryMaps, artistNames, useLibrary } from '../../utils/maps';
 import { player, usePlayerSnapshot } from '../../player';
 import type { QueueItem } from '../../player/bindings';
 import { assetUrl, streamUrl } from '../../api';
+import { mutate } from 'swr';
 import { recordPlay } from '../../utils/playlists';
 import { useLeveling, usePreferOriginal } from '../../utils/usePreferOriginal';
 import { trackGain } from '../../utils/loudness';
@@ -205,12 +206,15 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		if (snapshot.index == null) return;
 		if (snapshot.status === 'playing' && Date.now() - savedAt.current < 1000) return;
 		savedAt.current = Date.now();
-		localStorage.setItem(POSITION_KEY, String(snapshot.position));
+		// A queued song's place isn't in the loaded one it'd restore
+		localStorage.setItem(POSITION_KEY, String(snapshot.queued ? 0 : snapshot.position));
 	}, [snapshot.position, snapshot.status]);
 	useEffect(
 		() =>
 			player.onEvent((event) => {
-				if (event.type === 'listened') recordPlay(event.trackId).catch(console.error);
+				if (event.type !== 'listened') return;
+				if (event.recorded) mutate('/plays/recent');
+				else recordPlay(event.trackId).catch(console.error);
 			}),
 		[],
 	);

@@ -223,15 +223,28 @@ pub enum PlayerCommand {
         queued: bool,
         from: usize,
         to: usize,
+        /// The song's `QueuedItem` id, or its index in the loaded songs. Found
+        /// by it if given, the list may have moved on since it was shown
+        #[specta(optional)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
     },
     RemoveQueued {
         queued: bool,
         index: usize,
+        /// As in `MoveQueued`
+        #[specta(optional)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
     },
     /// Plays one from `QueueView`, skipping the user's songs before it
     PlayQueued {
         queued: bool,
         index: usize,
+        /// As in `MoveQueued`
+        #[specta(optional)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
     },
     /// Empties the user's queue
     ClearQueued,
@@ -255,6 +268,9 @@ pub enum PlayerEvent {
     /// Heard for 30s or half the song, seeks don't count. Once per play
     Listened {
         track_id: i64,
+        /// The player told the server itself
+        #[serde(default)]
+        recorded: bool,
     },
     Error {
         message: String,
@@ -278,8 +294,12 @@ mod tests {
             }
         );
         assert_eq!(
-            serde_json::to_string(&PlayerEvent::Listened { track_id: 3 }).unwrap(),
-            r#"{"type":"listened","trackId":3}"#
+            serde_json::to_string(&PlayerEvent::Listened {
+                track_id: 3,
+                recorded: false
+            })
+            .unwrap(),
+            r#"{"type":"listened","trackId":3,"recorded":false}"#
         );
     }
 

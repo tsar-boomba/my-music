@@ -143,18 +143,24 @@ export class WebBackend implements PlayerBackend {
 				this.queue.enqueue(command.items);
 				this.queueChanged();
 				break;
-			case 'moveQueued':
-				if (this.queue.move(command.queued, command.from, command.to)) this.queueChanged();
+			case 'moveQueued': {
+				const from = this.find(command.queued, command.from, command.id);
+				if (from != null && this.queue.move(command.queued, from, command.to)) this.queueChanged();
 				break;
-			case 'removeQueued':
-				if (this.queue.remove(command.queued, command.index)) this.queueChanged();
+			}
+			case 'removeQueued': {
+				const index = this.find(command.queued, command.index, command.id);
+				if (index != null && this.queue.remove(command.queued, index)) this.queueChanged();
 				break;
-			case 'playQueued':
-				if (this.queue.play(command.queued, command.index)) {
+			}
+			case 'playQueued': {
+				const index = this.find(command.queued, command.index, command.id);
+				if (index != null && this.queue.play(command.queued, index)) {
 					this.queueChanged();
 					this.start(0, true);
 				}
 				break;
+			}
 			case 'clearQueued':
 				this.queue.clearQueued();
 				this.queueChanged();
@@ -164,6 +170,11 @@ export class WebBackend implements PlayerBackend {
 	}
 
 	ready = Promise.resolve();
+
+	/** By its id if given, the list may have moved on since it was shown */
+	private find(queued: boolean, at: number, id?: number | null) {
+		return id != null ? this.queue.find(queued, id) : at;
+	}
 
 	getSnapshot = () => this.snapshot;
 

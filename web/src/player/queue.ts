@@ -7,7 +7,7 @@ import type { QueueItem, QueueView, QueuedItem } from './bindings';
  */
 export class Queue {
 	private items: QueueItem[] = [];
-	/** Made once per load, so toggling shuffle keeps its order */
+	/** The next round's order when shuffled, made ahead so it can be peeked */
 	private shuffled: number[] = [];
 	/** Indexes into `items` in play order, edits change this */
 	private order: number[] = [];
@@ -21,14 +21,29 @@ export class Queue {
 	/** Replaces the loaded songs, the user's queue stays */
 	load(items: QueueItem[], index: number, shuffle: boolean) {
 		this.items = items;
-		this.shuffled = items.map((_, i) => i);
-		for (let i = this.shuffled.length - 1; i > 0; i--) {
-			const j = Math.floor(Math.random() * (i + 1));
-			[this.shuffled[i], this.shuffled[j]] = [this.shuffled[j], this.shuffled[i]];
-		}
-		this.order = this.original(shuffle);
-		this.position = Math.max(this.order.indexOf(index), 0);
+		this.order = items.map((_, i) => i);
+		this.position = Math.max(Math.min(index, items.length - 1), 0);
 		this.playing = null;
+		this.setShuffle(shuffle);
+	}
+
+	/** All the loaded songs in a random order, `first` first */
+	private shuffle(first: number | null) {
+		const order = this.items.map((_, i) => i).filter((i) => i !== first);
+		for (let i = order.length - 1; i > 0; i--) {
+			const j = Math.floor(Math.random() * (i + 1));
+			[order[i], order[j]] = [order[j], order[i]];
+		}
+		return first != null ? [first, ...order] : order;
+	}
+
+	/** A new next round, not starting with the song this one ends on */
+	private reshuffle() {
+		this.shuffled = this.shuffle(null);
+		if (this.shuffled.length > 1 && this.shuffled[0] === this.order[this.order.length - 1]) {
+			const other = 1 + Math.floor(Math.random() * (this.shuffled.length - 1));
+			[this.shuffled[0], this.shuffled[other]] = [this.shuffled[other], this.shuffled[0]];
+		}
 	}
 
 	private original(shuffle: boolean) {
@@ -63,6 +78,7 @@ export class Queue {
 		if (this.position >= this.order.length) {
 			this.order = this.original(shuffle);
 			this.position = 0;
+			if (shuffle) this.reshuffle();
 		}
 		return true;
 	}
@@ -92,11 +108,23 @@ export class Queue {
 		return this.items[this.order[position]] ?? null;
 	}
 
-	/** Back to the plain or shuffled order, from the song playing */
+	/** Back to the plain order, or a new shuffled one starting from the song playing so all the rest play after it */
 	setShuffle(shuffle: boolean) {
 		const index = this.index();
-		this.order = this.original(shuffle);
-		this.position = index != null ? Math.max(this.order.indexOf(index), 0) : 0;
+		if (shuffle) {
+			this.order = this.shuffle(index);
+			this.position = 0;
+			this.reshuffle();
+		} else {
+			this.order = this.items.map((_, i) => i);
+			this.position = index ?? 0;
+		}
+	}
+
+	/** Where a song is in `view()`'s list, by its queued id or its index in the loaded songs */
+	find(queued: boolean, id: number): number | null {
+		const at = queued ? this.user.findIndex((q) => q.id === id) : this.order.slice(this.upcoming()).indexOf(id);
+		return at >= 0 ? at : null;
 	}
 
 	enqueue(items: QueueItem[]) {

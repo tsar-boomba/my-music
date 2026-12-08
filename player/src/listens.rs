@@ -55,6 +55,8 @@ pub(crate) struct Listens {
     tx: mpsc::UnboundedSender<(Listen, bool)>,
     /// What's playing now, for users who share it
     now: mpsc::UnboundedSender<NowPlaying>,
+    /// Songs played, for the recent list
+    plays: mpsc::UnboundedSender<i64>,
 }
 
 /// Said as a song starts, pauses or seeks
@@ -126,15 +128,25 @@ impl Listens {
     pub fn new(client: Client, url: Url, file: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (now, now_rx) = mpsc::unbounded_channel();
+        let (plays, plays_rx) = mpsc::unbounded_channel();
         if let Ok(now_url) = url.join("now-playing") {
             tokio::spawn(tell(client.clone(), now_url, now_rx));
+        }
+        if let Ok(plays_url) = url.join("plays") {
+            tokio::spawn(record_plays(client.clone(), plays_url, plays_rx));
         }
         tokio::spawn(send(client, url, file, rx));
         Self {
             span: None,
             tx,
             now,
+            plays,
         }
+    }
+
+    /// Heard long enough to count as a play
+    pub fn played(&self, track_id: i64) {
+        self.plays.send(track_id).ok();
     }
 
     /// Call on every change, with nothing when nothing's loaded
@@ -239,6 +251,42 @@ async fn tell(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlayi
                 quiet_until = (!wanted).then(|| Instant::now() + NOT_SHARING);
             }
             Err(err) => tracing::debug!("now playing not sent: {err}"),
+        }
+    }
+}
+
+/// Posts plays in order, holding them while the server can't be reached
+async fn record_plays(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<i64>) {
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            match rx.recv().await {
+                Some(track_id) => pending.push_back(track_id),
+                None => return,
+            }
+        }
+        while let Ok(track_id) = rx.try_recv() {
+            pending.push_back(track_id);
+        }
+        while pending.len() > MAX_PENDING {
+            pending.pop_front();
+        }
+        let Some(&track_id) = pending.front() else {
+            continue;
+        };
+        let body = serde_json::json!({ "trackId": track_id });
+        match client.post(url.clone()).json(&body).send().await {
+            // Refused, like a song since deleted, isn't tried again
+            Ok(res) => {
+                if let Err(err) = res.error_for_status() {
+                    tracing::debug!("play not recorded: {err}");
+                }
+                pending.pop_front();
+            }
+            Err(err) => {
+                tracing::debug!("plays not sent, {} held: {err}", pending.len());
+                tokio::time::sleep(RETRY).await;
+            }
         }
     }
 }
@@ -354,6 +402,7 @@ mod tests {
             span: None,
             tx,
             now,
+            plays: mpsc::unbounded_channel().0,
         };
 
         // Resent at 15s, then ended by a pause

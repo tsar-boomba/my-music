@@ -610,28 +610,41 @@ fn native_info(app: AppHandle) -> NativeInfo {
 /// The songs loaded, which another page (offline or online) may have chosen
 #[tauri::command]
 #[specta::specta]
-async fn player_queue(state: tauri::State<'_, PlayerState>) -> Result<Vec<QueueItem>, String> {
-    Ok(match &*state.0.lock().await {
-        Some(native) => native.player.queue().to_vec(),
-        None => Vec::new(),
+async fn player_queue(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<Vec<QueueItem>, String> {
+    Ok(match native(&app, &window, &state, false).await {
+        Ok(native) => native.player.queue().to_vec(),
+        Err(_) => Vec::new(),
     })
 }
 
 #[tauri::command]
 #[specta::specta]
-async fn player_queue_view(state: tauri::State<'_, PlayerState>) -> Result<QueueView, String> {
-    Ok(match &*state.0.lock().await {
-        Some(native) => native.player.queue_view().borrow().clone(),
-        None => QueueView::default(),
+async fn player_queue_view(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<QueueView, String> {
+    Ok(match native(&app, &window, &state, false).await {
+        Ok(native) => native.player.queue_view().borrow().clone(),
+        Err(_) => QueueView::default(),
     })
 }
 
 #[tauri::command]
 #[specta::specta]
-async fn player_snapshot(state: tauri::State<'_, PlayerState>) -> Result<PlayerSnapshot, String> {
-    Ok(match &*state.0.lock().await {
-        Some(native) => native.player.snapshots().borrow().clone(),
-        None => PlayerSnapshot::default(),
+/// Starts the player, so what it saved from the last run shows
+async fn player_snapshot(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<PlayerSnapshot, String> {
+    Ok(match native(&app, &window, &state, false).await {
+        Ok(native) => native.player.snapshots().borrow().clone(),
+        Err(_) => PlayerSnapshot::default(),
     })
 }
 
@@ -805,24 +818,15 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     let mut snapshots = player.snapshots();
     let mut visible = app.state::<PageVisible>().0.subscribe();
     tauri::async_runtime::spawn(async move {
-        let mut unsent = false;
         loop {
+            // On showing it's sent again, what was sent while it slept may never
+            // have arrived
             tokio::select! {
-                changed = snapshots.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    unsent = true;
-                }
-                changed = visible.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                }
+                changed = snapshots.changed() => if changed.is_err() { return },
+                changed = visible.changed() => if changed.is_err() { return },
             }
             let snapshot = snapshots.borrow_and_update().clone();
-            if unsent && *visible.borrow_and_update() {
-                unsent = false;
+            if *visible.borrow_and_update() {
                 PlayerUpdate(snapshot).emit(&app_snapshots).ok();
             }
         }
@@ -922,8 +926,14 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the app");
+        .build(tauri::generate_context!())
+        .expect("error while building the app")
+        .run(|app, event| {
+            // Back from the background, even if the page didn't say it shows
+            if let tauri::RunEvent::Resumed = event {
+                app.state::<PageVisible>().0.send_replace(true);
+            }
+        });
 }
 
 #[cfg(test)]

@@ -34,6 +34,10 @@ const TRIES: u32 = 4;
 /// For a response to start, a dead connection never answers
 const ANSWER: Duration = Duration::from_secs(8);
 
+/// Begins the error of a download the connection dropped, which may work
+/// later, unlike one the server refused
+pub const DROPPED: &str = "connection lost: ";
+
 /// Waits longer each try
 async fn backoff(tries: u32) {
     tokio::time::sleep(Duration::from_secs(u64::from(tries))).await;
@@ -240,8 +244,8 @@ async fn request(
         .send();
     let res = tokio::time::timeout(ANSWER, send)
         .await
-        .map_err(|_| "no answer".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| format!("{DROPPED}no answer"))?
+        .map_err(|e| format!("{DROPPED}{e}"))?;
     if !res.status().is_success() {
         return Err(format!("{} from {url}", res.status()));
     }
@@ -339,8 +343,8 @@ async fn download(
                 }
             }
             let chunk = match body.chunk().await {
-                Ok(None) if at < end => Err("the connection ended early".to_string()),
-                res => res.map_err(|e| e.to_string()),
+                Ok(None) if at < end => Err(format!("{DROPPED}it ended early")),
+                res => res.map_err(|e| format!("{DROPPED}{e}")),
             };
             let chunk = match chunk {
                 Ok(chunk) => chunk,

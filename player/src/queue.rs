@@ -1,12 +1,14 @@
 //! What plays next: songs the user queued first, then the loaded ones in
 //! order or shuffled. Edits to the loaded order last until it wraps around
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{QueueItem, QueueView, QueuedItem};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Queue {
     items: Vec<QueueItem>,
-    /// Made once per load, so toggling shuffle keeps its order
+    /// The next round's order when shuffled, made ahead so it can be peeked
     shuffled: Vec<usize>,
     /// Indexes into `items` in play order, edits change this
     order: Vec<usize>,
@@ -21,13 +23,37 @@ pub struct Queue {
 impl Queue {
     /// Replaces the loaded songs, the user's queue stays
     pub fn load(&mut self, items: Vec<QueueItem>, index: usize, shuffle: bool) {
-        let mut shuffled: Vec<usize> = (0..items.len()).collect();
-        fastrand::shuffle(&mut shuffled);
         self.items = items;
-        self.shuffled = shuffled;
-        self.order = self.original(shuffle);
-        self.position = self.order.iter().position(|&i| i == index).unwrap_or(0);
+        self.order = (0..self.items.len()).collect();
+        self.position = index.min(self.items.len().saturating_sub(1));
         self.playing = None;
+        self.set_shuffle(shuffle);
+    }
+
+    /// All the loaded songs in a random order, `first` first
+    fn shuffle(&self, first: Option<usize>) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.items.len())
+            .filter(|&i| Some(i) != first)
+            .collect();
+        fastrand::shuffle(&mut order);
+        order.splice(0..0, first);
+        order
+    }
+
+    /// A new next round, not starting with the song this one ends on
+    fn reshuffle(&mut self) {
+        self.shuffled = self.shuffle(None);
+        if self.shuffled.len() > 1 && self.shuffled.first() == self.order.last() {
+            let other = fastrand::usize(1..self.shuffled.len());
+            self.shuffled.swap(0, other);
+        }
+    }
+
+    /// Whether `index` points at a loaded song, after loading from disk
+    pub fn is_valid(&self) -> bool {
+        let len = self.items.len();
+        self.order.iter().chain(&self.shuffled).all(|&i| i < len)
+            && (self.order.is_empty() || self.position < self.order.len())
     }
 
     fn original(&self, shuffle: bool) -> Vec<usize> {
@@ -41,6 +67,11 @@ impl Queue {
     /// The loaded song playing or last played
     pub fn index(&self) -> Option<usize> {
         self.order.get(self.position).copied()
+    }
+
+    /// The loaded songs
+    pub fn items(&self) -> &[QueueItem] {
+        &self.items
     }
 
     pub fn current(&self) -> Option<&QueueItem> {
@@ -74,6 +105,9 @@ impl Queue {
         if self.position >= self.order.len() {
             self.order = self.original(shuffle);
             self.position = 0;
+            if shuffle {
+                self.reshuffle();
+            }
         }
         true
     }
@@ -124,13 +158,29 @@ impl Queue {
         self.items.get(self.order[position])
     }
 
-    /// Back to the plain or shuffled order, from the song playing
+    /// Back to the plain order, or a new shuffled one starting from the song
+    /// playing so all the rest play after it
     pub fn set_shuffle(&mut self, shuffle: bool) {
         let index = self.index();
-        self.order = self.original(shuffle);
-        self.position = index
-            .and_then(|index| self.order.iter().position(|&i| i == index))
-            .unwrap_or(0);
+        if shuffle {
+            self.order = self.shuffle(index);
+            self.position = 0;
+            self.reshuffle();
+        } else {
+            self.order = (0..self.items.len()).collect();
+            self.position = index.unwrap_or(0);
+        }
+    }
+
+    /// Where a song is in `QueueView`'s list, by its `QueuedItem` id or its
+    /// index in the loaded songs
+    pub fn find(&self, queued: bool, id: u32) -> Option<usize> {
+        if queued {
+            self.user.iter().position(|q| q.id == id)
+        } else {
+            let id = id as usize;
+            self.order[self.upcoming()..].iter().position(|&i| i == id)
+        }
     }
 
     pub fn enqueue(&mut self, items: Vec<QueueItem>) {
@@ -275,17 +325,46 @@ mod tests {
     #[test]
     fn shuffled_visits_everything_once() {
         let mut q = queue(10, 4, true);
-        // Starting mid shuffle it wraps early, after that each round plays all
-        for _ in 0..10 {
+        // The picked song first, then every round plays all
+        assert_eq!(playing(&q), 4);
+        assert_eq!(q.view().next.len(), 9);
+        for _ in 0..3 {
+            let mut round = vec![playing(&q)];
+            for _ in 0..9 {
+                q.next(true);
+                round.push(playing(&q));
+            }
+            round.sort();
+            assert_eq!(round, (0..10).collect::<Vec<_>>());
             q.next(true);
         }
-        let mut round = vec![playing(&q)];
-        for _ in 0..9 {
-            q.next(true);
-            round.push(playing(&q));
-        }
-        round.sort();
-        assert_eq!(round, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn saved_and_restored_the_same() {
+        let mut q = queue(6, 2, true);
+        q.enqueue(vec![item(10)]);
+        q.next(true);
+        let back: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        assert!(back.is_valid());
+        assert_eq!(playing(&back), 10);
+        assert_eq!(back.view(), q.view());
+        assert_eq!(back.peek_ahead(true, 8), q.peek_ahead(true, 8));
+    }
+
+    #[test]
+    fn found_by_id_after_moving_on() {
+        let mut q = queue(5, 0, false);
+        q.enqueue(vec![item(10), item(11)]);
+        let id = q.view().queued[1].id;
+        assert_eq!(q.find(true, id), Some(1));
+        assert_eq!(q.find(false, 3), Some(2));
+        q.next(false);
+        assert_eq!(q.find(true, id), Some(0));
+        q.next(false);
+        q.next(false);
+        assert_eq!(q.find(false, 3), Some(1));
+        assert_eq!(q.find(false, 1), None);
     }
 
     #[test]
