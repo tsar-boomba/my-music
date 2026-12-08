@@ -245,7 +245,9 @@ position: number; autoplay: boolean } | { type: "play" } | { type: "pause" } | {
  *  The song's `QueuedItem` id, or its index in the loaded songs. Found
  *  by it if given, the list may have moved on since it was shown
  */
-id?: number | null } | { type: "removeQueued"; queued: boolean; index: number; 
+id?: number | null; 
+/**  Likewise the song at `to`, which it takes the place of */
+toId?: number | null } | { type: "removeQueued"; queued: boolean; index: number; 
 /**  As in `MoveQueued` */
 id?: number | null } | 
 /**  Plays one from `QueueView`, skipping the user's songs before it */

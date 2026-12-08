@@ -130,8 +130,16 @@ export const Queue = () => {
 				? { ...shown, queued: moved(shown.queued, source.index, destination.index) }
 				: { ...shown, next: moved(shown.next, source.index, destination.index) },
 		);
-		const id = queued ? shown.queued[source.index]?.id : next[source.index]?.id;
-		player.send({ type: 'moveQueued', queued, from: source.index, to: destination.index, id });
+		// By id, a song ending meanwhile shifts the list
+		const idAt = (i: number) => (queued ? shown.queued[i]?.id : next[i]?.id);
+		player.send({
+			type: 'moveQueued',
+			queued,
+			from: source.index,
+			to: destination.index,
+			id: idAt(source.index),
+			toId: idAt(destination.index),
+		});
 	};
 
 	const next = shown.next.slice(0, SHOWN).flatMap((index) => {

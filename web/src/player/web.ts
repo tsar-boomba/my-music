@@ -145,7 +145,8 @@ export class WebBackend implements PlayerBackend {
 				break;
 			case 'moveQueued': {
 				const from = this.find(command.queued, command.from, command.id);
-				if (from != null && this.queue.move(command.queued, from, command.to)) this.queueChanged();
+				const to = this.find(command.queued, command.to, command.toId);
+				if (from != null && to != null && this.queue.move(command.queued, from, to)) this.queueChanged();
 				break;
 			}
 			case 'removeQueued': {

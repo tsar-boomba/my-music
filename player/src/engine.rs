@@ -35,7 +35,7 @@ use crate::{
     media::{MediaControls, NowPlaying},
     output::{Halt, Output},
     queue::Queue,
-    source::{AHEAD, DROPPED, PRELOAD_AHEAD, Store},
+    source::{AHEAD, DROPPED, PRELOAD_AHEAD, RETRY_FIRST, RETRY_FOR, RETRY_MAX, Store},
     types::{
         LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, QueueItem, QueueView,
         SourceKind,
@@ -53,12 +53,8 @@ const LISTEN_SECS: f64 = 30.0;
 const PRELOAD_AFTER: Duration = Duration::from_secs(5);
 /// Further in, previous starts the song over, like the page's button
 const RESTART_AFTER: f64 = 3.0;
-/// A song that stopped downloading is tried again, waiting longer each time
-/// up to `RETRY_MAX`, for this long before it pauses
-const RETRY_FOR: Duration = Duration::from_secs(5 * 60);
-const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(15);
-/// Played this long since the last failure, the next one starts over
+/// A song that couldn't start for the connection is tried again like a
+/// download, mid song the download itself waits. Played this long since the last failure, the next one starts over
 const RETRY_RESET: Duration = Duration::from_secs(60);
 /// The queue and settings, saved when they change
 const SESSION: &str = "session.json";
@@ -310,6 +306,7 @@ impl Engine {
             net.client(),
             base.join("/api/listens").expect("a fixed path"),
             downloads.as_ref().map(|d| d.dir().join("listens.json")),
+            events.clone(),
         );
         let dir = downloads.as_ref().map(|d| d.dir().to_path_buf());
         let mut engine = Self {
@@ -364,7 +361,12 @@ impl Engine {
         let read = |name: &str| std::fs::read(dir.join(name)).ok();
         let Some(session) = read(SESSION)
             .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
-            .filter(|session| session.queue.is_valid())
+            .and_then(|session| {
+                Some(Session {
+                    queue: session.queue.restored(session.shuffle)?,
+                    ..session
+                })
+            })
         else {
             return;
         };
@@ -540,6 +542,9 @@ impl Engine {
                     let playing = self.state.status != PlayerStatus::Paused;
                     self.play_from(kind, 0.0, playing);
                     self.listened.last = 0.0;
+                } else if self.resume.is_some_and(|at| at > RESTART_AFTER) {
+                    // Restored, not started yet
+                    self.resume = Some(0.0);
                 } else if self.queue.prev() {
                     // play_from flushes what was decoded behind the song
                     self.chained = None;
@@ -604,8 +609,10 @@ impl Engine {
                 from,
                 to,
                 id,
+                to_id,
             } => {
                 if let Some(from) = self.find(queued, from, id)
+                    && let Some(to) = self.find(queued, to, to_id)
                     && self.queue.move_item(queued, from, to)
                 {
                     self.queue_changed();
@@ -779,6 +786,15 @@ impl Engine {
         }
         if !playing {
             self.retry = None;
+        }
+        // Stopped at the end of the last song, it plays again
+        let ended = match (&self.current, &self.output) {
+            (Some(current), Some(output)) => output.finished(current.generation),
+            _ => false,
+        };
+        if playing && ended {
+            let kind = self.current.as_ref().map(|c| c.kind);
+            return self.start_as(0.0, true, kind);
         }
         if let Some(current) = self.current.as_ref().filter(|c| playing && c.failed) {
             let kind = current.kind;
@@ -1440,13 +1456,8 @@ impl Engine {
             && let Some(item) = self.queue.current()
         {
             self.listened.sent = true;
+            // Said once the server has it
             self.listens.played(item.track_id);
-            self.events
-                .send(PlayerEvent::Listened {
-                    track_id: item.track_id,
-                    recorded: true,
-                })
-                .ok();
         }
     }
 

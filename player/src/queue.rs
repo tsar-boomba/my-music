@@ -49,11 +49,19 @@ impl Queue {
         }
     }
 
-    /// Whether `index` points at a loaded song, after loading from disk
-    pub fn is_valid(&self) -> bool {
+    /// Checked after loading from disk. A next round that doesn't fit is
+    /// made again
+    pub fn restored(mut self, shuffle: bool) -> Option<Self> {
         let len = self.items.len();
-        self.order.iter().chain(&self.shuffled).all(|&i| i < len)
-            && (self.order.is_empty() || self.position < self.order.len())
+        let fits = self.order.iter().all(|&i| i < len)
+            && (self.order.is_empty() || self.position < self.order.len());
+        if !fits {
+            return None;
+        }
+        if shuffle && (self.shuffled.len() != len || self.shuffled.iter().any(|&i| i >= len)) {
+            self.reshuffle();
+        }
+        Some(self)
     }
 
     fn original(&self, shuffle: bool) -> Vec<usize> {
@@ -169,6 +177,7 @@ impl Queue {
         } else {
             self.order = (0..self.items.len()).collect();
             self.position = index.unwrap_or(0);
+            self.shuffled.clear();
         }
     }
 
@@ -346,10 +355,27 @@ mod tests {
         q.enqueue(vec![item(10)]);
         q.next(true);
         let back: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
-        assert!(back.is_valid());
+        let back = back.restored(true).unwrap();
         assert_eq!(playing(&back), 10);
         assert_eq!(back.view(), q.view());
         assert_eq!(back.peek_ahead(true, 8), q.peek_ahead(true, 8));
+    }
+
+    #[test]
+    fn a_shuffle_from_before_doesnt_spoil_restoring() {
+        let mut q = queue(20, 0, true);
+        q.set_shuffle(false);
+        q.load((0..3).map(item).collect(), 1, false);
+        let back: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        assert_eq!(playing(&back.restored(false).unwrap()), 1);
+
+        let mut q = queue(20, 0, true);
+        q.shuffled = vec![99];
+        let mut back = q.restored(true).unwrap();
+        for _ in 0..40 {
+            back.next(true);
+        }
+        assert!(playing(&back) < 20);
     }
 
     #[test]

@@ -228,6 +228,10 @@ pub enum PlayerCommand {
         #[specta(optional)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u32>,
+        /// Likewise the song at `to`, which it takes the place of
+        #[specta(optional)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_id: Option<u32>,
     },
     RemoveQueued {
         queued: bool,

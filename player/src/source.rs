@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use moq_radio::symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom};
@@ -37,6 +37,12 @@ const ANSWER: Duration = Duration::from_secs(8);
 /// Begins the error of a download the connection dropped, which may work
 /// later, unlike one the server refused
 pub const DROPPED: &str = "connection lost: ";
+
+/// A dropped connection is tried again, waiting longer each time up to
+/// `RETRY_MAX`, for this long before giving up
+pub const RETRY_FOR: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 * 60 });
+pub const RETRY_FIRST: Duration = Duration::from_secs(1);
+pub const RETRY_MAX: Duration = Duration::from_secs(15);
 
 /// Waits longer each try
 async fn backoff(tries: u32) {
@@ -424,9 +430,11 @@ impl sio::Read for Reader {
         let store = self.store.clone();
         // An error from before this read may be long stale, try once more first
         let mut waited = false;
+        // While the connection's down: since when, and the wait before the next try
+        let mut dropped: Option<(Instant, Duration)> = None;
         loop {
             let arrived = store.arrived.notified();
-            {
+            let retry_in = {
                 let mut state = store.state.lock().unwrap();
                 state.reader = self.pos;
                 let have = state
@@ -446,13 +454,32 @@ impl sio::Read for Reader {
                     store.taken.notify_one();
                     return Ok(n);
                 }
-                if let Some(err) = state.error.take()
-                    && waited
-                {
+                match state.error.take() {
+                    // Waits it out, what's decoded ahead keeps playing meanwhile
+                    Some(err) if waited && err.starts_with(DROPPED) => {
+                        let (since, wait) = dropped
+                            .map_or((Instant::now(), RETRY_FIRST), |(since, wait)| {
+                                (since, (wait * 2).min(RETRY_MAX))
+                            });
+                        if since.elapsed() > RETRY_FOR {
+                            return Err(sio::Error::other("the connection stayed down"));
+                        }
+                        dropped = Some((since, wait));
+                        Some(wait)
+                    }
                     // The next read tries again
-                    return Err(sio::Error::other(err));
+                    Some(err) if waited => return Err(sio::Error::other(err)),
+                    _ => {
+                        store.keep_downloading(&mut state, self.pos);
+                        None
+                    }
                 }
-                store.keep_downloading(&mut state, self.pos);
+            };
+            if let Some(wait) = retry_in {
+                tracing::debug!("connection lost, trying again in {wait:?}");
+                tokio::time::sleep(wait).await;
+                waited = false;
+                continue;
             }
             store.taken.notify_one();
             arrived.await;
@@ -597,6 +624,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_again_is_an_error() {
+        // The connection staying down is waited out first
         let store = failed_earlier(server(false).await.0);
         let mut buf = [0; 64];
         assert!(store.reader().read(&mut buf).await.is_err());

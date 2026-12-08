@@ -10,7 +10,12 @@ use std::{
 
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{broadcast, mpsc},
+    time::Instant,
+};
+
+use crate::types::PlayerEvent;
 
 /// Kept this often while playing, so a killed app loses little
 const SEND_EVERY_SECS: f64 = 15.0;
@@ -125,7 +130,13 @@ const NOT_SHARING: Duration = Duration::from_secs(60 * 60);
 impl Listens {
     /// Sends to `url` from a task on the current runtime. Ones not sent yet
     /// are kept in `file`, so they survive the app closing while offline
-    pub fn new(client: Client, url: Url, file: Option<PathBuf>) -> Self {
+    /// `events` hears of each play once the server has it
+    pub fn new(
+        client: Client,
+        url: Url,
+        file: Option<PathBuf>,
+        events: broadcast::Sender<PlayerEvent>,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (now, now_rx) = mpsc::unbounded_channel();
         let (plays, plays_rx) = mpsc::unbounded_channel();
@@ -133,7 +144,7 @@ impl Listens {
             tokio::spawn(tell(client.clone(), now_url, now_rx));
         }
         if let Ok(plays_url) = url.join("plays") {
-            tokio::spawn(record_plays(client.clone(), plays_url, plays_rx));
+            tokio::spawn(record_plays(client.clone(), plays_url, plays_rx, events));
         }
         tokio::spawn(send(client, url, file, rx));
         Self {
@@ -256,7 +267,12 @@ async fn tell(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlayi
 }
 
 /// Posts plays in order, holding them while the server can't be reached
-async fn record_plays(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<i64>) {
+async fn record_plays(
+    client: Client,
+    url: Url,
+    mut rx: mpsc::UnboundedReceiver<i64>,
+    events: broadcast::Sender<PlayerEvent>,
+) {
     let mut pending = std::collections::VecDeque::new();
     loop {
         if pending.is_empty() {
@@ -278,8 +294,12 @@ async fn record_plays(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<
         match client.post(url.clone()).json(&body).send().await {
             // Refused, like a song since deleted, isn't tried again
             Ok(res) => {
-                if let Err(err) = res.error_for_status() {
-                    tracing::debug!("play not recorded: {err}");
+                match res.error_for_status() {
+                    Ok(_) => drop(events.send(PlayerEvent::Listened {
+                        track_id,
+                        recorded: true,
+                    })),
+                    Err(err) => tracing::debug!("play not recorded: {err}"),
                 }
                 pending.pop_front();
             }

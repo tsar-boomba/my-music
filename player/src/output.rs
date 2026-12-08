@@ -439,6 +439,8 @@ struct Device {
     format: SampleFormat,
     stream: Option<cpal::Stream>,
     errors: mpsc::Sender<Control>,
+    /// The stream is on the computer's own speakers
+    speakers: bool,
 }
 
 impl Device {
@@ -474,8 +476,10 @@ impl Device {
             format: default.sample_format(),
             stream: None,
             errors,
+            speakers: false,
         };
         this.stream = Some(this.build()?);
+        this.speakers = on_speakers();
         Ok(this)
     }
 
@@ -550,6 +554,7 @@ impl Device {
             Ok(stream) => self.stream = Some(stream),
             Err(err) => tracing::error!("couldn't reopen the audio output: {err}"),
         }
+        self.speakers = on_speakers();
     }
 
     /// Starts the stream, rebuilding it if starting fails
@@ -610,9 +615,16 @@ impl Device {
                         continue;
                     }
                     rebuilt_at = Some(Instant::now());
+                    let speakers = self.speakers;
                     self.rebuild();
                     alive_at = Instant::now();
-                    if playing {
+                    // Windows moves to the new default this way, e.g. the
+                    // speakers once headphones are unplugged
+                    if playing && cfg!(target_os = "windows") && !speakers && self.speakers {
+                        playing = false;
+                        self.pause();
+                        self.shared.lose();
+                    } else if playing {
                         self.play();
                     }
                 }
