@@ -45,14 +45,14 @@ const NAV: NavItem[] = [
 	{ label: 'Settings', path: '/settings', icon: <SettingsIcon /> },
 ];
 
-/** Only admins get around the library, others just have home and their stats */
+/** Settings are only for admins */
 export const navItems = (user: User | undefined): NavItem[] =>
 	// Offline is browsing what's downloaded
 	OFFLINE
 		? NAV.filter((item) => ['/', '/albums', '/artists'].includes(item.path))
 		: !user || user.admin
 			? NAV
-			: NAV.filter((item) => item.path === '/' || item.path === '/stats');
+			: NAV.filter((item) => item.path !== '/settings');
 
 /** Albums/1 is under albums, tags and playlists are under home */
 export const isActive = (item: NavItem, pathname: string) =>
