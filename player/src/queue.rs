@@ -7,6 +7,8 @@ use crate::types::{QueueItem, QueueView, QueuedItem};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Queue {
+    /// Saved apart, they only change on a load
+    #[serde(skip)]
     items: Vec<QueueItem>,
     /// The next round's order when shuffled, made ahead so it can be peeked
     shuffled: Vec<usize>,
@@ -49,9 +51,10 @@ impl Queue {
         }
     }
 
-    /// Checked after loading from disk. A next round that doesn't fit is
-    /// made again
-    pub fn restored(mut self, shuffle: bool) -> Option<Self> {
+    /// Loaded from disk, with its songs saved apart. Checked, a next round
+    /// that doesn't fit is made again
+    pub fn restored(mut self, items: Vec<QueueItem>, shuffle: bool) -> Option<Self> {
+        self.items = items;
         let len = self.items.len();
         let fits = self.order.iter().all(|&i| i < len)
             && (self.order.is_empty() || self.position < self.order.len());
@@ -355,7 +358,7 @@ mod tests {
         q.enqueue(vec![item(10)]);
         q.next(true);
         let back: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
-        let back = back.restored(true).unwrap();
+        let back = back.restored(q.items().to_vec(), true).unwrap();
         assert_eq!(playing(&back), 10);
         assert_eq!(back.view(), q.view());
         assert_eq!(back.peek_ahead(true, 8), q.peek_ahead(true, 8));
@@ -367,11 +370,15 @@ mod tests {
         q.set_shuffle(false);
         q.load((0..3).map(item).collect(), 1, false);
         let back: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
-        assert_eq!(playing(&back.restored(false).unwrap()), 1);
+        assert_eq!(
+            playing(&back.restored(q.items().to_vec(), false).unwrap()),
+            1
+        );
 
         let mut q = queue(20, 0, true);
         q.shuffled = vec![99];
-        let mut back = q.restored(true).unwrap();
+        let items = q.items().to_vec();
+        let mut back = q.restored(items, true).unwrap();
         for _ in 0..40 {
             back.next(true);
         }

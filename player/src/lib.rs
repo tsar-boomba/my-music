@@ -9,6 +9,7 @@ mod media;
 pub mod net;
 mod output;
 pub mod queue;
+mod resample;
 mod source;
 pub mod types;
 

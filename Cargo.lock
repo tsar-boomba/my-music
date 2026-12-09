@@ -3894,6 +3894,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-media-player",
  "reqwest",
+ "rubato",
  "serde",
  "serde_json",
  "specta",

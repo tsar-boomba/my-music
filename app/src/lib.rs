@@ -831,9 +831,16 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
             }
         }
     });
+    // Likewise what's next, the page asks for it when it shows
     let (app_views, mut views) = (app.clone(), player.queue_view());
+    let mut visible = app.state::<PageVisible>().0.subscribe();
     tauri::async_runtime::spawn(async move {
         while views.changed().await.is_ok() {
+            while !*visible.borrow_and_update() {
+                if visible.changed().await.is_err() {
+                    return;
+                }
+            }
             let view = views.borrow_and_update().clone();
             QueueUpdate(view).emit(&app_views).ok();
         }

@@ -13,7 +13,7 @@ use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
     demuxer::{Demuxer, Packet},
-    resample::{Frame, Resampler, stereo},
+    resample::{Frame, stereo},
     symphonia::core::audio::{Audio, AudioBuffer},
     symphonia::core::{
         codecs::audio::{AudioCodecParameters, well_known::CODEC_ID_OPUS},
@@ -35,6 +35,7 @@ use crate::{
     media::{MediaControls, NowPlaying},
     output::{Halt, Output},
     queue::Queue,
+    resample::Resampler,
     source::{AHEAD, DROPPED, PRELOAD_AHEAD, RETRY_FIRST, RETRY_FOR, RETRY_MAX, Store},
     types::{
         LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, QueueItem, QueueView,
@@ -45,8 +46,11 @@ use crate::{
 /// Position updates while playing, the page animates between them. Paused
 /// or idle, nothing wakes on a timer
 const TICK: Duration = Duration::from_secs(1);
-/// While loading, so playing shows as soon as the sound starts
+/// While loading, so playing shows as soon as the sound starts. Slower
+/// once it's taking a while, like the connection waited out
 const LOADING_TICK: Duration = Duration::from_millis(50);
+const SLOW_LOADING_TICK: Duration = Duration::from_millis(500);
+const SLOW_LOADING_AFTER: Duration = Duration::from_secs(2);
 /// Heard this long, or half a shorter song, counts as a play
 const LISTEN_SECS: f64 = 30.0;
 /// Preloading waits this long for the playing song to download first
@@ -58,6 +62,8 @@ const RESTART_AFTER: f64 = 3.0;
 const RETRY_RESET: Duration = Duration::from_secs(60);
 /// The queue and settings, saved when they change
 const SESSION: &str = "session.json";
+/// The loaded songs, saved apart since they only change on a load and can be many
+const ITEMS: &str = "queue.json";
 /// Where in the song, saved every `PLACE_EVERY` seconds while playing
 const PLACE: &str = "place.json";
 const PLACE_EVERY: f64 = 10.0;
@@ -120,6 +126,8 @@ struct SessionRef<'a> {
     shuffle: bool,
     loop_mode: LoopMode,
     play_id: u32,
+    /// The load its songs are from
+    load: u64,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +136,20 @@ struct Session {
     shuffle: bool,
     loop_mode: LoopMode,
     play_id: u32,
+    #[serde(default)]
+    load: u64,
+}
+
+#[derive(Serialize)]
+struct ItemsRef<'a> {
+    load: u64,
+    items: &'a [QueueItem],
+}
+
+#[derive(Deserialize)]
+struct Items {
+    load: u64,
+    items: Vec<QueueItem>,
 }
 
 /// Saved more often than the session, so it's small
@@ -136,6 +158,9 @@ struct Place {
     /// The session's this place is in
     play_id: u32,
     position: f64,
+    /// Of the song, so a restored one shows how long it is
+    #[serde(default)]
+    duration: Option<f64>,
     volume: f32,
     muted: bool,
 }
@@ -162,7 +187,9 @@ fn keep(path: PathBuf) -> watch::Sender<Vec<u8>> {
 
 struct Saver {
     session: watch::Sender<Vec<u8>>,
+    items: watch::Sender<Vec<u8>>,
     place: watch::Sender<Vec<u8>>,
+    items_saved: Option<u64>,
     /// What was last saved
     session_key: Option<(u32, u64, bool, LoopMode)>,
     place_saved: Option<Place>,
@@ -252,6 +279,10 @@ pub(crate) struct Engine {
     artwork_rx: mpsc::UnboundedReceiver<(String, Bytes)>,
     /// Restored and not started yet, played from here
     resume: Option<f64>,
+    /// The restored song's, from when it last played
+    resume_duration: Option<f64>,
+    /// Changes with each load, says which saved songs the session goes with
+    load: u64,
     retry: Option<Retry>,
     /// Counts queue changes, so the session is saved after one
     queue_changes: u64,
@@ -340,6 +371,8 @@ impl Engine {
             artwork_tx,
             artwork_rx,
             resume: None,
+            resume_duration: None,
+            load: 0,
             retry: None,
             queue_changes: 0,
             saver: None,
@@ -348,7 +381,9 @@ impl Engine {
             engine.restore(&dir);
             engine.saver = Some(Saver {
                 session: keep(dir.join(SESSION)),
+                items: keep(dir.join(ITEMS)),
                 place: keep(dir.join(PLACE)),
+                items_saved: None,
                 session_key: None,
                 place_saved: None,
             });
@@ -359,17 +394,20 @@ impl Engine {
     /// Back where the last run was, paused. Nothing opens until it plays
     fn restore(&mut self, dir: &Path) {
         let read = |name: &str| std::fs::read(dir.join(name)).ok();
+        let items = read(ITEMS).and_then(|bytes| serde_json::from_slice::<Items>(&bytes).ok());
         let Some(session) = read(SESSION)
             .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
             .and_then(|session| {
+                let items = items.filter(|items| items.load == session.load)?.items;
                 Some(Session {
-                    queue: session.queue.restored(session.shuffle)?,
+                    queue: session.queue.restored(items, session.shuffle)?,
                     ..session
                 })
             })
         else {
             return;
         };
+        self.load = session.load;
         let place = read(PLACE).and_then(|bytes| serde_json::from_slice::<Place>(&bytes).ok());
         if let Some(place) = place {
             self.state.volume = place.volume;
@@ -385,11 +423,9 @@ impl Engine {
         self.state.index = self.queue.index();
         self.state.queued = self.queue.playing_queued();
         self.state.status = PlayerStatus::Paused;
-        self.resume = Some(
-            place
-                .filter(|p| p.play_id == session.play_id)
-                .map_or(0.0, |p| p.position),
-        );
+        let place = place.filter(|p| p.play_id == session.play_id);
+        self.resume = Some(place.map_or(0.0, |p| p.position));
+        self.resume_duration = place.and_then(|p| p.duration);
         self.queue_tx
             .send_replace(Arc::new(self.queue.items().to_vec()));
         self.queue_changed();
@@ -398,7 +434,7 @@ impl Engine {
 
     /// The session when the queue or song changed, the place as it moves
     fn save(&mut self) {
-        let position = self.position();
+        let (position, duration) = (self.position(), self.duration());
         let Some(saver) = &mut self.saver else {
             return;
         };
@@ -408,6 +444,16 @@ impl Engine {
             self.state.shuffle,
             self.state.loop_mode,
         );
+        if saver.items_saved != Some(self.load) {
+            saver.items_saved = Some(self.load);
+            let items = ItemsRef {
+                load: self.load,
+                items: self.queue.items(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&items) {
+                saver.items.send_replace(bytes);
+            }
+        }
         if saver.session_key != Some(key) {
             saver.session_key = Some(key);
             let session = SessionRef {
@@ -415,6 +461,7 @@ impl Engine {
                 shuffle: self.state.shuffle,
                 loop_mode: self.state.loop_mode,
                 play_id: self.state.play_id,
+                load: self.load,
             };
             if let Ok(bytes) = serde_json::to_vec(&session) {
                 saver.session.send_replace(bytes);
@@ -430,6 +477,7 @@ impl Engine {
         let place = Place {
             play_id: self.state.play_id,
             position,
+            duration,
             volume: self.state.volume,
             muted: self.state.muted,
         };
@@ -444,6 +492,7 @@ impl Engine {
     pub async fn run(mut self) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut loading_since: Option<Instant> = None;
         loop {
             let output = self.output.clone();
             let ticking = self.state.status == PlayerStatus::Playing;
@@ -451,6 +500,12 @@ impl Engine {
             // Not while waiting to try again, it'd be a while
             let loading =
                 ticking && retry_at.is_none() && output.as_deref().is_some_and(Output::buffering);
+            let since = loading.then(|| *loading_since.get_or_insert_with(Instant::now));
+            loading_since = since;
+            let loading_tick = match since {
+                Some(since) if since.elapsed() > SLOW_LOADING_AFTER => SLOW_LOADING_TICK,
+                _ => LOADING_TICK,
+            };
             let wake = tokio::select! {
                 command = self.commands.recv() => command.map_or(Wake::Closed, Wake::Command),
                 Some((slot, decoded)) = self.decoded_rx.recv() => Wake::Decoded(slot, decoded),
@@ -464,7 +519,7 @@ impl Engine {
                 _ = self.opened.notified(), if self.opening.is_some() => Wake::Opened,
                 _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() => Wake::Retry,
                 _ = tick.tick(), if ticking => Wake::Tick,
-                _ = tokio::time::sleep(LOADING_TICK), if loading => Wake::Tick,
+                _ = tokio::time::sleep(loading_tick), if loading => Wake::Tick,
             };
             match wake {
                 Wake::Command(command) => self.handle(command),
@@ -512,6 +567,7 @@ impl Engine {
                 // A new song starts, flushing whatever was decoded ahead
                 self.chained = None;
                 self.queue_tx.send_replace(Arc::new(queue.clone()));
+                self.load = fastrand::u64(..);
                 self.queue.load(queue, index, self.state.shuffle);
                 self.queue_changed();
                 if self.queue.current().is_none() {
@@ -558,12 +614,12 @@ impl Engine {
                     self.resume = Some(seconds.max(0.0));
                 } else if let Some(current) = &self.current {
                     let end = current.duration.unwrap_or(f64::MAX);
-                    if seconds >= end - 0.25 {
-                        // Formats can't seek to the very end, it's the same as finishing
-                        return self.song_ended();
-                    }
                     let kind = current.kind;
                     let playing = self.state.status != PlayerStatus::Paused;
+                    if seconds >= end - 0.25 {
+                        // Formats can't seek to the very end, it's the same as finishing
+                        return self.song_ended(playing);
+                    }
                     self.play_from(kind, seconds.clamp(0.0, end), playing);
                     self.listened.last = self.position();
                 }
@@ -728,6 +784,13 @@ impl Engine {
                 cache.save(&song.url, all);
             }
         }
+        // Once on disk they play from there, the copy in memory can go
+        let playing = self.current.as_ref().and_then(|current| {
+            let url = self.queue.current()?.sources.get(current.kind)?;
+            self.base.join(url).ok()
+        });
+        self.songs
+            .retain(|s| !s.cached || Some(&s.url) == playing.as_ref() || !cache.has(&s.url));
     }
 
     /// The ui shows what's next, and preloading follows it
@@ -762,12 +825,16 @@ impl Engine {
 
     /// False when there's nothing to go on to
     fn next(&mut self) -> bool {
+        self.advance(true)
+    }
+
+    fn advance(&mut self, play: bool) -> bool {
         if !self.queue.next(self.state.shuffle) {
             return false;
         }
         self.chained = None;
         self.queue_changed();
-        self.start(0.0, true);
+        self.start(0.0, play);
         true
     }
 
@@ -1307,23 +1374,32 @@ impl Engine {
             _ => false,
         };
         if done {
-            self.song_ended();
+            self.song_ended(true);
         }
     }
 
-    fn song_ended(&mut self) {
+    /// On to what's next, `play`ing it or ready to
+    fn song_ended(&mut self, play: bool) {
         match self.state.loop_mode {
             // Again in the source picked for it
             LoopMode::Song => {
                 let kind = self.current.as_ref().map(|c| c.kind);
-                self.start_as(0.0, true, kind);
+                self.start_as(0.0, play, kind);
             }
             LoopMode::Queue => {
                 // Only the user's songs were left, stays at the end
-                if !self.next() {
+                if !self.advance(play) {
                     self.set_playing(false);
                 }
             }
+        }
+    }
+
+    /// Of the song, once it's known
+    fn duration(&self) -> Option<f64> {
+        match &self.current {
+            Some(current) => current.duration,
+            None => self.resume.and(self.resume_duration),
         }
     }
 
@@ -1479,7 +1555,7 @@ impl Engine {
         let output = self.output.as_deref();
         let mut snapshot = self.state.clone();
         snapshot.position = self.position();
-        snapshot.duration = self.current.as_ref().and_then(|c| c.duration);
+        snapshot.duration = self.duration();
         snapshot.buffered = self.buffered();
         if snapshot.status == PlayerStatus::Playing && output.is_some_and(Output::buffering) {
             snapshot.status = PlayerStatus::Loading;
@@ -1750,16 +1826,26 @@ async fn decode_inner(
             let (left, right) = stereo(&audio).map_err(|e| e.to_string())?;
             frames.extend(left.iter().zip(right).map(|(&l, &r)| [l, r]));
         } else {
+            if let Some(old) = resampler.as_mut().filter(|r| r.input_rate != rate) {
+                old.finish(&mut frames)?;
+                resampler = None;
+            }
             let resampler = match &mut resampler {
-                Some(resampler) if resampler.input_rate == rate => resampler,
-                slot => slot.insert(Resampler::new(rate, output.rate).map_err(|e| e.to_string())?),
+                Some(resampler) => resampler,
+                None => resampler.insert(Resampler::new(rate, output.rate)?),
             };
-            resampler
-                .process(&audio, &mut frames)
-                .map_err(|e| e.to_string())?;
+            resampler.process(&audio, &mut frames)?;
         }
         if !output.push(slot, &frames).await {
             // Skipped or seeked past us
+            return Ok(());
+        }
+    }
+    // What the resampler still holds, so the next song meets it with no gap
+    if let Some(resampler) = &mut resampler {
+        frames.clear();
+        resampler.finish(&mut frames)?;
+        if !output.push(slot, &frames).await {
             return Ok(());
         }
     }
@@ -1838,10 +1924,12 @@ mod tests {
         });
         first.handle(PlayerCommand::SetVolume { volume: 0.5 });
         first.resume = Some(42.0);
+        first.resume_duration = Some(180.0);
         first.save();
         for _ in 0..100 {
             let place = std::fs::read(dir.join(PLACE)).unwrap_or_default();
-            if std::fs::metadata(dir.join(SESSION)).is_ok() && !place.is_empty() {
+            let saved = [SESSION, ITEMS].iter().all(|f| dir.join(f).exists());
+            if saved && !place.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1851,6 +1939,7 @@ mod tests {
         assert_eq!(second.state.status, PlayerStatus::Paused);
         assert_eq!(second.state.volume, 0.5);
         assert_eq!(second.position(), 42.0);
+        assert_eq!(second.duration(), Some(180.0));
         assert_eq!(second.queue.view(), first.queue.view());
         std::fs::remove_dir_all(dir).ok();
     }
