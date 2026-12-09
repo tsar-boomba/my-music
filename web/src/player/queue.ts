@@ -1,5 +1,8 @@
 import type { QueueItem, QueueView, QueuedItem } from './bindings';
 
+/** Loaded songs said with what they are, more than a list shows */
+const SHOWN = 100;
+
 /**
  * What plays next, like the Rust player's queue: songs the user queued first,
  * then the loaded ones in order or shuffled. Edits to the loaded order last
@@ -173,6 +176,8 @@ export class Queue {
 	}
 
 	view(): QueueView {
-		return { queued: [...this.user], next: this.order.slice(this.upcoming()) };
+		const next = this.order.slice(this.upcoming());
+		const upcoming = next.slice(0, SHOWN).map((i) => ({ id: i, trackId: this.items[i].trackId }));
+		return { queued: [...this.user], next, upcoming };
 	}
 }

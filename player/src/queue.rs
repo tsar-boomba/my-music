@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{QueueItem, QueueView, QueuedItem};
+use crate::types::{QueueItem, QueueView, QueuedItem, Upcoming};
+
+/// Loaded songs said with what they are, more than a list shows
+const SHOWN: usize = 100;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Queue {
@@ -271,9 +274,19 @@ impl Queue {
     }
 
     pub fn view(&self) -> QueueView {
+        let next = &self.order[self.upcoming()..];
+        let upcoming = next
+            .iter()
+            .take(SHOWN)
+            .map(|&i| Upcoming {
+                id: i as u32,
+                track_id: self.items[i].track_id,
+            })
+            .collect();
         QueueView {
             queued: self.user.clone(),
-            next: self.order[self.upcoming()..].to_vec(),
+            next: next.to_vec(),
+            upcoming,
         }
     }
 }
@@ -383,6 +396,17 @@ mod tests {
             back.next(true);
         }
         assert!(playing(&back) < 20);
+    }
+
+    #[test]
+    fn says_which_songs_are_next() {
+        let mut q = queue(150, 10, false);
+        let view = q.view();
+        assert_eq!(view.next.len(), 139);
+        assert_eq!(view.upcoming.len(), SHOWN);
+        assert_eq!((view.upcoming[0].id, view.upcoming[0].track_id), (11, 11));
+        q.move_item(false, 2, 0);
+        assert_eq!(q.view().upcoming[0].track_id, 13);
     }
 
     #[test]

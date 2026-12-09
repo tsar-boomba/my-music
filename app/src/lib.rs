@@ -31,8 +31,9 @@ fn since_start() -> Duration {
 const WINDOW: &str = "main";
 
 /// Bumped when commands or events change, so the server's page, which
-/// updates without the app, knows what this build understands
-const NATIVE_API: u32 = 0;
+/// updates without the app, knows what this build understands.
+/// 1: the player keeps its own session, the page leaves it be
+const NATIVE_API: u32 = 1;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]

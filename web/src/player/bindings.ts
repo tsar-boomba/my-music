@@ -334,6 +334,11 @@ export type QueueView = {
 	queued: QueuedItem[],
 	/**  Then the loaded songs left, by index, in the order they'll play */
 	next: number[],
+	/**
+	 *  The first of `next` and which songs they are, enough to show them.
+	 *  Older apps don't send it
+	 */
+	upcoming?: Upcoming[],
 };
 
 /**  A song the user queued, `id` tells repeats apart */
@@ -356,6 +361,13 @@ export type SourceKind = "original" | "opus";
 export type Sources = {
 	original?: string | null,
 	opus?: string | null,
+};
+
+/**  A loaded song still to play */
+export type Upcoming = {
+	/**  Its index in the loaded songs, which commands find it by */
+	id: number,
+	trackId: number,
 };
 
 /* Tauri Specta runtime */

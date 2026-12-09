@@ -1,4 +1,13 @@
-import { createContext, ReactNode, RefObject, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
+import {
+	createContext,
+	ReactNode,
+	RefObject,
+	useContext,
+	useEffect,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from 'react';
 import { Playback } from './Playback';
 import { useLocalStorage } from '@mantine/hooks';
 import { LibraryMaps, artistNames, useLibrary } from '../../utils/maps';
@@ -9,7 +18,10 @@ import { mutate } from 'swr';
 import { recordPlay } from '../../utils/playlists';
 import { useLeveling, usePreferOriginal } from '../../utils/usePreferOriginal';
 import { trackGain } from '../../utils/loudness';
-import { IN_APP } from '../../inApp';
+import { IN_APP, NATIVE_API } from '../../inApp';
+
+/** The app's player keeps the session itself, the page only shows it */
+const PLAYER_KEEPS_SESSION = NATIVE_API.then((api) => api >= 1);
 
 // Kept small since the whole session lives in localStorage
 export type SessionTrack = { id: number; title: string };
@@ -128,11 +140,14 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	const restored = useRef(false);
 	/** A song was picked, the saved session mustn't replace it */
 	const started = useRef(false);
+	/** Saved by the page, in the browser and older apps */
+	const [pageKeeps, setPageKeeps] = useState(!IN_APP);
+	useEffect(() => void PLAYER_KEEPS_SESSION.then((player) => setPageKeeps(!player)), []);
 
 	ref.current.startSession = (session) => {
 		if (!library) return;
 		const kept = session.songs.map(({ id, title }) => ({ id, title }));
-		setSongs(kept);
+		if (pageKeeps) setSongs(kept);
 		// A new session replaces the saved one
 		restored.current = true;
 		started.current = true;
@@ -161,6 +176,9 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 		restored.current = true;
 		player.ready.then(async () => {
 			if (started.current) return;
+			// It's back already if there was one, this page's would be another
+			// server's or older
+			if (await PLAYER_KEEPS_SESSION) return;
 			// The app's player kept going while the page reloaded, maybe a page
 			// with its own saved songs (offline or online), so show what it has
 			const now = player.getSnapshot();
@@ -191,19 +209,21 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	const [leveling] = useLeveling();
 	useEffect(() => player.send({ type: 'setLeveling', on: leveling }), [leveling]);
 	useEffect(() => {
-		if (snapshot.index != null) setIndex(snapshot.index);
+		if (pageKeeps && snapshot.index != null) setIndex(snapshot.index);
 	}, [snapshot.index]);
-	useEffect(() => localStorage.setItem(VOLUME_KEY, String(snapshot.volume)), [snapshot.volume]);
+	useEffect(() => {
+		if (pageKeeps) localStorage.setItem(VOLUME_KEY, String(snapshot.volume));
+	}, [snapshot.volume]);
 	useEffect(() => {
 		// Only once the saved one is back, else an empty queue would replace it
-		if (!restored.current) return;
+		if (!pageKeeps || !restored.current) return;
 		const kept = queue.queued.map((q) => ({ id: q.item.trackId, title: q.item.title }));
 		localStorage.setItem(QUEUED_KEY, JSON.stringify(kept));
 	}, [queue]);
 	// Saved as it moves, at most once a second while playing. No timer, so nothing runs while it's still
 	const savedAt = useRef(0);
 	useEffect(() => {
-		if (snapshot.index == null) return;
+		if (!pageKeeps || snapshot.index == null) return;
 		if (snapshot.status === 'playing' && Date.now() - savedAt.current < 1000) return;
 		savedAt.current = Date.now();
 		// A queued song's place isn't in the loaded one it'd restore

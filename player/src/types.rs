@@ -52,6 +52,20 @@ pub struct QueueView {
     pub queued: Vec<QueuedItem>,
     /// Then the loaded songs left, by index, in the order they'll play
     pub next: Vec<usize>,
+    /// The first of `next` and which songs they are, enough to show them.
+    /// Older apps don't send it
+    #[specta(optional)]
+    #[serde(default)]
+    pub upcoming: Vec<Upcoming>,
+}
+
+/// A loaded song still to play
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Upcoming {
+    /// Its index in the loaded songs, which commands find it by
+    pub id: u32,
+    pub track_id: i64,
 }
 
 /// Stream urls, relative ones are against the server

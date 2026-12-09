@@ -128,7 +128,7 @@ export const Queue = () => {
 		setShown(
 			queued
 				? { ...shown, queued: moved(shown.queued, source.index, destination.index) }
-				: { ...shown, next: moved(shown.next, source.index, destination.index) },
+				: { ...shown, upcoming: moved(next, source.index, destination.index) },
 		);
 		// By id, a song ending meanwhile shifts the list
 		const idAt = (i: number) => (queued ? shown.queued[i]?.id : next[i]?.id);
@@ -142,10 +142,13 @@ export const Queue = () => {
 		});
 	};
 
-	const next = shown.next.slice(0, SHOWN).flatMap((index) => {
-		const song = songs[index];
-		return song ? [{ key: `n-${index}`, id: index, trackId: song.id }] : [];
-	});
+	// Older apps only say where in the loaded songs, which the page kept too
+	const next =
+		shown.upcoming ??
+		shown.next.slice(0, SHOWN).flatMap((id) => {
+			const song = songs[id];
+			return song ? [{ id, trackId: song.id }] : [];
+		});
 
 	return (
 		<Stack gap='md'>
@@ -177,7 +180,10 @@ export const Queue = () => {
 						<Text fw={600} mb={4}>
 							Next up
 						</Text>
-						{list(false, next)}
+						{list(
+							false,
+							next.map((song) => ({ key: `n-${song.id}`, ...song })),
+						)}
 						{shown.next.length > SHOWN && (
 							<Text size='sm' c='dimmed' ta='center' mt='xs'>
 								And {shown.next.length - SHOWN} more
