@@ -27,7 +27,8 @@ import { useNavigate } from 'react-router';
 import { uploadAlbumCover } from '../api';
 import { useIsMobile } from '../components/Layout/nav';
 import * as classes from '../components/Library/Library.css';
-import type { CdAlbum, CdDisc, CdImportStatus, CdName, CdStage } from '../player/bindings';
+import type { CdAlbum, CdDisc, CdImportStatus, CdName, CdStage, CdTrackStatus } from '../player/bindings';
+import { formatSeconds } from '../components/Playback/Playback';
 import { commands, events } from '../player/bindings';
 import { surface } from '../theme.css';
 import { useAuth } from '../utils/useAuth';
@@ -86,6 +87,20 @@ const STAGES: Record<CdStage, string> = {
 	uploading: 'Uploading',
 	added: 'Added',
 	failed: 'Failed',
+};
+
+/** How a track's reading goes, or went. Older apps only say how far */
+const trackState = (t: CdTrackStatus) => {
+	if (t.stage === 'ripping') {
+		if (t.read == null || !t.seconds) return `Reading ${Math.round(t.progress * 100)}%`;
+		const speed = t.speed ? ` · ${t.speed.toFixed(1)}x` : '';
+		return `${formatSeconds(t.read)} / ${formatSeconds(t.seconds)}${speed}`;
+	}
+	if (t.took && t.seconds && t.stage !== 'failed') {
+		const took = t.took < 60 ? `${Math.round(t.took)}s` : formatSeconds(t.took);
+		return `${STAGES[t.stage]} · read in ${took}, ${(t.seconds / t.took).toFixed(1)}x`;
+	}
+	return STAGES[t.stage];
 };
 
 /** Switches one field between the disc's own name and the English one */
@@ -166,7 +181,7 @@ const Progressing = ({ status, cover }: { status: CdImportStatus; cover: File | 
 								{t.number}. {t.title}
 							</Text>
 							<Text size='sm' c={t.stage === 'failed' ? 'red' : 'dimmed'} style={{ flexShrink: 0 }}>
-								{t.stage === 'ripping' ? `Reading ${Math.round(t.progress * 100)}%` : STAGES[t.stage]}
+								{trackState(t)}
 							</Text>
 						</Group>
 						{t.stage === 'ripping' && <Progress size='xs' mt={4} value={t.progress * 100} />}

@@ -3,12 +3,13 @@
 //! add each song to it as it's read off the disc
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use my_music_cd::{
@@ -18,7 +19,13 @@ use my_music_cd::{
     metadata::{Credit, DiscMetadata, TrackTags},
     names::{LatinSource, Name},
     rip::RipOptions,
+    toc::SECTORS_PER_SECOND,
 };
+
+/// How often reading progress is told
+const SHOW_EVERY: Duration = Duration::from_millis(250);
+/// The speed shown is over this long, steady enough to read
+const SPEED_OVER: Duration = Duration::from_secs(2);
 use my_music_player::net::Net;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -182,6 +189,22 @@ pub struct CdTrackStatus {
     stage: CdStage,
     /// Of ripping, 0 to 1
     progress: f64,
+    /// Of audio, once reading starts. Older apps don't say
+    #[specta(optional)]
+    #[serde(default)]
+    seconds: Option<f64>,
+    /// Seconds of audio read so far
+    #[specta(optional)]
+    #[serde(default)]
+    read: Option<f64>,
+    /// Times real time it's reading at, over the last moment
+    #[specta(optional)]
+    #[serde(default)]
+    speed: Option<f64>,
+    /// Seconds reading it took, once done
+    #[specta(optional)]
+    #[serde(default)]
+    took: Option<f64>,
     error: Option<String>,
 }
 
@@ -464,6 +487,10 @@ pub async fn cd_import(
                     title: t.title.clone(),
                     stage: CdStage::Waiting,
                     progress: 0.0,
+                    seconds: None,
+                    read: None,
+                    speed: None,
+                    took: None,
                     error: None,
                 })
                 .collect(),
@@ -663,7 +690,10 @@ fn rip_all(
             });
             continue;
         };
-        state.track(app, number, |t| t.stage = CdStage::Ripping);
+        state.track(app, number, |t| {
+            t.stage = CdStage::Ripping;
+            t.seconds = Some(track.seconds());
+        });
         let name: String = tags
             .title
             .chars()
@@ -677,7 +707,8 @@ fn rip_all(
             .take(60)
             .collect();
         let path = dir.join(format!("{number:02} {}.flac", name.trim()));
-        let mut shown = 0.0;
+        // Where it was at moments since, for the speed lately
+        let mut since: VecDeque<(Instant, u32)> = VecDeque::from([(Instant::now(), 0)]);
         let ripped = drive.rip_to_flac(
             track,
             &path,
@@ -685,17 +716,33 @@ fn rip_all(
             cover,
             &options,
             |p| {
-                let done = f64::from(p.sectors_done) / f64::from(p.sectors_total.max(1));
+                let now = Instant::now();
+                let finished = p.sectors_done >= p.sectors_total;
                 // A few updates a second is plenty
-                if done - shown >= 0.02 || done >= 1.0 {
-                    shown = done;
-                    state.track(app, number, |t| t.progress = done);
+                if finished || now - since.back().expect("never empty").0 >= SHOW_EVERY {
+                    while since.len() > 1 && now - since[1].0 >= SPEED_OVER {
+                        since.pop_front();
+                    }
+                    let (then, done_then) = since[0];
+                    let read =
+                        f64::from(p.sectors_done - done_then) / f64::from(SECTORS_PER_SECOND);
+                    let speed = read / (now - then).as_secs_f64().max(0.001);
+                    since.push_back((now, p.sectors_done));
+                    state.track(app, number, |t| {
+                        t.progress = f64::from(p.sectors_done) / f64::from(p.sectors_total.max(1));
+                        t.read = Some(f64::from(p.sectors_done) / f64::from(SECTORS_PER_SECOND));
+                        t.speed = Some(speed);
+                    });
                 }
                 !cancel.load(Ordering::Relaxed)
             },
         );
         match ripped {
-            Ok(_) => {
+            Ok(report) => {
+                state.track(app, number, |t| {
+                    t.took = Some(report.seconds);
+                    t.speed = None;
+                });
                 let ripped = Ripped { number, path, tags };
                 if tx.blocking_send(ripped).is_err() {
                     return Ok(());

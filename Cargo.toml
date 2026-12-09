@@ -67,3 +67,7 @@ zstd = { version = "0.14.0", default-features = false }
 
 [dev-dependencies]
 opendal = { version = "0.59.5", features = ["services-memory"] }
+
+# Ripping encodes as fast as the drive reads, even in dev builds
+[profile.dev.package.flacenc]
+opt-level = 3

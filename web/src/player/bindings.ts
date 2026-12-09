@@ -178,6 +178,14 @@ export type CdTrackStatus = {
 	stage: CdStage,
 	/**  Of ripping, 0 to 1 */
 	progress: number,
+	/**  Of audio, once reading starts. Older apps don't say */
+	seconds?: number | null,
+	/**  Seconds of audio read so far */
+	read?: number | null,
+	/**  Times real time it's reading at, over the last moment */
+	speed?: number | null,
+	/**  Seconds reading it took, once done */
+	took?: number | null,
 	error: string | null,
 };
 

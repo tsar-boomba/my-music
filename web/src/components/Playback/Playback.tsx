@@ -32,7 +32,7 @@ const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
 /** Past this, back restarts the song instead of going back */
 const RESTART_AFTER = 3;
 
-const formatSeconds = (seconds: number): string => {
+export const formatSeconds = (seconds: number): string => {
 	const s = Math.floor(seconds);
 	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };

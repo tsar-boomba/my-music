@@ -14,6 +14,9 @@ use crate::{
     toc::{BYTES_PER_SECTOR, SAMPLES_PER_SECTOR, TocTrack},
 };
 
+/// Chunks read but not yet encoded, a few seconds of audio
+const ENCODE_AHEAD: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct RipOptions {
     /// Tries per chunk before giving up
@@ -168,12 +171,33 @@ impl Drive {
         let res = (|| {
             let file = BufWriter::with_capacity(1 << 20, File::create(&part)?);
             let mut flac = FlacWriter::new(file, comments, cover)?;
-            let report = self.rip(track, opts, |pcm| flac.write_pcm(pcm), progress)?;
-            flac.finish()?
-                .into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
-            Ok(report)
+            // Encoded on another thread, so the drive never waits on it
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(ENCODE_AHEAD);
+            std::thread::scope(|scope| {
+                let encoder = scope.spawn(move || -> Result<_> {
+                    for pcm in rx {
+                        flac.write_pcm(&pcm)?;
+                    }
+                    flac.finish()?
+                        .into_inner()
+                        .map_err(|e| e.into_error())?
+                        .sync_all()?;
+                    Ok(())
+                });
+                let report = self.rip(
+                    track,
+                    opts,
+                    // Gone means the encoder failed, it says why below
+                    |pcm| {
+                        tx.send(pcm.to_vec())
+                            .map_err(|_| Error::Io(std::io::Error::other("encoding stopped")))
+                    },
+                    progress,
+                );
+                drop(tx);
+                encoder.join().expect("the encoder panicked")?;
+                report
+            })
         })();
         match res {
             Ok(report) => {
