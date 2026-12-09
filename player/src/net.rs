@@ -3,11 +3,12 @@
 //! timeouts notice. So a quiet while or a failed request starts a new pool
 
 use std::{
+    fmt,
     sync::Mutex,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 
 /// Wall time, which keeps counting while the phone sleeps
 const QUIET: Duration = Duration::from_secs(60);
@@ -67,5 +68,120 @@ impl Net {
         let mut state = self.state.lock().unwrap();
         *state = ((self.make)(), SystemTime::now());
         state.0.clone()
+    }
+}
+
+/// Why a request failed, which says whether trying again can help
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The connection, or the server for a while, like during a restart
+    Transient,
+    /// Not there anymore, like a deleted song
+    Gone,
+    /// Turned down, trying again won't change that
+    Refused,
+}
+
+impl Failure {
+    pub fn of_status(status: StatusCode) -> Self {
+        match status.as_u16() {
+            404 | 410 => Self::Gone,
+            408 | 429 | 500..=599 => Self::Transient,
+            _ => Self::Refused,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchError {
+    pub failure: Failure,
+    pub message: String,
+}
+
+impl FetchError {
+    pub fn new(failure: Failure, message: impl Into<String>) -> Self {
+        Self {
+            failure,
+            message: message.into(),
+        }
+    }
+
+    pub fn transient(&self) -> bool {
+        self.failure == Failure::Transient
+    }
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Something failing for a while is given up on after this
+pub const RETRY_FOR: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 * 60 });
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// Waits between tries of something that keeps failing: longer each time up
+/// to `RETRY_MAX`, until it's been failing for `RETRY_FOR`
+#[derive(Debug, Clone, Copy)]
+pub struct Backoff {
+    since: Instant,
+    wait: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            wait: Duration::ZERO,
+        }
+    }
+}
+
+impl Backoff {
+    /// The wait before the next try, none once it's time to give up
+    pub fn next_wait(&mut self) -> Option<Duration> {
+        if self.since.elapsed() > RETRY_FOR {
+            return None;
+        }
+        self.wait = (self.wait * 2).clamp(RETRY_FIRST, RETRY_MAX);
+        Some(self.wait)
+    }
+
+    /// The last wait
+    pub fn wait(&self) -> Duration {
+        self.wait
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_say_whether_to_try_again() {
+        assert_eq!(Failure::of_status(StatusCode::NOT_FOUND), Failure::Gone);
+        assert_eq!(
+            Failure::of_status(StatusCode::BAD_GATEWAY),
+            Failure::Transient
+        );
+        assert_eq!(
+            Failure::of_status(StatusCode::TOO_MANY_REQUESTS),
+            Failure::Transient
+        );
+        assert_eq!(
+            Failure::of_status(StatusCode::UNAUTHORIZED),
+            Failure::Refused
+        );
+    }
+
+    #[test]
+    fn backs_off_up_to_a_limit() {
+        let mut backoff = Backoff::default();
+        let waits: Vec<u64> = (0..6)
+            .map(|_| backoff.next_wait().unwrap().as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 15, 15]);
     }
 }

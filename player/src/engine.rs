@@ -8,7 +8,10 @@ use std::{
 };
 
 use crate::listens::{Listens, Observed};
-use crate::{cache::SongCache, net::Net};
+use crate::{
+    cache::SongCache,
+    net::{Backoff, Failure, FetchError, Net},
+};
 use bytes::Bytes;
 use moq_radio::{
     decoder::Decoder,
@@ -36,7 +39,7 @@ use crate::{
     output::{Halt, Output},
     queue::Queue,
     resample::Resampler,
-    source::{AHEAD, DROPPED, PRELOAD_AHEAD, RETRY_FIRST, RETRY_FOR, RETRY_MAX, Store},
+    source::{AHEAD, PRELOAD_AHEAD, Store},
     types::{
         LoopMode, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerStatus, QueueItem, QueueView,
         SourceKind,
@@ -57,8 +60,8 @@ const LISTEN_SECS: f64 = 30.0;
 const PRELOAD_AFTER: Duration = Duration::from_secs(5);
 /// Further in, previous starts the song over, like the page's button
 const RESTART_AFTER: f64 = 3.0;
-/// A song that couldn't start for the connection is tried again like a
-/// download, mid song the download itself waits. Played this long since the last failure, the next one starts over
+/// Played this long since a song last failed to start, the next failure
+/// starts waiting over
 const RETRY_RESET: Duration = Duration::from_secs(60);
 /// The queue and settings, saved when they change
 const SESSION: &str = "session.json";
@@ -85,7 +88,7 @@ struct Song {
 /// For a pressed song, enough to start
 const PREPARE_AHEAD: u64 = 256 * 1024;
 
-async fn open(store: &Cell, net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Store>, String> {
+async fn open(store: &Cell, net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Store>, FetchError> {
     store
         .get_or_try_init(|| Store::open(net, url, ahead))
         .await
@@ -98,7 +101,7 @@ enum Decoded {
     Downloading(Arc<Store>),
     /// All of it is queued in the output
     Ended,
-    Failed(String),
+    Failed(Failed),
 }
 
 /// A decode task's output generation and its song's segment in it
@@ -195,12 +198,44 @@ struct Saver {
     place_saved: Option<Place>,
 }
 
-/// A song that stopped downloading, tried again in a while
+/// Why a song stopped decoding
+#[derive(Debug)]
+struct Failed {
+    message: String,
+    /// When getting it failed, else it was the file
+    failure: Option<Failure>,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            failure: None,
+        }
+    }
+}
+
+impl From<FetchError> for Failed {
+    fn from(err: FetchError) -> Self {
+        Self {
+            message: err.message,
+            failure: Some(err.failure),
+        }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A song that couldn't start for the connection, tried again in a while.
+/// Mid song, the download itself waits
 struct Retry {
     play_id: u32,
-    since: Instant,
+    backoff: Backoff,
     failed_at: Instant,
-    wait: Duration,
     /// Until it's tried
     at: Option<Instant>,
 }
@@ -334,7 +369,7 @@ impl Engine {
         let (decoded_tx, decoded_rx) = mpsc::unbounded_channel();
         let (artwork_tx, artwork_rx) = mpsc::unbounded_channel();
         let listens = Listens::new(
-            net.client(),
+            net.clone(),
             base.join("/api/listens").expect("a fixed path"),
             downloads.as_ref().map(|d| d.dir().join("listens.json")),
             events.clone(),
@@ -609,6 +644,8 @@ impl Engine {
                 }
             }
             PlayerCommand::Seek { seconds } => {
+                // A new start, not a try again
+                self.retry = None;
                 if self.current.is_none() && self.resume.is_some() {
                     // Restored, not started yet
                     self.resume = Some(seconds.max(0.0));
@@ -651,6 +688,7 @@ impl Engine {
                 self.rechain();
             }
             PlayerCommand::SetSource { kind } => {
+                self.retry = None;
                 if self.current.as_ref().is_some_and(|c| c.kind != kind) {
                     let playing = self.state.status != PlayerStatus::Paused;
                     self.play_from(kind, self.position(), playing);
@@ -854,6 +892,10 @@ impl Engine {
         if !playing {
             self.retry = None;
         }
+        // Paused, a dropped connection isn't waited out
+        if let Some(store) = self.current.as_ref().and_then(|c| c.store.as_ref()) {
+            store.set_wanted(playing);
+        }
         // Stopped at the end of the last song, it plays again
         let ended = match (&self.current, &self.output) {
             (Some(current), Some(output)) => output.finished(current.generation),
@@ -915,13 +957,11 @@ impl Engine {
             self.state.source = None;
             self.state.status = PlayerStatus::Paused;
             self.error(format!("{title} has no files to play"));
-            if play && self.unplayable < self.queue.songs() {
-                self.unplayable += 1;
-                self.next();
+            if play {
+                self.skip_unplayable();
             }
             return;
         };
-        self.unplayable = 0;
         self.play_from(kind, position, play);
     }
 
@@ -1267,8 +1307,15 @@ impl Engine {
             return self.on_chained_decoded(generation, segment, decoded);
         }
         match decoded {
-            Decoded::Duration(duration) => current.duration = Some(duration),
-            Decoded::Downloading(store) => current.store = Some(store),
+            Decoded::Duration(duration) => {
+                current.duration = Some(duration);
+                // It plays, so skipping songs that can't starts counting again
+                self.unplayable = 0;
+            }
+            Decoded::Downloading(store) => {
+                store.set_wanted(self.state.status != PlayerStatus::Paused);
+                current.store = Some(store);
+            }
             Decoded::Ended => {
                 current.ended = true;
                 self.chain();
@@ -1276,13 +1323,34 @@ impl Engine {
             Decoded::Failed(err) => {
                 current.failed = true;
                 let (play_id, local) = (current.play_id, current.local);
-                // The connection dropped, it may be back soon
-                if !local
-                    && err.contains(DROPPED)
-                    && self.state.status != PlayerStatus::Paused
-                    && self.wait_to_retry(play_id)
-                {
-                    return tracing::info!("couldn't play this song, trying again: {err}");
+                // Mid song the store knows why its reading gave up
+                let failure = err
+                    .failure
+                    .or_else(|| current.store.as_ref().and_then(|s| s.failure()));
+                let paused = self.state.status == PlayerStatus::Paused;
+                match failure {
+                    // Played again from here, nothing to say
+                    Some(Failure::Transient) if !local && paused => {
+                        return tracing::info!("stopped while paused: {err}");
+                    }
+                    // The connection or server may be back soon
+                    Some(Failure::Transient) if !local && self.wait_to_retry(play_id) => {
+                        return tracing::info!("couldn't play this song, trying again: {err}");
+                    }
+                    // Deleted since it was queued, like one with no files
+                    Some(Failure::Gone) => {
+                        let title = self.queue.current().map(|i| i.title.clone());
+                        self.set_playing(false);
+                        self.error(format!(
+                            "{} isn't on the server anymore",
+                            title.unwrap_or_default()
+                        ));
+                        if !paused {
+                            self.skip_unplayable();
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
                 self.set_playing(false);
                 self.error(format!("couldn't play this song: {err}"));
@@ -1290,26 +1358,33 @@ impl Engine {
         }
     }
 
+    /// On to the next song, unless every one has been unplayable
+    fn skip_unplayable(&mut self) {
+        if self.unplayable < self.queue.songs() {
+            self.unplayable += 1;
+            self.next();
+        }
+    }
+
     /// False once it's been failing too long
     fn wait_to_retry(&mut self, play_id: u32) -> bool {
         let now = Instant::now();
-        let (since, wait) = match &self.retry {
+        let mut backoff = match self.retry.take() {
             Some(retry)
-                if retry.play_id == play_id && now - retry.failed_at < retry.wait + RETRY_RESET =>
+                if retry.play_id == play_id
+                    && now - retry.failed_at < retry.backoff.wait() + RETRY_RESET =>
             {
-                (retry.since, (retry.wait * 2).min(RETRY_MAX))
+                retry.backoff
             }
-            _ => (now, RETRY_FIRST),
+            _ => Backoff::default(),
         };
-        if now - since > RETRY_FOR {
-            self.retry = None;
+        let Some(wait) = backoff.next_wait() else {
             return false;
-        }
+        };
         self.retry = Some(Retry {
             play_id,
-            since,
+            backoff,
             failed_at: now,
-            wait,
             at: Some(now + wait),
         });
         true
@@ -1681,6 +1756,7 @@ async fn decode(
         Input::File(path) => path.display().to_string(),
     };
     if let Err(err) = decode_inner(input, start, &output, slot, &tx).await {
+        let err: Failed = err;
         tracing::warn!("decoding {what} failed: {err}");
         tx.send((slot, Decoded::Failed(err))).ok();
     }
@@ -1756,7 +1832,7 @@ async fn decode_inner(
     output: &Output,
     slot: Slot,
     tx: &mpsc::UnboundedSender<(Slot, Decoded)>,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
         Input::Stream { net, store, url } => {
             let store = open(&store, net, url, AHEAD).await?;

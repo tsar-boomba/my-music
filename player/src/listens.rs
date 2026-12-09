@@ -3,19 +3,23 @@
 //! background. Same rules as the web's listens.ts
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{broadcast, mpsc},
     time::Instant,
 };
 
-use crate::types::PlayerEvent;
+use crate::{
+    net::{Failure, Net},
+    types::PlayerEvent,
+};
 
 /// Kept this often while playing, so a killed app loses little
 const SEND_EVERY_SECS: f64 = 15.0;
@@ -132,7 +136,7 @@ impl Listens {
     /// are kept in `file`, so they survive the app closing while offline
     /// `events` hears of each play once the server has it
     pub fn new(
-        client: Client,
+        net: Arc<Net>,
         url: Url,
         file: Option<PathBuf>,
         events: broadcast::Sender<PlayerEvent>,
@@ -141,12 +145,19 @@ impl Listens {
         let (now, now_rx) = mpsc::unbounded_channel();
         let (plays, plays_rx) = mpsc::unbounded_channel();
         if let Ok(now_url) = url.join("now-playing") {
-            tokio::spawn(tell(client.clone(), now_url, now_rx));
+            tokio::spawn(tell(net.clone(), now_url, now_rx));
         }
         if let Ok(plays_url) = url.join("plays") {
-            tokio::spawn(record_plays(client.clone(), plays_url, plays_rx, events));
+            let plays_file = file.as_ref().map(|f| f.with_file_name("plays.json"));
+            tokio::spawn(record_plays(
+                net.clone(),
+                plays_url,
+                plays_file,
+                plays_rx,
+                events,
+            ));
         }
-        tokio::spawn(send(client, url, file, rx));
+        tokio::spawn(send(net, url, file, rx));
         Self {
             span: None,
             tx,
@@ -242,7 +253,7 @@ fn add(
 
 /// Tells the server the latest of what's playing. A burst, like seeking
 /// around, is one request
-async fn tell(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlaying>) {
+async fn tell(net: Arc<Net>, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlaying>) {
     let mut quiet_until: Option<Instant> = None;
     let mut last: Option<NowPlaying> = None;
     while let Some(mut now) = rx.recv().await {
@@ -253,7 +264,7 @@ async fn tell(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlayi
         if quiet_until.is_some_and(|until| Instant::now() < until) || last.as_ref() == Some(&now) {
             continue;
         }
-        let sent = client.post(url.clone()).json(&now).send().await;
+        let sent = net.client().post(url.clone()).json(&now).send().await;
         match sent.and_then(|res| res.error_for_status()) {
             Ok(res) => {
                 last = Some(now);
@@ -268,12 +279,26 @@ async fn tell(client: Client, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlayi
 
 /// Posts plays in order, holding them while the server can't be reached
 async fn record_plays(
-    client: Client,
+    net: Arc<Net>,
     url: Url,
+    file: Option<PathBuf>,
     mut rx: mpsc::UnboundedReceiver<i64>,
     events: broadcast::Sender<PlayerEvent>,
 ) {
-    let mut pending = std::collections::VecDeque::new();
+    let mut pending: VecDeque<i64> = file
+        .as_ref()
+        .and_then(|file| std::fs::read(file).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let keep = |pending: &VecDeque<i64>| {
+        if let Some(file) = &file
+            && let Err(err) = serde_json::to_vec(pending)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| std::fs::write(file, bytes))
+        {
+            tracing::warn!("couldn't keep plays: {err}");
+        }
+    };
     loop {
         if pending.is_empty() {
             match rx.recv().await {
@@ -287,25 +312,40 @@ async fn record_plays(
         while pending.len() > MAX_PENDING {
             pending.pop_front();
         }
+        keep(&pending);
         let Some(&track_id) = pending.front() else {
             continue;
         };
         let body = serde_json::json!({ "trackId": track_id });
-        match client.post(url.clone()).json(&body).send().await {
-            // Refused, like a song since deleted, isn't tried again
+        let failure = match net.client().post(url.clone()).json(&body).send().await {
+            Ok(res) if res.status().is_success() => None,
             Ok(res) => {
-                match res.error_for_status() {
-                    Ok(_) => drop(events.send(PlayerEvent::Listened {
+                let status = res.status();
+                // Signed out goes once the app signs in again
+                let held = Failure::of_status(status) == Failure::Transient
+                    || matches!(status.as_u16(), 401 | 403);
+                Some((held, status.to_string()))
+            }
+            Err(err) => Some((true, err.to_string())),
+        };
+        match failure {
+            None => {
+                events
+                    .send(PlayerEvent::Listened {
                         track_id,
                         recorded: true,
-                    })),
-                    Err(err) => tracing::debug!("play not recorded: {err}"),
-                }
+                    })
+                    .ok();
                 pending.pop_front();
             }
-            Err(err) => {
+            Some((true, err)) => {
                 tracing::debug!("plays not sent, {} held: {err}", pending.len());
                 tokio::time::sleep(RETRY).await;
+            }
+            // Like a song since deleted, it won't ever go
+            Some((false, err)) => {
+                tracing::debug!("play not recorded: {err}");
+                pending.pop_front();
             }
         }
     }
@@ -320,7 +360,7 @@ fn unix_now() -> i64 {
 /// Sends everything held as one batch, keeping it for later on failure.
 /// Spans still going are only kept in `file` until a post is due
 async fn send(
-    client: Client,
+    net: Arc<Net>,
     url: Url,
     file: Option<PathBuf>,
     mut rx: mpsc::UnboundedReceiver<(Listen, bool)>,
@@ -356,7 +396,8 @@ async fn send(
 
         if due.is_some_and(|due| due <= Instant::now()) {
             let batch: Vec<_> = pending.values().collect();
-            match client
+            match net
+                .client()
                 .post(url.clone())
                 .json(&batch)
                 .send()

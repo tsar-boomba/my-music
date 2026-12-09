@@ -7,9 +7,9 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use moq_radio::symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom};
@@ -19,7 +19,7 @@ use reqwest::{
 };
 use tokio::{sync::Notify, task::JoinHandle};
 
-use crate::net::Net;
+use crate::net::{Backoff, Failure, FetchError, Net};
 
 /// Most downloaded past the reader. A whole lossy song, minutes of flac
 pub const AHEAD: u64 = 10 * 1024 * 1024;
@@ -33,16 +33,6 @@ const HEAD: u64 = 1024 * 1024;
 const TRIES: u32 = 4;
 /// For a response to start, a dead connection never answers
 const ANSWER: Duration = Duration::from_secs(8);
-
-/// Begins the error of a download the connection dropped, which may work
-/// later, unlike one the server refused
-pub const DROPPED: &str = "connection lost: ";
-
-/// A dropped connection is tried again, waiting longer each time up to
-/// `RETRY_MAX`, for this long before giving up
-pub const RETRY_FOR: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 * 60 });
-pub const RETRY_FIRST: Duration = Duration::from_secs(1);
-pub const RETRY_MAX: Duration = Duration::from_secs(15);
 
 /// Waits longer each try
 async fn backoff(tries: u32) {
@@ -63,6 +53,8 @@ pub struct Store {
     arrived: Arc<Notify>,
     /// The reader moved, or wants more ahead
     taken: Arc<Notify>,
+    /// Played, so a dropped connection is waited out. Paused, it isn't
+    wanted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -76,7 +68,9 @@ struct State {
     reader: u64,
     download: Option<Download>,
     downloads: u64,
-    error: Option<String>,
+    error: Option<FetchError>,
+    /// Why reading last gave up
+    failed: Option<Failure>,
 }
 
 struct Download {
@@ -125,12 +119,12 @@ impl Store {
     /// Starts downloading from the beginning, which also says how long it is.
     /// Stays up to `ahead` bytes ahead of reading. Only `ahead` is asked for,
     /// so the connection is free for the next piece instead of hung up on
-    pub async fn open(net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Self>, String> {
+    pub async fn open(net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Self>, FetchError> {
         let mut tries = 1;
         let res = loop {
             match request(&net, &url, 0, Some(ahead), tries > 1).await {
                 Ok(res) => break res,
-                Err(err) if tries < TRIES => {
+                Err(err) if err.transient() && tries < TRIES => {
                     tracing::debug!("opening {url} failed, try {tries}: {err}");
                     backoff(tries).await;
                     tries += 1;
@@ -144,9 +138,12 @@ impl Store {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.parse::<u64>().ok());
-        let len = total
-            .or(res.content_length())
-            .ok_or("the server didn't say how long the song is")?;
+        let len = total.or(res.content_length()).ok_or_else(|| {
+            FetchError::new(
+                Failure::Refused,
+                "the server didn't say how long the song is",
+            )
+        })?;
         let store = Arc::new(Self {
             net,
             origin: url,
@@ -156,6 +153,7 @@ impl Store {
             state: Mutex::default(),
             arrived: Arc::default(),
             taken: Arc::default(),
+            wanted: AtomicBool::new(true),
         });
         let mut state = store.state.lock().unwrap();
         state.download = Some(store.spawn_download(&mut state, 0, Some(res)));
@@ -169,6 +167,17 @@ impl Store {
             store: self.clone(),
             pos: 0,
         }
+    }
+
+    /// Whether it's being played, a dropped connection is only waited out then
+    pub fn set_wanted(&self, wanted: bool) {
+        self.wanted.store(wanted, Ordering::Relaxed);
+        self.arrived.notify_one();
+    }
+
+    /// Why reading it last gave up
+    pub fn failure(&self) -> Option<Failure> {
+        self.state.lock().unwrap().failed
     }
 
     /// e.g. more once a preloaded song plays
@@ -241,7 +250,7 @@ async fn request(
     from: u64,
     to: Option<u64>,
     retry: bool,
-) -> Result<Response, String> {
+) -> Result<Response, FetchError> {
     let client = if retry { net.fresh() } else { net.client() };
     let last = to.map(|to| (to.max(from + 1) - 1).to_string());
     let send = client
@@ -250,10 +259,14 @@ async fn request(
         .send();
     let res = tokio::time::timeout(ANSWER, send)
         .await
-        .map_err(|_| format!("{DROPPED}no answer"))?
-        .map_err(|e| format!("{DROPPED}{e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("{} from {url}", res.status()));
+        .map_err(|_| FetchError::new(Failure::Transient, "no answer"))?
+        .map_err(|e| FetchError::new(Failure::Transient, e.to_string()))?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(FetchError::new(
+            Failure::of_status(status),
+            format!("{status} from {url}"),
+        ));
     }
     Ok(res)
 }
@@ -278,7 +291,7 @@ async fn download(
     from: u64,
     mut res: Option<Response>,
 ) {
-    let fail = |err: String| {
+    let fail = |err: FetchError| {
         if let Some(store) = store.upgrade() {
             let mut state = store.state.lock().unwrap();
             if state.download.as_ref().is_some_and(|d| d.id == id) {
@@ -322,10 +335,14 @@ async fn download(
                     {
                         res
                     }
-                    Ok(res) => return fail(format!("{} for a range", res.status())),
+                    Ok(res) => {
+                        let status = res.status();
+                        let message = format!("{status} for a range");
+                        return fail(FetchError::new(Failure::of_status(status), message));
+                    }
                     Err(err) => {
                         tries += 1;
-                        if tries >= TRIES {
+                        if !err.transient() || tries >= TRIES {
                             return fail(err);
                         }
                         tracing::debug!("downloading {url} failed, try {tries}: {err}");
@@ -349,9 +366,10 @@ async fn download(
                 }
             }
             let chunk = match body.chunk().await {
-                Ok(None) if at < end => Err(format!("{DROPPED}it ended early")),
-                res => res.map_err(|e| format!("{DROPPED}{e}")),
-            };
+                Ok(None) if at < end => Err("it ended early".to_string()),
+                res => res.map_err(|e| e.to_string()),
+            }
+            .map_err(|e| FetchError::new(Failure::Transient, e));
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(err) => {
@@ -430,8 +448,8 @@ impl sio::Read for Reader {
         let store = self.store.clone();
         // An error from before this read may be long stale, try once more first
         let mut waited = false;
-        // While the connection's down: since when, and the wait before the next try
-        let mut dropped: Option<(Instant, Duration)> = None;
+        // While the connection's down
+        let mut backoff: Option<Backoff> = None;
         loop {
             let arrived = store.arrived.notified();
             let retry_in = {
@@ -448,6 +466,7 @@ impl sio::Read for Reader {
                     out[..n].copy_from_slice(&have[..n]);
                     self.pos += n as u64;
                     state.reader = self.pos;
+                    state.failed = None;
                     store.keep_downloading(&mut state, self.pos);
                     state.evict(self.pos);
                     drop(state);
@@ -455,20 +474,25 @@ impl sio::Read for Reader {
                     return Ok(n);
                 }
                 match state.error.take() {
-                    // Waits it out, what's decoded ahead keeps playing meanwhile
-                    Some(err) if waited && err.starts_with(DROPPED) => {
-                        let (since, wait) = dropped
-                            .map_or((Instant::now(), RETRY_FIRST), |(since, wait)| {
-                                (since, (wait * 2).min(RETRY_MAX))
-                            });
-                        if since.elapsed() > RETRY_FOR {
-                            return Err(sio::Error::other("the connection stayed down"));
+                    // Waited out while playing, what's decoded ahead plays meanwhile
+                    Some(err)
+                        if waited && err.transient() && store.wanted.load(Ordering::Relaxed) =>
+                    {
+                        match backoff.get_or_insert_default().next_wait() {
+                            Some(wait) => Some(wait),
+                            None => {
+                                state.failed = Some(err.failure);
+                                return Err(sio::Error::other(format!(
+                                    "the connection stayed down: {err}"
+                                )));
+                            }
                         }
-                        dropped = Some((since, wait));
-                        Some(wait)
                     }
                     // The next read tries again
-                    Some(err) if waited => return Err(sio::Error::other(err)),
+                    Some(err) if waited => {
+                        state.failed = Some(err.failure);
+                        return Err(sio::Error::other(err.message));
+                    }
                     _ => {
                         store.keep_downloading(&mut state, self.pos);
                         None
@@ -570,10 +594,11 @@ mod tests {
 
     /// Nothing downloaded, and a download that failed a while ago
     fn failed_earlier(url: Url) -> Arc<Store> {
-        fresh(url, AHEAD, Some("the network was down".into()))
+        let down = FetchError::new(Failure::Transient, "the network was down");
+        fresh(url, AHEAD, Some(down))
     }
 
-    fn fresh(url: Url, ahead: u64, error: Option<String>) -> Arc<Store> {
+    fn fresh(url: Url, ahead: u64, error: Option<FetchError>) -> Arc<Store> {
         Arc::new(Store {
             net: Arc::new(Net::new(reqwest::Client::new)),
             origin: url.clone(),
@@ -586,6 +611,7 @@ mod tests {
             }),
             arrived: Arc::default(),
             taken: Arc::default(),
+            wanted: AtomicBool::new(true),
         })
     }
 
@@ -628,5 +654,27 @@ mod tests {
         let store = failed_earlier(server(false).await.0);
         let mut buf = [0; 64];
         assert!(store.reader().read(&mut buf).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_missing_song_isnt_tried_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/song", listener.local_addr().unwrap())).unwrap();
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = tries.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::Relaxed);
+                let mut buf = vec![0; 4096];
+                let _ = socket.read(&mut buf).await;
+                let head =
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.ok();
+            }
+        });
+        let net = Arc::new(Net::new(reqwest::Client::new));
+        let err = Store::open(net, url, AHEAD).await.err().unwrap();
+        assert_eq!(err.failure, Failure::Gone);
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
     }
 }
