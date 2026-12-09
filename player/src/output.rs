@@ -768,10 +768,12 @@ impl FakeDevice {
         out.chunks(2).map(|f| f[0]).collect()
     }
 
-    /// Has audio to play, or the queue ended
-    pub fn ready(&self) -> bool {
+    /// Has `seconds` of audio to play, or the queue ended. The test plays far
+    /// faster than real time, so waits for what a real decoder would have ready
+    pub fn ready(&self, seconds: f64) -> bool {
         let queue = self.shared.queue.lock().unwrap();
-        !queue.buffering || queue.ended
+        let frames = (seconds * f64::from(self.rate)) as usize;
+        queue.ended || (!queue.buffering && queue.frames.len() >= frames)
     }
 
     /// Like headphones unplugged

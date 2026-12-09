@@ -110,12 +110,21 @@ enum Decoded {
 type Slot = (u64, u64);
 
 /// The next song, decoding right behind the current one for no gap
-struct Chained {
+/// What's decoded right behind the current song, worked out from the queue
+/// and settings each time
+#[derive(Clone, PartialEq)]
+struct Next {
     /// The same song again, for repeat one
     repeat: bool,
     track_id: i64,
-    segment: u64,
     kind: SourceKind,
+    url: Url,
+    gain: f32,
+}
+
+struct Chained {
+    next: Next,
+    segment: u64,
     duration: Option<f64>,
     store: Option<Arc<Store>>,
     local: bool,
@@ -317,6 +326,8 @@ pub(crate) struct Engine {
     decoded_tx: mpsc::UnboundedSender<(Slot, Decoded)>,
     decoded_rx: mpsc::UnboundedReceiver<(Slot, Decoded)>,
     chained: Option<Chained>,
+    /// Didn't decode behind this generation, it starts on its own instead
+    unchainable: Option<(u64, Next)>,
     /// Opened for the first song
     output: Option<Arc<Output>>,
     /// Being opened ahead of a play, off this thread since Bluetooth can take seconds
@@ -339,8 +350,8 @@ pub(crate) struct Engine {
     unplayable: usize,
     /// Songs streamed in full
     cache: Option<Arc<SongCache>>,
-    /// The play preloads were picked for
-    preloaded_for: Option<u32>,
+    /// What preloads were picked for: the play, queue changes and file choice
+    preloaded_for: Option<(u32, u64, bool)>,
     media: Box<dyn MediaControls>,
     /// What the OS was last told
     shown: Option<Shown>,
@@ -433,6 +444,7 @@ impl Engine {
             songs: Vec::new(),
             unplayable: 0,
             preloaded_for: None,
+            unchainable: None,
             media,
             shown: None,
             artwork: None,
@@ -608,6 +620,7 @@ impl Engine {
                 Wake::Closed => break,
             }
             self.watch_output();
+            self.chain();
             self.cache_downloaded();
             self.track_listening();
             self.observe_listens();
@@ -629,8 +642,6 @@ impl Engine {
                 position,
                 autoplay,
             } => {
-                // A new song starts, flushing whatever was decoded ahead
-                self.chained = None;
                 self.queue_tx.send_replace(Arc::new(queue.clone()));
                 self.load = fastrand::u64(..);
                 self.queue.load(queue, index, self.state.shuffle);
@@ -661,8 +672,6 @@ impl Engine {
                 {
                     *at = 0.0;
                 } else if self.queue.prev() {
-                    // play_from flushes what was decoded behind the song
-                    self.chained = None;
                     self.queue_changed();
                     self.start(0.0, true);
                 }
@@ -692,24 +701,14 @@ impl Engine {
                 self.state.muted = muted;
                 self.apply_volume();
             }
-            PlayerCommand::SetLoop { mode } => {
-                self.state.loop_mode = mode;
-                self.rechain();
-            }
+            PlayerCommand::SetLoop { mode } => self.state.loop_mode = mode,
             PlayerCommand::SetShuffle { shuffle } => {
                 self.state.shuffle = shuffle;
                 self.queue.set_shuffle(shuffle);
                 self.queue_changed();
             }
-            PlayerCommand::SetLeveling { on } => {
-                self.state.leveling = on;
-                self.rechain();
-            }
-            PlayerCommand::SetPreferOriginal { prefer } => {
-                self.state.prefer_original = prefer;
-                self.preloaded_for = None;
-                self.rechain();
-            }
+            PlayerCommand::SetLeveling { on } => self.state.leveling = on,
+            PlayerCommand::SetPreferOriginal { prefer } => self.state.prefer_original = prefer,
             PlayerCommand::SetSource { kind } => {
                 self.retry = None;
                 if self.now.started().is_some_and(|c| c.kind != kind) {
@@ -745,7 +744,6 @@ impl Engine {
                 if let Some(index) = self.find(queued, index, id)
                     && self.queue.play(queued, index)
                 {
-                    self.chained = None;
                     self.queue_changed();
                     self.start(0.0, true);
                 }
@@ -856,8 +854,6 @@ impl Engine {
     /// The ui shows what's next, and preloading follows it
     fn queue_changed(&mut self) {
         self.queue_changes += 1;
-        self.preloaded_for = None;
-        self.rechain();
         self.view_tx.send_if_modified(|view| {
             let new = self.queue.view();
             let changed = *view != new;
@@ -891,7 +887,6 @@ impl Engine {
         if !self.queue.next(self.state.shuffle) {
             return false;
         }
-        self.chained = None;
         self.queue_changed();
         self.start(0.0, play);
         true
@@ -978,6 +973,8 @@ impl Engine {
             .and_then(|kind| item.sources.get(kind))
             .and_then(|url| self.base.join(url).ok());
         self.new_play(position);
+        // Decoded behind the song that was playing
+        self.chained = None;
         self.now = Now::Waiting {
             at: position,
             duration: None,
@@ -986,7 +983,6 @@ impl Engine {
         self.trim_songs(url.as_ref());
         let Some(kind) = kind else {
             // Like a deleted song. It shows, stopped, then the next plays
-            self.chained = None;
             if let Some(output) = &self.output {
                 output.flush();
                 output.set_paused(true);
@@ -1149,55 +1145,77 @@ impl Engine {
         (input, false)
     }
 
-    /// Once the current song is all decoded, starts decoding the next one
-    /// right behind it, so there's no gap. Or lets the output play out, when
-    /// there's no next song or it has to start on its own
-    fn chain(&mut self) {
-        let (Some(current), Some(output)) = (self.now.started(), &self.output) else {
-            return;
-        };
-        if !current.ended || current.failed || self.chained.is_some() {
-            return;
-        }
-        let (generation, kind_now) = (current.generation, current.kind);
-        let output = output.clone();
+    /// What should decode behind the current song, None when the output
+    /// plays out and the next song starts on its own
+    fn up_next(&self, current: &Current) -> Option<Next> {
         // Repeating one, it goes again in the same file
         let repeat = self.state.loop_mode == LoopMode::Song;
-        let next = if repeat {
+        let item = if repeat {
             self.queue.current()
         } else {
             self.queue.peek_next(self.state.shuffle)
+        }?;
+        let kind = if repeat {
+            current.kind
+        } else {
+            self.choose(item, None)?
         };
-        let next = next.and_then(|item| {
-            let kind = if repeat {
-                kind_now
-            } else {
-                self.choose(item, None)?
-            };
-            let url = self.base.join(item.sources.get(kind)?).ok()?;
-            let gain = if repeat {
-                self.gain(
-                    item,
-                    self.queue.peek_prev(),
-                    self.queue.peek_next(self.state.shuffle),
-                )
-            } else {
-                self.gain(
-                    item,
-                    self.queue.current(),
-                    self.queue.peek_ahead(self.state.shuffle, 1),
-                )
-            };
-            Some((item.track_id, kind, url, gain))
-        });
-        let Some((track_id, kind, url, gain)) = next else {
+        let url = self.base.join(item.sources.get(kind)?).ok()?;
+        let gain = if repeat {
+            self.gain(
+                item,
+                self.queue.peek_prev(),
+                self.queue.peek_next(self.state.shuffle),
+            )
+        } else {
+            self.gain(
+                item,
+                self.queue.current(),
+                self.queue.peek_ahead(self.state.shuffle, 1),
+            )
+        };
+        Some(Next {
+            repeat,
+            track_id: item.track_id,
+            kind,
+            url,
+            gain,
+        })
+    }
+
+    /// Once the current song is all decoded, keeps the next one decoding
+    /// right behind it so there's no gap, redone when what's next changes.
+    /// Run after everything, so nothing has to say what changed
+    fn chain(&mut self) {
+        self.promote();
+        let (Some(current), Some(output)) = (self.now.started(), self.output.clone()) else {
+            return;
+        };
+        if !current.ended || current.failed {
+            return;
+        }
+        let generation = current.generation;
+        let next = self
+            .up_next(current)
+            .filter(|n| self.unchainable.as_ref() != Some(&(generation, n.clone())));
+        if let Some(chained) = &self.chained {
+            if Some(&chained.next) == next.as_ref() {
+                return;
+            }
+            if !output.unchain(generation, chained.segment) {
+                // Started already, the next wake moves on to it
+                return;
+            }
+            self.chained = None;
+        }
+        let Some(next) = next else {
             output.end(generation);
             return;
         };
-        let Some(segment) = output.chain(generation, gain) else {
+        let Some(segment) = output.chain(generation, next.gain) else {
             return;
         };
-        let (input, local) = self.input(track_id, kind, url);
+        let (input, local) = self.input(next.track_id, next.kind, next.url.clone());
         let task = tokio::spawn(decode(
             input,
             0.0,
@@ -1206,34 +1224,14 @@ impl Engine {
             self.decoded_tx.clone(),
         ));
         self.chained = Some(Chained {
-            repeat,
-            track_id,
+            next,
             segment,
-            kind,
             duration: None,
             store: None,
             local,
             ended: false,
             _decode: Task(task),
         });
-    }
-
-    /// The next song changed, drop what was decoded for the old one
-    fn rechain(&mut self) {
-        let Some(chained) = self.chained.take() else {
-            return;
-        };
-        let unchained = match (self.now.started(), &self.output) {
-            (Some(current), Some(output)) => output.unchain(current.generation, chained.segment),
-            _ => false,
-        };
-        if unchained {
-            self.chain();
-        } else {
-            // Started since, carry on with it
-            self.chained = Some(chained);
-            self.promote();
-        }
     }
 
     /// Moves on to the chained song once the output has started playing it
@@ -1248,21 +1246,21 @@ impl Engine {
         }
         let generation = current.generation;
         let chained = self.chained.take().expect("checked");
-        if !chained.repeat {
+        if !chained.next.repeat {
             self.queue.next(self.state.shuffle);
         }
         let Some(item) = self.queue.current() else {
             return;
         };
         // The queue changed in the moment it started, play what's next for real
-        if item.track_id != chained.track_id {
+        if item.track_id != chained.next.track_id {
             return self.start(0.0, true);
         }
         self.new_play(0.0);
-        self.state.source = Some(chained.kind);
+        self.state.source = Some(chained.next.kind);
         self.now = Now::Started(Current {
             play_id: self.state.play_id,
-            kind: chained.kind,
+            kind: chained.next.kind,
             generation,
             start: 0.0,
             duration: chained.duration,
@@ -1274,7 +1272,6 @@ impl Engine {
             decode: chained._decode,
         });
         self.queue_changed();
-        self.chain();
     }
 
     fn output(&mut self) -> Result<Arc<Output>, String> {
@@ -1351,10 +1348,7 @@ impl Engine {
                 store.set_wanted(self.playing);
                 current.store = Some(store);
             }
-            Decoded::Ended => {
-                current.ended = true;
-                self.chain();
-            }
+            Decoded::Ended => current.ended = true,
             Decoded::Failed(err) => {
                 current.failed = true;
                 let (play_id, local) = (current.play_id, current.local);
@@ -1454,10 +1448,10 @@ impl Engine {
             Decoded::Failed(err) => {
                 // The current song plays out, then the next starts on its own and says what's wrong
                 tracing::debug!("decoding the next song ahead failed: {err}");
-                self.chained = None;
+                let chained = self.chained.take().expect("matched");
+                self.unchainable = Some((generation, chained.next));
                 if let Some(output) = &self.output {
                     output.unchain(generation, segment);
-                    output.end(generation);
                 }
             }
         }
@@ -1552,7 +1546,12 @@ impl Engine {
         let Some(current) = self.now.started() else {
             return;
         };
-        if self.preloaded_for == Some(self.state.play_id) {
+        let key = (
+            self.state.play_id,
+            self.queue_changes,
+            self.state.prefer_original,
+        );
+        if self.preloaded_for == Some(key) {
             return;
         }
         let downloaded = current.local
@@ -1563,7 +1562,7 @@ impl Engine {
         if !downloaded && self.started.elapsed() < PRELOAD_AFTER {
             return;
         }
-        self.preloaded_for = Some(self.state.play_id);
+        self.preloaded_for = Some(key);
 
         let playing = self
             .queue

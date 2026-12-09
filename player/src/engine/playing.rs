@@ -262,7 +262,7 @@ impl Player {
         let piece = 0.05;
         for _ in 0..(seconds / piece).round() as usize {
             for _ in 0..400 {
-                if self.device.ready() {
+                if self.device.ready(piece) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -533,4 +533,53 @@ async fn a_restored_song_seeks_before_it_starts() {
         .wait("paused", |s| s.status == PlayerStatus::Paused)
         .await;
     drop(player);
+}
+
+/// Long enough for a whole song to be decoded and the next chained behind it
+async fn decoded_ahead() {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_song_goes_next_with_no_gap() {
+    let mut player = Player::start("queued-next").await;
+    player.server.song("/songs/1", "level25.flac");
+    player.server.song("/songs/2", "level25.flac");
+    player.server.song("/songs/3", "level50.flac");
+    player.load(&[1, 2], true);
+    player.playing(1).await;
+    decoded_ahead().await;
+    player.send(PlayerCommand::Enqueue {
+        items: vec![item(3)],
+    });
+    let heard = player.play(SONG + 1.0).await;
+    let runs: Vec<_> = levels(&heard)
+        .into_iter()
+        .skip_while(|(l, _)| *l == 0.0)
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!((runs[0].0, runs[1].0), (0.25, 0.5), "{runs:?}");
+    assert!(close(runs[0].1, SONG), "{runs:?}");
+    player.playing(3).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeat_turned_on_late_still_repeats() {
+    let mut player = Player::start("repeat-late").await;
+    player.server.song("/songs/1", "level25.flac");
+    player.server.song("/songs/2", "level50.flac");
+    player.load(&[1, 2], true);
+    player.playing(1).await;
+    decoded_ahead().await;
+    player.send(PlayerCommand::SetLoop {
+        mode: LoopMode::Song,
+    });
+    let heard = player.play(SONG * 2.0).await;
+    let runs: Vec<_> = levels(&heard)
+        .into_iter()
+        .skip_while(|(l, _)| *l == 0.0)
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, 0.25);
+    assert_eq!(player.now().track_id, Some(1));
 }
