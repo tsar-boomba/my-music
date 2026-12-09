@@ -250,6 +250,35 @@ impl Drop for Task {
     }
 }
 
+/// Where the loaded song is at
+enum Now {
+    /// Nothing loaded
+    Empty,
+    /// Picked, not started: restored, or with nothing to play it from.
+    /// Starts from `at` on play
+    Waiting {
+        at: f64,
+        duration: Option<f64>,
+    },
+    Started(Current),
+}
+
+impl Now {
+    fn started(&self) -> Option<&Current> {
+        match self {
+            Self::Started(current) => Some(current),
+            _ => None,
+        }
+    }
+
+    fn started_mut(&mut self) -> Option<&mut Current> {
+        match self {
+            Self::Started(current) => Some(current),
+            _ => None,
+        }
+    }
+}
+
 struct Current {
     play_id: u32,
     kind: SourceKind,
@@ -298,7 +327,9 @@ pub(crate) struct Engine {
     queue: Queue,
     /// Settings and status, the rest is filled in by `publish`
     state: PlayerSnapshot,
-    current: Option<Current>,
+    now: Now,
+    /// What the user asked for, the status follows from it and `now`
+    playing: bool,
     listened: Listened,
     listens: Listens,
     /// When the current play started
@@ -316,10 +347,6 @@ pub(crate) struct Engine {
     artwork: Option<Artwork>,
     artwork_tx: mpsc::UnboundedSender<(String, Bytes)>,
     artwork_rx: mpsc::UnboundedReceiver<(String, Bytes)>,
-    /// Restored and not started yet, played from here
-    resume: Option<f64>,
-    /// The restored song's, from when it last played
-    resume_duration: Option<f64>,
     /// Changes with each load, says which saved songs the session goes with
     load: u64,
     retry: Option<Retry>,
@@ -399,7 +426,8 @@ impl Engine {
             opened: Arc::default(),
             queue: Queue::default(),
             state: PlayerSnapshot::default(),
-            current: None,
+            now: Now::Empty,
+            playing: false,
             listened: Listened::default(),
             started: Instant::now(),
             songs: Vec::new(),
@@ -410,8 +438,6 @@ impl Engine {
             artwork: None,
             artwork_tx,
             artwork_rx,
-            resume: None,
-            resume_duration: None,
             load: 0,
             retry: None,
             queue_changes: 0,
@@ -462,10 +488,11 @@ impl Engine {
         self.state.track_id = Some(item.track_id);
         self.state.index = self.queue.index();
         self.state.queued = self.queue.playing_queued();
-        self.state.status = PlayerStatus::Paused;
         let place = place.filter(|p| p.play_id == session.play_id);
-        self.resume = Some(place.map_or(0.0, |p| p.position));
-        self.resume_duration = place.and_then(|p| p.duration);
+        self.now = Now::Waiting {
+            at: place.map_or(0.0, |p| p.position),
+            duration: place.and_then(|p| p.duration),
+        };
         self.queue_tx
             .send_replace(Arc::new(self.queue.items().to_vec()));
         self.queue_changed();
@@ -507,11 +534,9 @@ impl Engine {
                 saver.session.send_replace(bytes);
             }
         }
-        let position = match self.current.as_ref() {
+        let position = match self.now {
             // Rounded, so it's written only now and then while playing
-            Some(_) if self.state.status != PlayerStatus::Paused => {
-                (position / PLACE_EVERY).floor() * PLACE_EVERY
-            }
+            Now::Started(_) if self.playing => (position / PLACE_EVERY).floor() * PLACE_EVERY,
             _ => position,
         };
         let place = Place {
@@ -535,7 +560,7 @@ impl Engine {
         let mut loading_since: Option<Instant> = None;
         loop {
             let output = self.output.clone();
-            let ticking = self.state.status == PlayerStatus::Playing;
+            let ticking = self.playing;
             let retry_at = self.retry.as_ref().and_then(|r| r.at);
             // Not while waiting to try again, it'd be a while
             let loading =
@@ -618,29 +643,23 @@ impl Engine {
             }
             PlayerCommand::Play => self.set_playing(true),
             PlayerCommand::Pause => self.set_playing(false),
-            PlayerCommand::Toggle => {
-                let playing = matches!(
-                    self.state.status,
-                    PlayerStatus::Playing | PlayerStatus::Loading
-                );
-                self.set_playing(!playing);
-            }
+            PlayerCommand::Toggle => self.set_playing(!self.playing),
             PlayerCommand::Next => {
                 self.next();
             }
             PlayerCommand::Prev => {
                 let restart = self
-                    .current
-                    .as_ref()
+                    .now
+                    .started()
                     .map(|c| c.kind)
                     .filter(|_| self.position() > RESTART_AFTER);
                 if let Some(kind) = restart {
-                    let playing = self.state.status != PlayerStatus::Paused;
-                    self.play_from(kind, 0.0, playing);
+                    self.play_from(kind, 0.0, self.playing);
                     self.listened.last = 0.0;
-                } else if self.resume.is_some_and(|at| at > RESTART_AFTER) {
-                    // Restored, not started yet
-                    self.resume = Some(0.0);
+                } else if let Now::Waiting { at, .. } = &mut self.now
+                    && *at > RESTART_AFTER
+                {
+                    *at = 0.0;
                 } else if self.queue.prev() {
                     // play_from flushes what was decoded behind the song
                     self.chained = None;
@@ -651,13 +670,12 @@ impl Engine {
             PlayerCommand::Seek { seconds } => {
                 // A new start, not a try again
                 self.retry = None;
-                if self.current.is_none() && self.resume.is_some() {
-                    // Restored, not started yet
-                    self.resume = Some(seconds.max(0.0));
-                } else if let Some(current) = &self.current {
+                if let Now::Waiting { at, .. } = &mut self.now {
+                    *at = seconds.max(0.0);
+                } else if let Some(current) = self.now.started() {
                     let end = current.duration.unwrap_or(f64::MAX);
                     let kind = current.kind;
-                    let playing = self.state.status != PlayerStatus::Paused;
+                    let playing = self.playing;
                     if seconds >= end - 0.25 {
                         // Formats can't seek to the very end, it's the same as finishing
                         return self.song_ended(playing);
@@ -694,9 +712,8 @@ impl Engine {
             }
             PlayerCommand::SetSource { kind } => {
                 self.retry = None;
-                if self.current.as_ref().is_some_and(|c| c.kind != kind) {
-                    let playing = self.state.status != PlayerStatus::Paused;
-                    self.play_from(kind, self.position(), playing);
+                if self.now.started().is_some_and(|c| c.kind != kind) {
+                    self.play_from(kind, self.position(), self.playing);
                 }
             }
             PlayerCommand::Enqueue { items } => {
@@ -828,7 +845,7 @@ impl Engine {
             }
         }
         // Once on disk they play from there, the copy in memory can go
-        let playing = self.current.as_ref().and_then(|current| {
+        let playing = self.now.started().and_then(|current| {
             let url = self.queue.current()?.sources.get(current.kind)?;
             self.base.join(url).ok()
         });
@@ -851,9 +868,9 @@ impl Engine {
 
     /// Nothing loaded, like a fresh player
     fn stop(&mut self) {
-        self.current = None;
+        self.now = Now::Empty;
+        self.playing = false;
         self.chained = None;
-        self.resume = None;
         self.retry = None;
         if let Some(output) = &self.output {
             output.flush();
@@ -863,7 +880,6 @@ impl Engine {
         self.state.track_id = None;
         self.state.queued = false;
         self.state.source = None;
-        self.state.status = PlayerStatus::Idle;
     }
 
     /// False when there's nothing to go on to
@@ -882,11 +898,15 @@ impl Engine {
     }
 
     fn set_playing(&mut self, playing: bool) {
-        if self.current.is_none() {
+        let at = match self.now {
+            Now::Started(_) => None,
+            Now::Waiting { at, .. } => Some(at),
+            Now::Empty => Some(0.0),
+        };
+        if let Some(at) = at {
             // Nothing playing yet, start the queue
             if playing {
                 if self.queue.current().is_some() {
-                    let at = self.resume.take().unwrap_or(0.0);
                     self.start(at, true);
                 } else {
                     self.next();
@@ -898,38 +918,47 @@ impl Engine {
             self.retry = None;
         }
         // Paused, a dropped connection isn't waited out
-        if let Some(store) = self.current.as_ref().and_then(|c| c.store.as_ref()) {
+        if let Some(store) = self.now.started().and_then(|c| c.store.as_ref()) {
             store.set_wanted(playing);
         }
         // Nor one still connecting, it connects again on play
         if let Some(current) = self
-            .current
-            .as_mut()
+            .now
+            .started_mut()
             .filter(|c| !playing && !c.local && c.store.is_none() && !c.failed)
         {
             current.decode.0.abort();
             current.failed = true;
         }
         // Stopped at the end of the last song, it plays again
-        let ended = match (&self.current, &self.output) {
+        let ended = match (self.now.started(), &self.output) {
             (Some(current), Some(output)) => output.finished(current.generation),
             _ => false,
         };
         if playing && ended {
-            let kind = self.current.as_ref().map(|c| c.kind);
+            let kind = self.now.started().map(|c| c.kind);
             return self.start_as(0.0, true, kind);
         }
-        if let Some(current) = self.current.as_ref().filter(|c| playing && c.failed) {
+        if let Some(current) = self.now.started().filter(|c| playing && c.failed) {
             let kind = current.kind;
             return self.play_from(kind, self.position(), true);
         }
         if let Some(output) = &self.output {
             output.set_paused(!playing);
         }
-        self.state.status = if playing {
-            PlayerStatus::Playing
-        } else {
-            PlayerStatus::Paused
+        self.playing = playing;
+    }
+
+    /// What a new play of the queue's current song starts with, however it starts
+    fn new_play(&mut self, position: f64) {
+        self.state.index = self.queue.index();
+        self.state.track_id = self.queue.current().map(|i| i.track_id);
+        self.state.queued = self.queue.playing_queued();
+        self.state.play_id = self.state.play_id.wrapping_add(1);
+        self.started = Instant::now();
+        self.listened = Listened {
+            last: position,
+            ..Default::default()
         };
     }
 
@@ -948,18 +977,12 @@ impl Engine {
         let url = kind
             .and_then(|kind| item.sources.get(kind))
             .and_then(|url| self.base.join(url).ok());
-        self.state.index = self.queue.index();
-        self.state.track_id = Some(item.track_id);
-        self.state.queued = self.queue.playing_queued();
-        self.state.play_id = self.state.play_id.wrapping_add(1);
-        self.started = Instant::now();
-        self.current = None;
-        self.resume = None;
-        self.retry = None;
-        self.listened = Listened {
-            last: position,
-            ..Default::default()
+        self.new_play(position);
+        self.now = Now::Waiting {
+            at: position,
+            duration: None,
         };
+        self.retry = None;
         self.trim_songs(url.as_ref());
         let Some(kind) = kind else {
             // Like a deleted song. It shows, stopped, then the next plays
@@ -969,7 +992,7 @@ impl Engine {
                 output.set_paused(true);
             }
             self.state.source = None;
-            self.state.status = PlayerStatus::Paused;
+            self.playing = false;
             self.error(format!("{title} has no files to play"));
             if play {
                 self.skip_unplayable();
@@ -1047,8 +1070,11 @@ impl Engine {
             Ok(output) => output,
             Err(err) => {
                 // Nothing would play, so it doesn't say it is
-                self.current = None;
-                self.state.status = PlayerStatus::Paused;
+                self.now = Now::Waiting {
+                    at: position,
+                    duration: None,
+                };
+                self.playing = false;
                 return self.error(err);
             }
         };
@@ -1067,12 +1093,12 @@ impl Engine {
         ));
         // A seek keeps what's known of the song, so nothing flashes empty
         let same = self
-            .current
-            .as_ref()
+            .now
+            .started()
             .filter(|c| c.play_id == play_id && c.kind == kind);
         let duration = same.and_then(|c| c.duration);
         let store = same.and_then(|c| c.store.clone());
-        self.current = Some(Current {
+        self.now = Now::Started(Current {
             play_id,
             kind,
             generation,
@@ -1086,11 +1112,7 @@ impl Engine {
             decode: Task(task),
         });
         self.state.source = Some(kind);
-        self.state.status = if play {
-            PlayerStatus::Playing
-        } else {
-            PlayerStatus::Paused
-        };
+        self.playing = play;
     }
 
     /// The downloaded file, else the cached one, else the stream, sharing
@@ -1131,7 +1153,7 @@ impl Engine {
     /// right behind it, so there's no gap. Or lets the output play out, when
     /// there's no next song or it has to start on its own
     fn chain(&mut self) {
-        let (Some(current), Some(output)) = (&self.current, &self.output) else {
+        let (Some(current), Some(output)) = (self.now.started(), &self.output) else {
             return;
         };
         if !current.ended || current.failed || self.chained.is_some() {
@@ -1201,7 +1223,7 @@ impl Engine {
         let Some(chained) = self.chained.take() else {
             return;
         };
-        let unchained = match (&self.current, &self.output) {
+        let unchained = match (self.now.started(), &self.output) {
             (Some(current), Some(output)) => output.unchain(current.generation, chained.segment),
             _ => false,
         };
@@ -1217,7 +1239,7 @@ impl Engine {
     /// Moves on to the chained song once the output has started playing it
     fn promote(&mut self) {
         let (Some(current), Some(output), Some(chained)) =
-            (&self.current, &self.output, &self.chained)
+            (self.now.started(), &self.output, &self.chained)
         else {
             return;
         };
@@ -1236,14 +1258,9 @@ impl Engine {
         if item.track_id != chained.track_id {
             return self.start(0.0, true);
         }
-        self.state.index = self.queue.index();
-        self.state.track_id = Some(item.track_id);
-        self.state.queued = self.queue.playing_queued();
-        self.state.play_id = self.state.play_id.wrapping_add(1);
+        self.new_play(0.0);
         self.state.source = Some(chained.kind);
-        self.started = Instant::now();
-        self.listened = Listened::default();
-        self.current = Some(Current {
+        self.now = Now::Started(Current {
             play_id: self.state.play_id,
             kind: chained.kind,
             generation,
@@ -1314,7 +1331,11 @@ impl Engine {
     }
 
     fn on_decoded(&mut self, (generation, segment): Slot, decoded: Decoded) {
-        let Some(current) = self.current.as_mut().filter(|c| c.generation == generation) else {
+        let Some(current) = self
+            .now
+            .started_mut()
+            .filter(|c| c.generation == generation)
+        else {
             return;
         };
         if current.segment != segment {
@@ -1327,7 +1348,7 @@ impl Engine {
                 self.unplayable = 0;
             }
             Decoded::Downloading(store) => {
-                store.set_wanted(self.state.status != PlayerStatus::Paused);
+                store.set_wanted(self.playing);
                 current.store = Some(store);
             }
             Decoded::Ended => {
@@ -1341,7 +1362,7 @@ impl Engine {
                 let failure = err
                     .failure
                     .or_else(|| current.store.as_ref().and_then(|s| s.failure()));
-                let paused = self.state.status == PlayerStatus::Paused;
+                let paused = !self.playing;
                 match failure {
                     // Played again from here, nothing to say
                     Some(Failure::Transient) if !local && paused => {
@@ -1411,12 +1432,12 @@ impl Engine {
         retry.at = None;
         let play_id = retry.play_id;
         let failed = self
-            .current
-            .as_ref()
+            .now
+            .started()
             .filter(|c| c.failed && c.play_id == play_id)
             .map(|c| c.kind);
         if let Some(kind) = failed
-            && self.state.status != PlayerStatus::Paused
+            && self.playing
         {
             self.play_from(kind, self.position(), true);
         }
@@ -1447,7 +1468,7 @@ impl Engine {
         let Some(halt) = self.output.as_ref().and_then(|o| o.take_halt()) else {
             return;
         };
-        if self.state.status == PlayerStatus::Paused {
+        if !self.playing {
             return;
         }
         self.set_playing(false);
@@ -1458,7 +1479,7 @@ impl Engine {
 
     fn on_finished(&mut self) {
         self.promote();
-        let done = match (&self.current, &self.output) {
+        let done = match (self.now.started(), &self.output) {
             (Some(current), Some(output)) => output.finished(current.generation),
             _ => false,
         };
@@ -1472,7 +1493,7 @@ impl Engine {
         match self.state.loop_mode {
             // Again in the source picked for it
             LoopMode::Song => {
-                let kind = self.current.as_ref().map(|c| c.kind);
+                let kind = self.now.started().map(|c| c.kind);
                 self.start_as(0.0, play, kind);
             }
             LoopMode::Queue => {
@@ -1486,15 +1507,18 @@ impl Engine {
 
     /// Of the song, once it's known
     fn duration(&self) -> Option<f64> {
-        match &self.current {
-            Some(current) => current.duration,
-            None => self.resume.and(self.resume_duration),
+        match &self.now {
+            Now::Started(current) => current.duration,
+            Now::Waiting { duration, .. } => *duration,
+            Now::Empty => None,
         }
     }
 
     fn position(&self) -> f64 {
-        let Some(current) = &self.current else {
-            return self.resume.unwrap_or(0.0);
+        let current = match &self.now {
+            Now::Started(current) => current,
+            Now::Waiting { at, .. } => return *at,
+            Now::Empty => return 0.0,
         };
         let played = self.output.as_ref().map_or(0.0, |o| o.played());
         (current.start + played).min(current.duration.unwrap_or(f64::MAX))
@@ -1503,7 +1527,7 @@ impl Engine {
     /// Seconds ready past the position: downloaded, or at least decoded
     fn buffered(&self) -> f64 {
         let decoded = self.output.as_ref().map_or(0.0, |o| o.buffered());
-        let Some(current) = &self.current else {
+        let Some(current) = self.now.started() else {
             return decoded;
         };
         let downloaded = match (&current.store, current.duration) {
@@ -1525,7 +1549,7 @@ impl Engine {
     /// Starts downloading the songs before and after this one, once it's had
     /// a head start
     fn preload(&mut self) {
-        let Some(current) = &self.current else {
+        let Some(current) = self.now.started() else {
             return;
         };
         if self.preloaded_for == Some(self.state.play_id) {
@@ -1606,7 +1630,7 @@ impl Engine {
     }
 
     fn track_listening(&mut self) {
-        if self.state.status != PlayerStatus::Playing || self.listened.sent {
+        if !self.playing || self.listened.sent {
             return;
         }
         let position = self.position();
@@ -1615,7 +1639,7 @@ impl Engine {
         if delta > 0.0 && delta < 2.0 {
             self.listened.heard += delta;
         }
-        let duration = self.current.as_ref().and_then(|c| c.duration);
+        let duration = self.now.started().and_then(|c| c.duration);
         let needed = LISTEN_SECS.min(duration.map_or(f64::MAX, |d| d / 2.0));
         if self.listened.heard >= needed
             && let Some(item) = self.queue.current()
@@ -1632,10 +1656,7 @@ impl Engine {
             track_id: item.track_id,
             play_id: self.state.play_id,
             position: self.position(),
-            active: matches!(
-                self.state.status,
-                PlayerStatus::Playing | PlayerStatus::Loading
-            ),
+            active: self.playing,
         });
         self.listens.observe(observed);
     }
@@ -1646,9 +1667,12 @@ impl Engine {
         snapshot.position = self.position();
         snapshot.duration = self.duration();
         snapshot.buffered = self.buffered();
-        if snapshot.status == PlayerStatus::Playing && output.is_some_and(Output::buffering) {
-            snapshot.status = PlayerStatus::Loading;
-        }
+        snapshot.status = match &self.now {
+            Now::Empty => PlayerStatus::Idle,
+            _ if !self.playing => PlayerStatus::Paused,
+            Now::Started(_) if !output.is_some_and(Output::buffering) => PlayerStatus::Playing,
+            _ => PlayerStatus::Loading,
+        };
         self.snapshots.send_if_modified(|old| {
             let changed = *old != snapshot;
             *old = snapshot;
@@ -2016,8 +2040,10 @@ mod tests {
             items: vec![item(10)],
         });
         first.handle(PlayerCommand::SetVolume { volume: 0.5 });
-        first.resume = Some(42.0);
-        first.resume_duration = Some(180.0);
+        first.now = Now::Waiting {
+            at: 42.0,
+            duration: Some(180.0),
+        };
         first.save();
         for _ in 0..100 {
             let place = std::fs::read(dir.join(PLACE)).unwrap_or_default();
@@ -2029,7 +2055,7 @@ mod tests {
         }
         let second = engine(&dir);
         assert_eq!(second.state.track_id, Some(2));
-        assert_eq!(second.state.status, PlayerStatus::Paused);
+        assert!(matches!(second.now, Now::Waiting { .. }) && !second.playing);
         assert_eq!(second.state.volume, 0.5);
         assert_eq!(second.position(), 42.0);
         assert_eq!(second.duration(), Some(180.0));

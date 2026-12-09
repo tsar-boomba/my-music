@@ -505,3 +505,32 @@ async fn unplugging_pauses() {
     assert!(close(paused.position, 1.0), "{paused:?}");
     assert!(player.errors().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_song_seeks_before_it_starts() {
+    let mut player = Player::start("restored-seek").await;
+    player.server.song("/songs/1", "level25.flac");
+    player.server.song("/songs/2", "level50.flac");
+    player.load(&[1, 2], false);
+    player
+        .wait("song 1 loaded", |s| s.track_id == Some(1))
+        .await;
+    let (server, dir) = (player.server.clone(), player.dir.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut again = Player::start_in(server, dir);
+    again.wait("restored", |s| s.track_id == Some(1)).await;
+    again.send(PlayerCommand::Seek { seconds: 3.5 });
+    let seeked = again.wait("seeked", |s| s.position == 3.5).await;
+    assert_eq!(seeked.status, PlayerStatus::Paused);
+    // Past the start, previous goes back to it rather than the song before
+    again.send(PlayerCommand::Prev);
+    again.wait("back to the start", |s| s.position == 0.0).await;
+    again.send(PlayerCommand::Toggle);
+    let started = again.playing(1).await;
+    assert!(started.position < 0.5, "{started:?}");
+    again.send(PlayerCommand::Toggle);
+    again
+        .wait("paused", |s| s.status == PlayerStatus::Paused)
+        .await;
+    drop(player);
+}
