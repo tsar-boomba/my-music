@@ -60,6 +60,8 @@ const LISTEN_SECS: f64 = 30.0;
 const PRELOAD_AFTER: Duration = Duration::from_secs(5);
 /// Further in, previous starts the song over, like the page's button
 const RESTART_AFTER: f64 = 3.0;
+type OpenOutput = Arc<dyn Fn() -> Result<Output, String> + Send + Sync>;
+
 /// Played this long since a song last failed to start, the next failure
 /// starts waiting over
 const RETRY_RESET: Duration = Duration::from_secs(60);
@@ -264,7 +266,7 @@ struct Current {
     segment: u64,
     /// All of it is queued in the output
     ended: bool,
-    _decode: Task,
+    decode: Task,
 }
 
 #[derive(Default)]
@@ -291,6 +293,8 @@ pub(crate) struct Engine {
     /// Being opened ahead of a play, off this thread since Bluetooth can take seconds
     opening: Option<std::sync::mpsc::Receiver<Result<Output, String>>>,
     opened: Arc<tokio::sync::Notify>,
+    /// The device, or a fake one in tests
+    open: OpenOutput,
     queue: Queue,
     /// Settings and status, the rest is filled in by `publish`
     state: PlayerSnapshot,
@@ -391,6 +395,7 @@ impl Engine {
             chained: None,
             output: None,
             opening: None,
+            open: Arc::new(Output::new),
             opened: Arc::default(),
             queue: Queue::default(),
             state: PlayerSnapshot::default(),
@@ -760,9 +765,9 @@ impl Engine {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let opened = self.opened.clone();
+        let (opened, open) = (self.opened.clone(), self.open.clone());
         tokio::task::spawn_blocking(move || {
-            tx.send(Output::new()).ok();
+            tx.send(open()).ok();
             opened.notify_one();
         });
         self.opening = Some(rx);
@@ -895,6 +900,15 @@ impl Engine {
         // Paused, a dropped connection isn't waited out
         if let Some(store) = self.current.as_ref().and_then(|c| c.store.as_ref()) {
             store.set_wanted(playing);
+        }
+        // Nor one still connecting, it connects again on play
+        if let Some(current) = self
+            .current
+            .as_mut()
+            .filter(|c| !playing && !c.local && c.store.is_none() && !c.failed)
+        {
+            current.decode.0.abort();
+            current.failed = true;
         }
         // Stopped at the end of the last song, it plays again
         let ended = match (&self.current, &self.output) {
@@ -1069,7 +1083,7 @@ impl Engine {
             failed: false,
             segment: 0,
             ended: false,
-            _decode: Task(task),
+            decode: Task(task),
         });
         self.state.source = Some(kind);
         self.state.status = if play {
@@ -1240,7 +1254,7 @@ impl Engine {
             failed: false,
             segment: chained.segment,
             ended: chained.ended,
-            _decode: chained._decode,
+            decode: chained._decode,
         });
         self.queue_changed();
         self.chain();
@@ -1255,7 +1269,7 @@ impl Engine {
             Some(rx) => rx
                 .recv()
                 .unwrap_or_else(|_| Err("audio thread died".into())),
-            None => Output::new(),
+            None => (self.open)(),
         };
         self.install(opened)
     }
@@ -1931,6 +1945,9 @@ async fn decode_inner(
 }
 
 #[cfg(test)]
+mod playing;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1948,7 +1965,7 @@ mod tests {
         assert_eq!(opus_pre_skip(&params), 0);
     }
 
-    struct Quiet;
+    pub(super) struct Quiet;
 
     impl MediaControls for Quiet {
         fn update(&mut self, _: Option<&NowPlaying>) {}

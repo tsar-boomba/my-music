@@ -141,6 +141,26 @@ struct Shared {
 }
 
 impl Shared {
+    /// Sized for `rate`, paused
+    fn new(rate: u32) -> Self {
+        let per_ms = rate as usize / 1000;
+        Self {
+            queue: Mutex::new(Queue::new(QUEUE_MS * per_ms)),
+            prebuffer: PREBUFFER_MS * per_ms,
+            capacity: QUEUE_MS * per_ms,
+            refill: REFILL_MS * per_ms,
+            space: Notify::new(),
+            finished: Notify::new(),
+            paused: AtomicBool::new(true),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            gain: AtomicU32::new(1.0f32.to_bits()),
+            played: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+        }
+    }
+
     /// The route went away, the engine pauses as soon as it's woken
     fn lose(&self) {
         self.lost.store(true, Ordering::Relaxed);
@@ -279,6 +299,18 @@ impl Output {
             rate,
             control,
         })
+    }
+
+    /// No device, the test pulls what it plays
+    #[cfg(test)]
+    pub fn fake(rate: u32) -> (Self, FakeDevice) {
+        let shared = Arc::new(Shared::new(rate));
+        let output = Self {
+            shared: shared.clone(),
+            rate,
+            control: mpsc::channel().0,
+        };
+        (output, FakeDevice { shared, rate })
     }
 
     /// Drops everything queued, for a new song or a seek. Returns the
@@ -454,22 +486,7 @@ impl Device {
             sample_rate: default.sample_rate(),
             buffer_size: cpal::BufferSize::Default,
         };
-        let per_ms = config.sample_rate as usize / 1000;
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue::new(QUEUE_MS * per_ms)),
-            prebuffer: PREBUFFER_MS * per_ms,
-            capacity: QUEUE_MS * per_ms,
-            refill: REFILL_MS * per_ms,
-            space: Notify::new(),
-            finished: Notify::new(),
-            paused: AtomicBool::new(true),
-            volume: AtomicU32::new(1.0f32.to_bits()),
-            gain: AtomicU32::new(1.0f32.to_bits()),
-            played: AtomicU64::new(0),
-            callbacks: AtomicU64::new(0),
-            lost: AtomicBool::new(false),
-            stalled: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(config.sample_rate));
         let mut this = Self {
             shared,
             config,
@@ -730,6 +747,37 @@ mod session {
 mod session {
     pub fn configure() {}
     pub fn activate() {}
+}
+
+/// Plays a fake output when the test says
+#[cfg(test)]
+pub struct FakeDevice {
+    shared: Arc<Shared>,
+    rate: u32,
+}
+
+#[cfg(test)]
+impl FakeDevice {
+    /// The left channel of `seconds` played, silence while paused or waiting
+    pub fn play(&self, seconds: f64) -> Vec<f32> {
+        let mut out = vec![0.0f32; (seconds * f64::from(self.rate)) as usize * 2];
+        // In device sized pieces, so marks and refills happen as they would
+        for piece in out.chunks_mut(1024) {
+            self.shared.pull(piece, 2);
+        }
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    /// Has audio to play, or the queue ended
+    pub fn ready(&self) -> bool {
+        let queue = self.shared.queue.lock().unwrap();
+        !queue.buffering || queue.ended
+    }
+
+    /// Like headphones unplugged
+    pub fn lose(&self) {
+        self.shared.lose();
+    }
 }
 
 #[cfg(test)]
