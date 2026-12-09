@@ -24,6 +24,8 @@ pub struct RipOptions {
     pub sectors_per_read: u32,
     /// Only this many sectors from the start, for previews and tests
     pub limit_sectors: Option<u32>,
+    /// Times the 1x rate asked of the drive, None leaves it be
+    pub speed: Option<u8>,
 }
 
 impl Default for RipOptions {
@@ -33,6 +35,7 @@ impl Default for RipOptions {
             verify: false,
             sectors_per_read: 75,
             limit_sectors: None,
+            speed: Some(24),
         }
     }
 }
@@ -120,6 +123,11 @@ impl Drive {
         sink: &mut impl FnMut(&[u8]) -> Result<()>,
         progress: &mut impl FnMut(RipProgress) -> bool,
     ) -> Result<u32> {
+        // Each pass, drives slow down again on their own. One that won't
+        // reads at its own speed
+        if let Some(times) = opts.speed {
+            self.request_speed(track.start_lba, times);
+        }
         let mut crc = crc32fast::Hasher::new();
         let mut done = 0;
         let step = opts.sectors_per_read.max(1);

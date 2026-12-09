@@ -7,7 +7,7 @@
 //!   usually the `cdrom`/`optical` group
 //! - Windows: `\\.\D:` with SCSI pass through (READ TOC, READ CD)
 
-use cd_da_reader::{CdReader, ReadOptions, RetryConfig};
+use cd_da_reader::{CdReader, ReadOptions, ReadSpeed, RetryConfig};
 use serde::Serialize;
 
 use crate::{Error, Result, toc::Toc};
@@ -110,6 +110,14 @@ impl Drive {
 
     pub fn read_toc(&self) -> Result<Toc> {
         Ok(Toc::from(&self.reader.read_toc()?))
+    }
+
+    /// Asks the drive to read at `times` the 1x rate, a sector at `lba` going
+    /// with the request. Drives pick the nearest speed they have, or refuse,
+    /// then they keep their own. True when it took
+    pub fn request_speed(&self, lba: u32, times: u8) -> bool {
+        let options = ReadOptions::default().with_read_speed(ReadSpeed::CustomMultiplier(times));
+        self.reader.read_sector_range(lba, 1, &options).is_ok()
     }
 
     /// Raw PCM of `sectors` sectors from `lba`, with retries per chunk
