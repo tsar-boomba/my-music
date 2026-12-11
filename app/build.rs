@@ -21,6 +21,7 @@ fn main() {
             "change_server",
             "server_unreachable",
             "page_timing",
+            "use_new_web",
             "cd_drives",
             "cd_disc",
             "cd_release",

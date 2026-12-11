@@ -223,7 +223,8 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-go-offline")
         .permission("allow-change-server")
         .permission("allow-server-unreachable")
-        .permission("allow-page-timing");
+        .permission("allow-page-timing")
+        .permission("allow-use-new-web");
     #[cfg(desktop)]
     let capability = [
         "allow-cd-drives",
@@ -600,8 +601,17 @@ fn set_theme(window: WebviewWindow, dark: bool) -> Result<(), String> {
 /// Hidden, e.g. the screen is off, player updates wait until it shows
 #[tauri::command]
 #[specta::specta]
-fn page_visible(state: tauri::State<'_, PageVisible>, visible: bool) {
-    state.0.send_replace(visible);
+fn page_visible(app: AppHandle, state: tauri::State<'_, PageVisible>, visible: bool) {
+    if !state.0.send_replace(visible) && visible {
+        check_web(&app, Duration::from_secs(2));
+    }
+}
+
+/// Each time it shows, the server may have newer pages
+fn check_web(app: &AppHandle, wait: Duration) {
+    if !tauri::is_dev() && server(app).is_some() {
+        tauri::async_runtime::spawn(local::update_web(app.clone(), wait));
+    }
 }
 
 /// The page reloads after, into the newest copy of the server's pages
@@ -939,12 +949,7 @@ pub fn run() {
                 // Straight away, the page finds out whether the server's there
                 Some(server) => {
                     open_server(handle, &server)?;
-                    if !tauri::is_dev() {
-                        tauri::async_runtime::spawn(local::update_web(
-                            handle.clone(),
-                            Duration::from_secs(5),
-                        ));
-                    }
+                    check_web(handle, Duration::from_secs(5));
                 }
                 None => open_setup(handle)?,
             }
@@ -954,15 +959,10 @@ pub fn run() {
         .expect("error while building the app")
         .run(|app, event| {
             // Back from the background, even if the page didn't say it shows
-            if let tauri::RunEvent::Resumed = event {
-                app.state::<PageVisible>().0.send_replace(true);
-                // The server may have been updated while it was away
-                if !tauri::is_dev() && server(app).is_some() {
-                    tauri::async_runtime::spawn(local::update_web(
-                        app.clone(),
-                        Duration::from_secs(2),
-                    ));
-                }
+            if let tauri::RunEvent::Resumed = event
+                && !app.state::<PageVisible>().0.send_replace(true)
+            {
+                check_web(app, Duration::from_secs(2));
             }
         });
 }

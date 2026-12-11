@@ -23,6 +23,7 @@
 		"allow-go-online",
 		"allow-go-offline",
 		"allow-current-server",
-		"allow-change-server"
+		"allow-change-server",
+		"allow-use-new-web"
 	]
 }

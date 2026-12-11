@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-use-new-web"
+description = "Enables the use_new_web command without any pre-configured scope."
+commands.allow = ["use_new_web"]
+
+[[permission]]
+identifier = "deny-use-new-web"
+description = "Denies the use_new_web command without any pre-configured scope."
+commands.deny = ["use_new_web"]

@@ -234,7 +234,9 @@ pub struct Local {
     /// The copy of the server's build served this run, else the bundled one.
     /// Fixed at start so a page's bundles all come from one build
     web: Mutex<Option<Option<PathBuf>>>,
-    /// When the server's build was last checked, so coming back often doesn't
+    /// A check of the server's build is going, so another waits for the next showing
+    checking: AtomicBool,
+    /// When the server's build was last checked
     checked: Mutex<Option<std::time::Instant>>,
 }
 
@@ -394,22 +396,27 @@ struct WebBuild {
     files: Vec<String>,
 }
 
-/// How often coming back from the background checks the server's build
-const RECHECK: Duration = Duration::from_secs(10 * 60);
+/// Desktops show again often, switching windows, so they check at most this often.
+/// Phones check each time they're opened
+const RECHECK: Duration = Duration::from_secs(if cfg!(desktop) { 60 } else { 0 });
 
 /// Copies the server's web build when it isn't the one served, telling the
 /// page it can reload into it. Quietly, after `wait`, so it's out of the way
 pub async fn update_web(app: AppHandle, wait: Duration) {
+    let local = app.state::<Local>();
     {
-        let local = app.state::<Local>();
         let mut checked = local.checked.lock().unwrap();
-        if checked.is_some_and(|at| at.elapsed() < RECHECK) {
+        if checked.is_some_and(|at| at.elapsed() < RECHECK)
+            || local.checking.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         *checked = Some(std::time::Instant::now());
     }
     tokio::time::sleep(wait).await;
-    match copy_web(&app).await {
+    let copied = copy_web(&app).await;
+    local.checking.store(false, Ordering::Release);
+    match copied {
         Ok(true) => {
             let _ = crate::WebUpdated.emit(&app);
         }
