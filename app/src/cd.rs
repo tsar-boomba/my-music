@@ -443,36 +443,20 @@ pub async fn cd_import(
     if state.status.lock().unwrap().running {
         return Err("a disc is already being imported".into());
     }
-    let (drive, toc) = state
-        .disc
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or("read the disc first")?;
-    let meta = state
-        .meta
-        .lock()
-        .unwrap()
-        .clone()
-        .filter(|m| Some(&m.release_id) == request.release_id.as_ref());
-    if request.title.trim().is_empty() || request.tracks.is_empty() {
-        return Err("pick some songs and give the album a title".into());
-    }
-    let (net, server) = {
-        let native = crate::native(&app, &window, &player, true).await?;
-        (native.remote.net.clone(), native.remote.server.clone())
-    };
-    let server = Server { net, base: server };
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("cd")
-        .join(toc.musicbrainz_id().unwrap_or_else(|| "disc".into()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-
+    // Claimed before anything waits, so a second press can't start another
     let cancel = Arc::new(AtomicBool::new(false));
-    *state.cancel.lock().unwrap() = Some(cancel.clone());
+    {
+        let mut claimed = state.cancel.lock().unwrap();
+        if claimed.is_some() {
+            return Err("a disc is already being imported".into());
+        }
+        *claimed = Some(cancel.clone());
+    }
+    let prepared = prepare_import(&app, &window, &player, &state, &request).await;
+    let Ok((drive, toc, meta, server, dir, mb)) = prepared else {
+        *state.cancel.lock().unwrap() = None;
+        return prepared.map(|_| ());
+    };
     state.update(&app, |s| {
         *s = CdImportStatus {
             running: true,
@@ -498,7 +482,6 @@ pub async fn cd_import(
         }
     });
 
-    let mb = state.mb(&app).await?;
     tauri::async_runtime::spawn(async move {
         let job = Job {
             app: app.clone(),
@@ -526,8 +509,9 @@ pub async fn cd_import(
         state.update(&app, |s| {
             s.running = false;
             s.error = res.err();
+            // Stopped or failed partway, what wasn't added isn't going to be
             for t in &mut s.tracks {
-                if t.stage == CdStage::Waiting {
+                if !matches!(t.stage, CdStage::Added | CdStage::Failed) {
                     t.stage = CdStage::Failed;
                     t.error = Some("not imported".into());
                 }
@@ -536,6 +520,55 @@ pub async fn cd_import(
         *state.cancel.lock().unwrap() = None;
     });
     Ok(())
+}
+
+/// What an import needs, found before it starts
+type Prepared = (
+    String,
+    Toc,
+    Option<DiscMetadata>,
+    Server,
+    PathBuf,
+    Arc<MusicBrainz>,
+);
+
+async fn prepare_import(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    player: &tauri::State<'_, crate::PlayerState>,
+    state: &tauri::State<'_, CdState>,
+    request: &CdImport,
+) -> Result<Prepared, String> {
+    let (drive, toc) = state
+        .disc
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("read the disc first")?;
+    let meta = state
+        .meta
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|m| Some(&m.release_id) == request.release_id.as_ref());
+    if request.title.trim().is_empty() || request.tracks.is_empty() {
+        return Err("pick some songs and give the album a title".into());
+    }
+    let (net, server) = {
+        let native = crate::native(app, window, player, true).await?;
+        (native.remote.net.clone(), native.remote.server.clone())
+    };
+    let server = Server { net, base: server };
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("cd")
+        .join(toc.musicbrainz_id().unwrap_or_else(|| "disc".into()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let mb = state.mb(app).await?;
+    Ok((drive, toc, meta, server, dir, mb))
 }
 
 struct Job {
