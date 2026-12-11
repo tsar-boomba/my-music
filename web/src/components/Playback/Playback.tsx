@@ -288,13 +288,6 @@ const SCROLL_GAP = 48;
 /** How long the edges take to fade in and out around a pass */
 const SCROLL_FADE_MS = 300;
 
-// Lets the edges' fade animate, else it jumps
-try {
-	CSS.registerProperty({ name: '--scroll-fade', syntax: '<length>', inherits: false, initialValue: '0px' });
-} catch {
-	// Registered already, or can't be
-}
-
 /** One line of text that scrolls when it's too long to fit, resting between passes */
 const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
 	const box = useRef<HTMLDivElement>(null);
@@ -316,33 +309,39 @@ const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
 		return () => observer.disconnect();
 	}, [text]);
 
+	// Frame by frame, so a pass ends exactly where the next starts and nothing restarts
 	useEffect(() => {
 		if (!distance || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-		const total = SCROLL_REST_MS + (distance / SCROLL_SPEED) * 1000;
-		const at = (ms: number) => ms / total;
-		const timing = { duration: total, iterations: Infinity };
-		const animations = [
-			moving.current!.animate(
-				[
-					{ transform: 'translateX(0)' },
-					{ transform: 'translateX(0)', offset: at(SCROLL_REST_MS) },
-					{ transform: `translateX(-${distance}px)` },
-				],
-				timing,
-			),
-			// Faded edges only while it moves
-			box.current!.animate(
-				[
-					{ '--scroll-fade': '0px' },
-					{ '--scroll-fade': '0px', offset: at(SCROLL_REST_MS) },
-					{ '--scroll-fade': '12px', offset: at(SCROLL_REST_MS + SCROLL_FADE_MS) },
-					{ '--scroll-fade': '12px', offset: at(total - SCROLL_FADE_MS) },
-					{ '--scroll-fade': '0px' },
-				],
-				timing,
-			),
-		];
-		return () => animations.forEach((a) => a.cancel());
+		const line = moving.current!;
+		const edges = box.current!;
+		const moveMs = (distance / SCROLL_SPEED) * 1000;
+		let frame = 0;
+		let timer = 0;
+		const pass = () => {
+			const start = performance.now();
+			const step = (now: number) => {
+				const t = Math.min(now - start, moveMs);
+				// Faded edges only while it moves
+				const fade = (Math.min(t, moveMs - t, SCROLL_FADE_MS) / SCROLL_FADE_MS) * 12;
+				edges.style.setProperty('--scroll-fade', `${fade}px`);
+				if (t < moveMs) {
+					line.style.transform = `translateX(${(-t / moveMs) * distance}px)`;
+					frame = requestAnimationFrame(step);
+				} else {
+					// The repeat sits where the start was, so this looks the same
+					line.style.transform = '';
+					timer = window.setTimeout(pass, SCROLL_REST_MS);
+				}
+			};
+			frame = requestAnimationFrame(step);
+		};
+		timer = window.setTimeout(pass, SCROLL_REST_MS);
+		return () => {
+			cancelAnimationFrame(frame);
+			window.clearTimeout(timer);
+			line.style.transform = '';
+			edges.style.removeProperty('--scroll-fade');
+		};
 	}, [distance, text]);
 
 	return (

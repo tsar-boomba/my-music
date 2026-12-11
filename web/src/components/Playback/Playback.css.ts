@@ -163,5 +163,4 @@ export const scrolling = style({
 
 export const scrollingText = style({
 	display: 'inline-block',
-	willChange: 'transform',
 });
