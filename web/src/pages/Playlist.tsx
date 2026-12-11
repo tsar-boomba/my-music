@@ -53,15 +53,21 @@ export const Playlist = () => {
 		return <Center>Playlist not found</Center>;
 	}
 
-	const tracks = playlist.trackIds.flatMap((trackId) => library.tracks.get(trackId) ?? []);
+	// Songs the library doesn't have (yet) aren't shown, so rows map back to their spot in the playlist
+	const shown = playlist.trackIds.flatMap((trackId, at) => {
+		const track = library.tracks.get(trackId);
+		return track ? [{ track, at }] : [];
+	});
+	const tracks = shown.map((s) => s.track);
 	const setTrackIds = (trackIds: number[]) => updatePlaylist(playlist.id, { trackIds }).catch(console.error);
 	const actions: ListActions = {
 		reorder: (from, to) => {
 			const ids = [...playlist.trackIds];
-			ids.splice(to, 0, ...ids.splice(from, 1));
+			const [moved] = ids.splice(shown[from].at, 1);
+			ids.splice(shown[to].at, 0, moved);
 			setTrackIds(ids);
 		},
-		remove: (index) => setTrackIds(playlist.trackIds.filter((_, i) => i !== index)),
+		remove: (index) => setTrackIds(playlist.trackIds.filter((_, i) => i !== shown[index].at)),
 	};
 
 	const rename = async () => {

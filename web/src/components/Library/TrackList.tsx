@@ -14,6 +14,7 @@ import { downloadSize, formatSize, isPinned, setPinned, useDownloads } from '../
 import { confirmRemoveDownload } from '../DownloadButton';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
+import { refreshPlaylists } from '../../utils/playlists';
 import { buzz, slide, useSwipe } from '../../utils/gestures';
 import { useIsMobile } from '../Layout';
 import * as classes from './Library.css';
@@ -290,7 +291,7 @@ const TrackMenu = (props: MenuProps) => {
 const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 	const { library, mutate } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
-	const { startSession, addToQueue } = usePlayback();
+	const { addToQueue } = usePlayback();
 	const { status, ids } = useDownloads();
 	const album = track.albumId != null ? library?.albums.get(track.albumId) : undefined;
 	const pin = { type: 'track' as const, id: track.id };
@@ -306,8 +307,8 @@ const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 			onConfirm: async () => {
 				try {
 					await apiSend(`/tracks/${track.id}`, 'DELETE');
-					await mutate();
-					startSession({ songs: [], start: 0 });
+					// Gone from playlists too. What's playing skips it when it comes up
+					await Promise.all([mutate(), refreshPlaylists()]);
 				} catch (e) {
 					console.error(e);
 				}

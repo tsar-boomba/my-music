@@ -12,7 +12,9 @@ export const usePlaylists = () =>
 export const useRecentPlays = () =>
 	useSWR<RecentPlay[]>('/plays/recent', savedFetcher, { fallbackData: saved('/plays/recent') });
 
-const refresh = () => mutate('/playlists');
+/** After the server changed them, like a song deleted from them */
+export const refreshPlaylists = () => mutate('/playlists');
+const refresh = refreshPlaylists;
 
 export const createPlaylist = async (input: PlaylistInput) => {
 	const playlist = await apiSend<Playlist>('/playlists', 'POST', input);
