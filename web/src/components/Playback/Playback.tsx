@@ -285,6 +285,15 @@ const SCROLL_SPEED = 30;
 const SCROLL_REST_MS = 3000;
 /** Space between the end of a long line and its repeat */
 const SCROLL_GAP = 48;
+/** How long the edges take to fade in and out around a pass */
+const SCROLL_FADE_MS = 300;
+
+// Lets the edges' fade animate, else it jumps
+try {
+	CSS.registerProperty({ name: '--scroll-fade', syntax: '<length>', inherits: false, initialValue: '0px' });
+} catch {
+	// Registered already, or can't be
+}
 
 /** One line of text that scrolls when it's too long to fit, resting between passes */
 const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
@@ -296,7 +305,8 @@ const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
 
 	useLayoutEffect(() => {
 		const measure = () => {
-			const width = copy.current!.offsetWidth;
+			// Not rounded, so a pass ends exactly where it started
+			const width = copy.current!.getBoundingClientRect().width;
 			setDistance(width > box.current!.clientWidth ? width + SCROLL_GAP : 0);
 		};
 		measure();
@@ -309,15 +319,30 @@ const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
 	useEffect(() => {
 		if (!distance || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 		const total = SCROLL_REST_MS + (distance / SCROLL_SPEED) * 1000;
-		const animation = moving.current!.animate(
-			[
-				{ transform: 'translateX(0)' },
-				{ transform: 'translateX(0)', offset: SCROLL_REST_MS / total },
-				{ transform: `translateX(-${distance}px)` },
-			],
-			{ duration: total, iterations: Infinity },
-		);
-		return () => animation.cancel();
+		const at = (ms: number) => ms / total;
+		const timing = { duration: total, iterations: Infinity };
+		const animations = [
+			moving.current!.animate(
+				[
+					{ transform: 'translateX(0)' },
+					{ transform: 'translateX(0)', offset: at(SCROLL_REST_MS) },
+					{ transform: `translateX(-${distance}px)` },
+				],
+				timing,
+			),
+			// Faded edges only while it moves
+			box.current!.animate(
+				[
+					{ '--scroll-fade': '0px' },
+					{ '--scroll-fade': '0px', offset: at(SCROLL_REST_MS) },
+					{ '--scroll-fade': '12px', offset: at(SCROLL_REST_MS + SCROLL_FADE_MS) },
+					{ '--scroll-fade': '12px', offset: at(total - SCROLL_FADE_MS) },
+					{ '--scroll-fade': '0px' },
+				],
+				timing,
+			),
+		];
+		return () => animations.forEach((a) => a.cancel());
 	}, [distance, text]);
 
 	return (

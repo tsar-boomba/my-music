@@ -25,6 +25,7 @@ use tauri::{
     AppHandle, Manager, Url,
     http::{Request, Response},
 };
+use tauri_specta::Event;
 
 pub const SCHEME: &str = "music";
 
@@ -233,6 +234,8 @@ pub struct Local {
     /// The copy of the server's build served this run, else the bundled one.
     /// Fixed at start so a page's bundles all come from one build
     web: Mutex<Option<Option<PathBuf>>>,
+    /// When the server's build was last checked, so coming back often doesn't
+    checked: Mutex<Option<std::time::Instant>>,
 }
 
 /// The server set up's login, connections and cache, made on first use
@@ -391,16 +394,37 @@ struct WebBuild {
     files: Vec<String>,
 }
 
-/// Copies the server's web build when it isn't the one served, for the next
-/// start. Quietly, a while after starting, so it's out of the way
-pub async fn update_web(app: AppHandle) {
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    if let Err(err) = copy_web(&app).await {
-        tracing::info!("didn't copy the server's web app: {err}");
+/// How often coming back from the background checks the server's build
+const RECHECK: Duration = Duration::from_secs(10 * 60);
+
+/// Copies the server's web build when it isn't the one served, telling the
+/// page it can reload into it. Quietly, after `wait`, so it's out of the way
+pub async fn update_web(app: AppHandle, wait: Duration) {
+    {
+        let local = app.state::<Local>();
+        let mut checked = local.checked.lock().unwrap();
+        if checked.is_some_and(|at| at.elapsed() < RECHECK) {
+            return;
+        }
+        *checked = Some(std::time::Instant::now());
+    }
+    tokio::time::sleep(wait).await;
+    match copy_web(&app).await {
+        Ok(true) => {
+            let _ = crate::WebUpdated.emit(&app);
+        }
+        Ok(false) => {}
+        Err(err) => tracing::info!("didn't copy the server's web app: {err}"),
     }
 }
 
-async fn copy_web(app: &AppHandle) -> Result<(), String> {
+/// Serves the newest copy from the next page load
+pub fn use_newest_web(app: &AppHandle) {
+    *app.state::<Local>().web.lock().unwrap() = None;
+}
+
+/// Whether there's a newer copy than the one served
+async fn copy_web(app: &AppHandle) -> Result<bool, String> {
     let remote = remote(app).ok_or("no server")?;
     let get = |path: &str| {
         let url = remote.server.join(path);
@@ -420,15 +444,24 @@ async fn copy_web(app: &AppHandle) -> Result<(), String> {
     };
     let index = get("/index.html").await?;
     if served_index(app).as_deref() == Some(&index[..]) {
-        return Ok(());
+        return Ok(false);
     }
-    let build: WebBuild =
-        serde_json::from_slice(&get("/api/web-build").await?).map_err(|e| e.to_string())?;
     let mut hasher = std::hash::DefaultHasher::new();
     index.hash(&mut hasher);
     let id = format!("{:016x}", hasher.finish());
 
     let base = web_builds(app).ok_or("no data dir")?;
+    // Copied already, waiting for a reload
+    let newest: Option<Current> = std::fs::read(base.join("current.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if newest.is_some_and(|c| c.id == id && c.app == app.package_info().version.to_string())
+        && base.join(&id).join("index.html").exists()
+    {
+        return Ok(true);
+    }
+    let build: WebBuild =
+        serde_json::from_slice(&get("/api/web-build").await?).map_err(|e| e.to_string())?;
     let partial = base.join(format!("{id}.partial"));
     let _ = tokio::fs::remove_dir_all(&partial).await;
     for file in &build.files {
@@ -477,8 +510,8 @@ async fn copy_web(app: &AppHandle) -> Result<(), String> {
             }
         }
     }
-    tracing::info!("copied the server's web app, it's used from the next start");
-    Ok(())
+    tracing::info!("copied the server's web app, it's used from the next load");
+    Ok(true)
 }
 
 // ---- The server's api

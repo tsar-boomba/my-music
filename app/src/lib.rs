@@ -60,6 +60,10 @@ pub struct PlayerNotice(PlayerEvent);
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
 pub struct DownloadsUpdate(DownloadStatus);
 
+/// A newer copy of the server's pages is ready, `use_new_web` and a reload show it
+#[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
+pub struct WebUpdated;
+
 /// Commands and events, also what the TypeScript bindings are made from
 fn ipc() -> tauri_specta::Builder<tauri::Wry> {
     macro_rules! ipc {
@@ -84,14 +88,16 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     current_server,
                     change_server,
                     server_unreachable,
-                    page_timing
+                    page_timing,
+                    use_new_web
                     $($command)*
                 ])
                 .events(tauri_specta::collect_events![
                     PlayerUpdate,
                     QueueUpdate,
                     PlayerNotice,
-                    DownloadsUpdate
+                    DownloadsUpdate,
+                    WebUpdated
                     $($event)*
                 ])
         };
@@ -598,6 +604,13 @@ fn page_visible(state: tauri::State<'_, PageVisible>, visible: bool) {
     state.0.send_replace(visible);
 }
 
+/// The page reloads after, into the newest copy of the server's pages
+#[tauri::command]
+#[specta::specta]
+fn use_new_web(app: AppHandle) {
+    local::use_newest_web(&app);
+}
+
 #[tauri::command]
 #[specta::specta]
 fn native_info(app: AppHandle) -> NativeInfo {
@@ -927,7 +940,10 @@ pub fn run() {
                 Some(server) => {
                     open_server(handle, &server)?;
                     if !tauri::is_dev() {
-                        tauri::async_runtime::spawn(local::update_web(handle.clone()));
+                        tauri::async_runtime::spawn(local::update_web(
+                            handle.clone(),
+                            Duration::from_secs(5),
+                        ));
                     }
                 }
                 None => open_setup(handle)?,
@@ -940,6 +956,13 @@ pub fn run() {
             // Back from the background, even if the page didn't say it shows
             if let tauri::RunEvent::Resumed = event {
                 app.state::<PageVisible>().0.send_replace(true);
+                // The server may have been updated while it was away
+                if !tauri::is_dev() && server(app).is_some() {
+                    tauri::async_runtime::spawn(local::update_web(
+                        app.clone(),
+                        Duration::from_secs(2),
+                    ));
+                }
             }
         });
 }

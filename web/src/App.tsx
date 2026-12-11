@@ -5,6 +5,7 @@ import { MantineProvider } from '@mantine/core';
 import { ModalsProvider } from '@mantine/modals';
 import { Notifications } from '@mantine/notifications';
 import { UploadWatcher } from './components/UploadWatcher';
+import { AppUpdate } from './components/AppUpdate';
 import { useIsMobile } from './components/Layout';
 import { theme } from './theme';
 import { Outlet, useLocation } from 'react-router';
@@ -43,6 +44,7 @@ export default function App() {
 					style={{ marginTop: 'env(safe-area-inset-top)' }}
 				/>
 				<UploadWatcher />
+				<AppUpdate />
 				<Layout>
 					<Outlet />
 				</Layout>

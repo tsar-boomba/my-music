@@ -149,13 +149,14 @@ export const sheetCover = style({
 	containerType: 'size',
 });
 
-/** Clips a line that's too long, fading its edges while it scrolls */
+/** Clips a line that's too long, its edges fading by `--scroll-fade` while it moves */
 export const scrolling = style({
 	overflow: 'hidden',
 	whiteSpace: 'nowrap',
 	selectors: {
 		'&[data-scrolling]': {
-			maskImage: 'linear-gradient(to right, transparent, black 8px, black calc(100% - 16px), transparent)',
+			maskImage:
+				'linear-gradient(to right, transparent, black var(--scroll-fade, 0px), black calc(100% - var(--scroll-fade, 0px)), transparent)',
 		},
 	},
 });

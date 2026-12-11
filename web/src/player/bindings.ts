@@ -42,6 +42,8 @@ export const commands = {
 	serverUnreachable: (options?: InvokeOptions) => __TAURI_INVOKE<null>("server_unreachable", undefined, options),
 	/**  How long the page took to get somewhere, to the log */
 	pageTiming: (what: string, ms: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("page_timing", { what, ms }, options),
+	/**  The page reloads after, into the newest copy of the server's pages */
+	useNewWeb: (options?: InvokeOptions) => __TAURI_INVOKE<void>("use_new_web", undefined, options),
 	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
 	/**  Reads the disc's track list and finds the releases it could be */
 	cdDisc: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<CdDisc>("cd_disc", { drive }, options),
@@ -67,6 +69,7 @@ export const events = {
 	playerNotice: makeEvent<PlayerNotice, PlayerNotice>("player-notice"),
 	playerUpdate: makeEvent<PlayerUpdate, PlayerUpdate>("player-update"),
 	queueUpdate: makeEvent<QueueUpdate, QueueUpdate>("queue-update"),
+	webUpdated: makeEvent<WebUpdated, WebUpdated>("web-updated"),
 };
 
 /* Types */
@@ -377,6 +380,9 @@ export type Upcoming = {
 	id: number,
 	trackId: number,
 };
+
+/**  A newer copy of the server's pages is ready, `use_new_web` and a reload show it */
+export type WebUpdated = null;
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
