@@ -26,6 +26,7 @@ import { player } from '../../player';
 import type { PlayerSnapshot, SourceKind } from '../../player/bindings';
 import { Rendition } from '../../types/Rendition';
 import { Queue } from './Queue';
+import { useLocation } from 'react-router';
 import { Swipe, buzz, slide, useSwipe } from '../../utils/gestures';
 
 const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
@@ -418,6 +419,9 @@ const skipSwipe = (moved: (s: Swipe) => HTMLElement | null) => ({
 const MiniPlayer = (props: Shown) => {
 	const { track, album, artist, snapshot } = props;
 	const [open, setOpen] = useState(false);
+	// Going to an album or artist from inside it shows that page
+	const { pathname } = useLocation();
+	useEffect(() => setOpen(false), [pathname]);
 	const played = snapshot.duration ? (snapshot.position / snapshot.duration) * 100 : 0;
 	const snap = useJumped(snapshot) ? SNAP : undefined;
 	const skip = skipSwipe((s) => s.el.querySelector<HTMLElement>(`.${classes.miniInfo}`));
@@ -463,6 +467,9 @@ const MiniPlayer = (props: Shown) => {
 				size='100%'
 				withCloseButton={false}
 				trapFocus={false}
+				// It covers the page, so nothing behind can scroll anyway. iOS can mis-place
+				// taps on the bottom bar once a lock's taken off
+				lockScroll={false}
 				padding={0}
 				classNames={{ content: classes.sheetContent, body: classes.sheetBody }}
 			>
@@ -474,28 +481,38 @@ const MiniPlayer = (props: Shown) => {
 
 /** Pulled down it follows the finger, let go far or fast enough it closes */
 const useSheetSwipe = (close: () => void) => {
-	// Mantine's own transition, put back once let go
-	const saved = useRef('');
+	// Mantine's transition duration while dragging, put back once let go. Only the
+	// duration changes, as Mantine sets the rest inline and wouldn't set them again
+	const saved = useRef<string | null>(null);
+	const timer = useRef(0);
 	const sheet = (s: Swipe) => s.el.closest<HTMLElement>(`.${classes.sheetContent}`);
+	const restore = (el: HTMLElement) => {
+		if (saved.current === null) return;
+		el.style.transitionDuration = saved.current;
+		saved.current = null;
+	};
 	return useSwipe({
 		axes: ['y'],
 		onMove: (s) => {
 			const el = sheet(s);
 			if (!el) return;
-			if (el.style.transition !== 'none') saved.current = el.style.transition;
-			slide(el, `translateY(${Math.max(s.dy, 0)}px)`);
+			window.clearTimeout(timer.current);
+			if (saved.current === null) saved.current = el.style.transitionDuration;
+			el.style.transitionDuration = '0ms';
+			el.style.transform = `translateY(${Math.max(s.dy, 0)}px)`;
 		},
 		onEnd: (s) => {
 			const el = sheet(s);
 			if (!el) return;
 			if (s.dy > 0 && s.v >= 0 && flung(s.dy, s.v, el.offsetHeight / 4)) {
 				// Mantine slides it the rest of the way from here
-				el.style.transition = saved.current;
+				restore(el);
 				close();
 				return;
 			}
-			slide(el, 'translateY(0)', true);
-			window.setTimeout(() => (el.style.transition = saved.current), 200);
+			el.style.transitionDuration = '200ms';
+			el.style.transform = 'translateY(0)';
+			timer.current = window.setTimeout(() => restore(el), 200);
 		},
 	});
 };
