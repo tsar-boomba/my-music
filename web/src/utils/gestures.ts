@@ -176,3 +176,80 @@ export const slide = (el: HTMLElement | null | undefined, transform: string, eas
 	el.style.transition = ease ? 'transform 200ms ease-out' : 'none';
 	el.style.transform = transform;
 };
+
+/** Scrolled inside, a touch is for scrolling back up */
+const scrolledUp = (from: Element, to: Element) => {
+	for (let el: Element | null = from; el && el !== to.parentElement; el = el.parentElement) {
+		if (el.scrollTop > 0) return true;
+	}
+	return false;
+};
+
+/** Modals on touch screens close when pulled down from the top of what they show */
+export const useModalSwipe = () =>
+	useEffect(() => {
+		let drag: { inner: HTMLElement; content: HTMLElement; x: number; y: number; dy: number; t: number; v: number } | null =
+			null;
+		let pulling = false;
+
+		const onStart = (e: TouchEvent) => {
+			drag = null;
+			pulling = false;
+			if (e.touches.length > 1) return;
+			const target = e.target as Element;
+			const content = target.closest<HTMLElement>('.mantine-Modal-content');
+			const inner = content?.closest<HTMLElement>('.mantine-Modal-inner');
+			if (!content || !inner || target.closest(IGNORE) || scrolledUp(target, content)) return;
+			const t = e.touches[0];
+			drag = { inner, content, x: t.clientX, y: t.clientY, dy: 0, t: e.timeStamp, v: 0 };
+		};
+
+		const onMove = (e: TouchEvent) => {
+			if (!drag) return;
+			const t = e.touches[0];
+			const dx = t.clientX - drag.x;
+			const dy = t.clientY - drag.y;
+			if (!pulling) {
+				if (Math.max(Math.abs(dx), Math.abs(dy)) < LOCK) return;
+				// Only down, anything else is the modal's own
+				if (dy < Math.abs(dx)) {
+					drag = null;
+					return;
+				}
+				pulling = true;
+			}
+			if (e.cancelable) e.preventDefault();
+			const dt = e.timeStamp - drag.t;
+			if (dt > 0) drag = { ...drag, v: (dy - drag.dy) / dt, dy, t: e.timeStamp };
+			slide(drag.inner, `translateY(${Math.max(dy, 0)}px)`);
+		};
+
+		const onEnd = (e: TouchEvent) => {
+			if (e.type === 'touchend' && e.touches.length) return;
+			const was = drag;
+			drag = null;
+			if (!was || !pulling) return;
+			pulling = false;
+			if (e.cancelable) e.preventDefault();
+			const { inner, content, dy } = was;
+			// Held still before letting go, it's not a flick
+			const v = e.timeStamp - was.t > 100 ? 0 : was.v;
+			if (e.type === 'touchend' && v >= 0 && (dy > content.offsetHeight / 4 || dy > 120 || v > 0.4)) {
+				slide(inner, 'translateY(100dvh)', true);
+				inner.parentElement?.querySelector<HTMLElement>('.mantine-Modal-overlay')?.click();
+				// One that won't close on a tap outside comes back
+				window.setTimeout(() => inner.isConnected && slide(inner, '', true), 400);
+			} else slide(inner, '', true);
+		};
+
+		document.addEventListener('touchstart', onStart, { passive: true });
+		document.addEventListener('touchmove', onMove, { passive: false });
+		document.addEventListener('touchend', onEnd);
+		document.addEventListener('touchcancel', onEnd);
+		return () => {
+			document.removeEventListener('touchstart', onStart);
+			document.removeEventListener('touchmove', onMove);
+			document.removeEventListener('touchend', onEnd);
+			document.removeEventListener('touchcancel', onEnd);
+		};
+	}, []);

@@ -148,3 +148,19 @@ export const sheetCover = style({
 	// Square, as big as fits
 	containerType: 'size',
 });
+
+/** Clips a line that's too long, fading its edges while it scrolls */
+export const scrolling = style({
+	overflow: 'hidden',
+	whiteSpace: 'nowrap',
+	selectors: {
+		'&[data-scrolling]': {
+			maskImage: 'linear-gradient(to right, transparent, black 8px, black calc(100% - 16px), transparent)',
+		},
+	},
+});
+
+export const scrollingText = style({
+	display: 'inline-block',
+	willChange: 'transform',
+});

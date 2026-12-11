@@ -1,6 +1,6 @@
 import { LibraryTrack } from '../../types/LibraryTrack';
 import { LibraryAlbum } from '../../types/LibraryAlbum';
-import { ActionIcon, Badge, Box, Drawer, Group, Loader, Menu, Slider, Stack, Text } from '@mantine/core';
+import { ActionIcon, Badge, Box, Drawer, Group, Loader, Menu, Slider, Stack, Text, TextProps } from '@mantine/core';
 import { PointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as classes from './Playback.css';
 import {
@@ -279,14 +279,61 @@ const QueueButton = ({ size = 18 }: { size?: number }) => {
 	);
 };
 
+/** Pixels a second a long line moves at */
+const SCROLL_SPEED = 30;
+/** How long a long line rests at its start between passes */
+const SCROLL_REST_MS = 3000;
+/** Space between the end of a long line and its repeat */
+const SCROLL_GAP = 48;
+
+/** One line of text that scrolls when it's too long to fit, resting between passes */
+const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
+	const box = useRef<HTMLDivElement>(null);
+	const copy = useRef<HTMLSpanElement>(null);
+	const moving = useRef<HTMLSpanElement>(null);
+	// How far one pass moves, 0 when it fits
+	const [distance, setDistance] = useState(0);
+
+	useLayoutEffect(() => {
+		const measure = () => {
+			const width = copy.current!.offsetWidth;
+			setDistance(width > box.current!.clientWidth ? width + SCROLL_GAP : 0);
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(box.current!);
+		observer.observe(copy.current!);
+		return () => observer.disconnect();
+	}, [text]);
+
+	useEffect(() => {
+		if (!distance || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+		const total = SCROLL_REST_MS + (distance / SCROLL_SPEED) * 1000;
+		const animation = moving.current!.animate(
+			[
+				{ transform: 'translateX(0)' },
+				{ transform: 'translateX(0)', offset: SCROLL_REST_MS / total },
+				{ transform: `translateX(-${distance}px)` },
+			],
+			{ duration: total, iterations: Infinity },
+		);
+		return () => animation.cancel();
+	}, [distance, text]);
+
+	return (
+		<Text {...props} ref={box} className={classes.scrolling} data-scrolling={distance > 0 || undefined}>
+			<span ref={moving} className={classes.scrollingText}>
+				<span ref={copy}>{text}</span>
+				{distance > 0 && <span style={{ paddingLeft: SCROLL_GAP }}>{text}</span>}
+			</span>
+		</Text>
+	);
+};
+
 const Titles = ({ track, artist, size = 'sm' }: { track: LibraryTrack; artist: string; size?: string }) => (
 	<Box miw={0}>
-		<Text size={size} fw={600} truncate>
-			{track.title}
-		</Text>
-		<Text size={size === 'sm' ? 'xs' : 'md'} c='dimmed' truncate>
-			{artist}
-		</Text>
+		<Scrolling size={size} fw={600} text={track.title} />
+		<Scrolling size={size === 'sm' ? 'xs' : 'md'} c='dimmed' text={artist} />
 	</Box>
 );
 

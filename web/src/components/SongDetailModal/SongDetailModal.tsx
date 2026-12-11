@@ -210,9 +210,6 @@ export const openSongDetailModal = (props: Props) => openModal({
 	withCloseButton: false,
 	// Focusing the tag input would open the keyboard on phones
 	trapFocus: false,
-	styles: {
-		content: {
-			overflow: 'hidden'
-		}
-	}
+	// Still scrolls when it's taller than the screen
+	styles: { content: { overflowX: 'hidden' } },
 });
