@@ -163,4 +163,12 @@ export const scrolling = style({
 
 export const scrollingText = style({
 	display: 'inline-block',
+	position: 'relative',
+});
+
+/** Out of the layout, so the line is as wide as one copy, scrolling or not */
+export const scrollingRepeat = style({
+	position: 'absolute',
+	left: '100%',
+	top: 0,
 });

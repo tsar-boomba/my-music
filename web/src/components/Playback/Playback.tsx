@@ -301,7 +301,8 @@ const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
 		const measure = () => {
 			// Not rounded, so a pass ends exactly where it started
 			const width = copy.current!.getBoundingClientRect().width;
-			setDistance(width > box.current!.clientWidth ? width + SCROLL_GAP : 0);
+			// clientWidth is rounded, so one that just fits isn't taken as too long
+			setDistance(width > box.current!.clientWidth + 1 ? width + SCROLL_GAP : 0);
 		};
 		measure();
 		const observer = new ResizeObserver(measure);
@@ -349,7 +350,11 @@ const Scrolling = ({ text, ...props }: TextProps & { text: string }) => {
 		<Text {...props} ref={box} className={classes.scrolling} data-scrolling={distance > 0 || undefined}>
 			<span ref={moving} className={classes.scrollingText}>
 				<span ref={copy}>{text}</span>
-				{distance > 0 && <span style={{ paddingLeft: SCROLL_GAP }}>{text}</span>}
+				{distance > 0 && (
+					<span className={classes.scrollingRepeat} style={{ paddingLeft: SCROLL_GAP }}>
+						{text}
+					</span>
+				)}
 			</span>
 		</Text>
 	);
