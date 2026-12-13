@@ -337,6 +337,8 @@ async fn record_plays(
                     })
                     .ok();
                 pending.pop_front();
+                // Else the last one stays in the file and goes again next start
+                keep(&pending);
             }
             Some((true, err)) => {
                 tracing::debug!("plays not sent, {} held: {err}", pending.len());
@@ -346,6 +348,7 @@ async fn record_plays(
             Some((false, err)) => {
                 tracing::debug!("play not recorded: {err}");
                 pending.pop_front();
+                keep(&pending);
             }
         }
     }

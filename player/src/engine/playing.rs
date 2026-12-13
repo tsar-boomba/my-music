@@ -451,13 +451,15 @@ async fn records_a_play_halfway_through() {
     player.playing(1).await;
     player.play_in_time(SONG / 2.0 + 0.5).await;
     for _ in 0..200 {
-        if player.server.asked_with(r#"/api/plays {"trackId":1}"#) {
+        // Sent, and not kept to send again next start
+        let kept = std::fs::read_to_string(player.dir.join("plays.json")).unwrap_or_default();
+        if player.server.asked_with(r#"/api/plays {"trackId":1}"#) && kept == "[]" {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!(
-        "no play recorded: {:?}",
+        "no play recorded, or still kept: {:?}",
         player.server.asked.lock().unwrap()
     );
 }
