@@ -403,14 +403,43 @@ export const ImportCd = () => {
 								)}
 							</UnstyledButton>
 						))}
+						<UnstyledButton
+							className={classes.row}
+							onClick={() => {
+								setRelease(null);
+								setForm(blank(disc));
+							}}
+						>
+							<Box flex={1} miw={0}>
+								<Text fw={600}>None of these</Text>
+								<Text size='sm' c='dimmed'>
+									Fill in what it is yourself
+								</Text>
+							</Box>
+						</UnstyledButton>
 					</Stack>
 				)
 			)}
 			{form && disc && !busy && (
 				<>
-					{!form.releaseId && (
+					{form.releaseId ? (
+						<Group gap='xs'>
+							<Text size='sm' c='dimmed'>
+								From MusicBrainz.
+							</Text>
+							<Anchor component='button' size='sm' onClick={() => setForm(null)}>
+								Wrong album?
+							</Anchor>
+						</Group>
+					) : (
 						<Text size='sm' c='dimmed'>
-							MusicBrainz doesn't know this disc, fill in what it is.{' '}
+							{disc.releases.length ? 'Filling it in yourself. ' : "MusicBrainz doesn't know this disc, fill in what it is. "}
+							{!!disc.releases.length && (
+								<Anchor component='button' size='sm' onClick={() => setForm(null)}>
+									Back to MusicBrainz's
+								</Anchor>
+							)}
+							{!!disc.releases.length && disc.submitUrl && ' · '}
 							{disc.submitUrl && (
 								<Anchor href={disc.submitUrl} target='_blank' size='sm'>
 									Add it to MusicBrainz
