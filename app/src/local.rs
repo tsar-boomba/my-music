@@ -321,12 +321,35 @@ pub fn server_changed(app: &AppHandle) {
 struct Current {
     /// Dir under `web/`
     id: String,
-    /// The app that took it. A new app starts from its own bundle, which is
-    /// at least as new
+    /// The app that took it, for copies too old to say when they were built
     app: String,
 }
 
-/// The copy to serve this run, read once
+/// When pages were built, stamped in their index.html. Older builds don't say
+fn built(index: &[u8]) -> Option<u64> {
+    let html = std::str::from_utf8(index).ok()?;
+    let rest = &html[html.find(r#"name="built""#)?..];
+    let rest = &rest[rest.find(r#"content=""#)? + r#"content=""#.len()..];
+    rest[..rest.find('"')?].parse().ok()
+}
+
+/// The pages built into the app
+fn bundled_index(app: &AppHandle) -> Option<Vec<u8>> {
+    Some(app.asset_resolver().get("/index.html".into())?.bytes)
+}
+
+/// Whether a copy's pages are newer than the ones built into the app
+fn newer_than_bundle(app: &AppHandle, index: &[u8], current: &Current) -> bool {
+    match (built(index), bundled_index(app).as_deref().and_then(built)) {
+        (Some(copy), Some(bundle)) => copy > bundle,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        // Neither says, a new app starts from its own
+        (None, None) => current.app == app.package_info().version.to_string(),
+    }
+}
+
+/// The copy to serve this run, read once. Whichever is newer, it or the app's own
 fn web_dir(app: &AppHandle) -> Option<PathBuf> {
     let state = app.state::<Local>();
     let mut web = state.web.lock().unwrap();
@@ -335,8 +358,8 @@ fn web_dir(app: &AppHandle) -> Option<PathBuf> {
         let current: Current =
             serde_json::from_slice(&std::fs::read(base.join("current.json")).ok()?).ok()?;
         let dir = base.join(&current.id);
-        (current.app == app.package_info().version.to_string() && dir.join("index.html").exists())
-            .then_some(dir)
+        let index = std::fs::read(dir.join("index.html")).ok()?;
+        newer_than_bundle(app, &index, &current).then_some(dir)
     })
     .clone()
 }
@@ -450,7 +473,15 @@ async fn copy_web(app: &AppHandle) -> Result<bool, String> {
         }
     };
     let index = get("/index.html").await?;
-    if served_index(app).as_deref() == Some(&index[..]) {
+    let served = served_index(app);
+    if served.as_deref() == Some(&index[..]) {
+        return Ok(false);
+    }
+    // Not newer than what's served, like the app's own after it's updated. A
+    // build too old to say when it was made is older than one that does
+    if let Some(ours) = served.as_deref().and_then(built)
+        && built(&index).is_none_or(|theirs| theirs <= ours)
+    {
         return Ok(false);
     }
     let mut hasher = std::hash::DefaultHasher::new();
