@@ -4,7 +4,7 @@ import { closeAllModals, openModal } from '@mantine/modals';
 import { useState } from 'react';
 import { addToPlaylist, createPlaylist, usePlaylists } from '../../utils/playlists';
 
-const AddToPlaylistModal = ({ trackIds }: { trackIds: number[] }) => {
+const AddToPlaylistModal = ({ trackIds, onDone }: { trackIds: number[]; onDone?: () => void }) => {
 	const { data: playlists, error } = usePlaylists();
 	const [name, setName] = useState('');
 	const [saving, setSaving] = useState(false);
@@ -16,6 +16,7 @@ const AddToPlaylistModal = ({ trackIds }: { trackIds: number[] }) => {
 		try {
 			await action();
 			closeAllModals();
+			onDone?.();
 		} catch (e) {
 			console.error(e);
 			setFailed(String(e));
@@ -74,5 +75,8 @@ const AddToPlaylistModal = ({ trackIds }: { trackIds: number[] }) => {
 };
 
 /** With no songs it only makes a playlist */
-export const openAddToPlaylist = (trackIds: number[]) =>
-	openModal({ title: trackIds.length ? 'Add to Playlist' : 'New Playlist', children: <AddToPlaylistModal trackIds={trackIds} /> });
+export const openAddToPlaylist = (trackIds: number[], onDone?: () => void) =>
+	openModal({
+		title: trackIds.length ? 'Add to Playlist' : 'New Playlist',
+		children: <AddToPlaylistModal trackIds={trackIds} onDone={onDone} />,
+	});

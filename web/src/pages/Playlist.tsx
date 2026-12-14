@@ -67,7 +67,10 @@ export const Playlist = () => {
 			ids.splice(shown[to].at, 0, moved);
 			setTrackIds(ids);
 		},
-		remove: (index) => setTrackIds(playlist.trackIds.filter((_, i) => i !== shown[index].at)),
+		remove: (indices) => {
+			const at = new Set(indices.map((i) => shown[i].at));
+			setTrackIds(playlist.trackIds.filter((_, i) => !at.has(i)));
+		},
 	};
 
 	const rename = async () => {

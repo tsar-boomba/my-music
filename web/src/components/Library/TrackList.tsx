@@ -1,9 +1,9 @@
-import { ActionIcon, Box, Center, Menu, Text } from '@mantine/core';
+import { ActionIcon, Box, Center, Checkbox, Menu, Text } from '@mantine/core';
 import { modals } from '@mantine/modals';
 import { notifications } from '@mantine/notifications';
 import { Fragment, ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
-import { TbCircleCheckFilled, TbDots, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
+import { TbCircleCheckFilled, TbDots, TbListCheck, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
 import { usePlayback, usePlayingTrackId } from '../Playback';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
@@ -17,6 +17,7 @@ import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
 import { refreshPlaylists } from '../../utils/playlists';
 import { buzz, slide, useSwipe } from '../../utils/gestures';
 import { useIsMobile } from '../Layout';
+import { SelectionBar } from './Selection';
 import * as classes from './Library.css';
 
 /** Rows rendered at first, and added each time the end comes near */
@@ -30,7 +31,7 @@ const formatDuration = (ms: number) => {
 /** For lists the songs can be moved around in, by index since songs can repeat */
 export type ListActions = {
 	reorder: (from: number, to: number) => void;
-	remove: (index: number) => void;
+	remove: (indices: number[]) => void;
 };
 
 /** Stable while dragging, a repeated song is told apart by which repeat it is */
@@ -63,6 +64,21 @@ export const TrackList = ({
 	const { ids: downloaded } = useDownloads();
 	const mobile = useIsMobile();
 	const [limit, setLimit] = useState(BATCH);
+	// Songs picked to do something to all at once, by id. Null when not picking
+	const [selected, setSelected] = useState<Set<number> | null>(null);
+	const toggle = (id: number) =>
+		setSelected((s) => {
+			const next = new Set(s);
+			if (!next.delete(id)) next.add(id);
+			return next;
+		});
+
+	useEffect(() => {
+		if (!selected) return;
+		const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setSelected(null);
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	}, [!selected]);
 	const end = useRef<HTMLDivElement>(null);
 
 	// Long lists render as they're scrolled to, not all at once
@@ -81,16 +97,18 @@ export const TrackList = ({
 		const artists = library ? artistNames(library, track) : '';
 		const isPlaying = track.id === playingId;
 		return (
-			<SwipeRow key={`${track.id}-${i}`} track={track} enabled={mobile} menu={!!user}>
+			<SwipeRow key={`${track.id}-${i}`} track={track} enabled={mobile && !selected} menu={!!user && !selected}>
 				<div
 					role='button'
 					className={classes.row}
 					data-dragging={dragging || undefined}
+					data-selected={selected?.has(track.id) || undefined}
 					// Downloading starts while it's pressed, so it plays sooner on the click
-					onPointerDown={(e) => e.button === 0 && prepare({ id: track.id, title: track.title })}
-					onClick={() => startSession({ songs: tracks, start: i })}
+					onPointerDown={(e) => !selected && e.button === 0 && prepare({ id: track.id, title: track.title })}
+					onClick={() => (selected ? toggle(track.id) : startSession({ songs: tracks, start: i }))}
 				>
 					{handle}
+					{selected && <Checkbox checked={selected.has(track.id)} readOnly tabIndex={-1} style={{ pointerEvents: 'none' }} />}
 					{numbered ? (
 						<Text
 							c={isPlaying ? undefined : 'dimmed'}
@@ -128,17 +146,24 @@ export const TrackList = ({
 							</Text>
 						)
 					)}
-					{user && <TrackMenu track={track} index={i} actions={actions} />}
+					{user && !selected && (
+						<TrackMenu track={track} index={i} actions={actions} onSelect={() => setSelected(new Set([track.id]))} />
+					)}
 				</div>
 			</SwipeRow>
 		);
 	};
+
+	const bar = selected && (
+		<SelectionBar tracks={tracks} selected={selected} setSelected={setSelected} actions={actions} />
+	);
 
 	if (!actions) {
 		// An album on more than one disc says where each starts
 		const discs = numbered && new Set(tracks.map((t) => t.discNo ?? 1)).size > 1;
 		return (
 			<div>
+				{bar}
 				{tracks.slice(0, limit).map((track, i) =>
 					discs && (i === 0 || (tracks[i - 1].discNo ?? 1) !== (track.discNo ?? 1)) ? (
 						<Fragment key={`${track.id}-${i}`}>
@@ -158,43 +183,46 @@ export const TrackList = ({
 
 	const ids = dragIds(tracks);
 	return (
-		<DragDropContext
-			onDragEnd={({ source, destination }) => {
-				if (destination && destination.index !== source.index) {
-					actions.reorder(source.index, destination.index);
-				}
-			}}
-		>
-			<Droppable droppableId='tracks'>
-				{(provided) => (
-					<div ref={provided.innerRef} {...provided.droppableProps}>
-						{tracks.map((track, i) => (
-							<Draggable key={ids[i]} draggableId={ids[i]} index={i}>
-								{(drag, state) => (
-									<div ref={drag.innerRef} {...drag.draggableProps}>
-										{row(
-											track,
-											i,
-											<Center
-												{...drag.dragHandleProps}
-												c='dimmed'
-												px={4}
-												style={{ alignSelf: 'stretch', touchAction: 'none' }}
-												onClick={(e) => e.stopPropagation()}
-											>
-												<TbGripVertical />
-											</Center>,
-											state.isDragging,
-										)}
-									</div>
-								)}
-							</Draggable>
-						))}
-						{provided.placeholder}
-					</div>
-				)}
-			</Droppable>
-		</DragDropContext>
+		<>
+			{bar}
+			<DragDropContext
+				onDragEnd={({ source, destination }) => {
+					if (destination && destination.index !== source.index) {
+						actions.reorder(source.index, destination.index);
+					}
+				}}
+			>
+				<Droppable droppableId='tracks'>
+					{(provided) => (
+						<div ref={provided.innerRef} {...provided.droppableProps}>
+							{tracks.map((track, i) => (
+								<Draggable key={ids[i]} draggableId={ids[i]} index={i}>
+									{(drag, state) => (
+										<div ref={drag.innerRef} {...drag.draggableProps}>
+											{row(
+												track,
+												i,
+												<Center
+													{...drag.dragHandleProps}
+													c='dimmed'
+													px={4}
+													style={{ alignSelf: 'stretch', touchAction: 'none' }}
+													onClick={(e) => e.stopPropagation()}
+												>
+													<TbGripVertical />
+												</Center>,
+												state.isDragging,
+											)}
+										</div>
+									)}
+								</Draggable>
+							))}
+							{provided.placeholder}
+						</div>
+					)}
+				</Droppable>
+			</DragDropContext>
+		</>
 	);
 };
 
@@ -267,6 +295,8 @@ type MenuProps = {
 	track: LibraryTrack;
 	index: number;
 	actions?: ListActions;
+	/** Starts picking songs, this one first */
+	onSelect: () => void;
 };
 
 /** Just a button until it's first tapped, a menu per row makes long lists slow */
@@ -288,7 +318,7 @@ const TrackMenu = (props: MenuProps) => {
 	);
 };
 
-const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
+const OpenTrackMenu = ({ track, index, actions, onSelect }: MenuProps) => {
 	const { library, mutate } = useLibrary();
 	const { user } = useAuth({ allowAnon: true });
 	const { addToQueue } = usePlayback();
@@ -343,7 +373,8 @@ const OpenTrackMenu = ({ track, index, actions }: MenuProps) => {
 							item(<TbDownload />, `Download · ${formatSize(downloadSize([track], status.originals))}`, () =>
 								setPinned(pin, true).catch(console.error),
 							))}
-				{actions && item(<TbX />, 'Remove from Playlist', () => actions.remove(index))}
+				{actions && item(<TbX />, 'Remove from Playlist', () => actions.remove([index]))}
+				{item(<TbListCheck />, 'Select', onSelect)}
 				{user.admin && item(<TbTrash />, 'Delete', confirmDelete, 'red')}
 			</Menu.Dropdown>
 		</Menu>

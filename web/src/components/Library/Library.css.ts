@@ -19,7 +19,22 @@ export const row = style({
 	selectors: {
 		'&:active': { backgroundColor: hover },
 		'&[data-dragging]': { backgroundColor: surface },
+		'&[data-selected]': { backgroundColor: 'var(--mantine-primary-color-light)' },
 	},
+});
+
+/** Stays at the top of the list while picking songs */
+export const selectionBar = style({
+	position: 'sticky',
+	top: 0,
+	zIndex: 2,
+	display: 'flex',
+	alignItems: 'center',
+	gap: 'var(--mantine-spacing-xs)',
+	padding: '4px 0',
+	marginBottom: 4,
+	backgroundColor: 'var(--mantine-color-body)',
+	borderBottom: `1px solid ${line}`,
 });
 
 /** A row that can be swiped aside, showing what letting go does */
