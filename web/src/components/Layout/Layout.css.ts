@@ -63,18 +63,16 @@ export const playerRow = style({
 	borderTop: `1px solid ${line}`,
 });
 
-// Phones: the page scrolls, with bars stuck above and below
+// Phones: only the middle scrolls, iOS loses track of bars stuck to a scrolling page
 export const mobile = style({
 	display: 'flex',
 	flexDirection: 'column',
-	minHeight: '100dvh',
+	height: '100dvh',
 	// The page slides aside when swiped back
 	overflowX: 'clip',
 });
 
 export const topBar = style({
-	position: 'sticky',
-	top: 0,
 	zIndex: 3,
 	display: 'flex',
 	alignItems: 'center',
@@ -98,13 +96,14 @@ export const topTitle = style({
 
 export const mobileMain = style({
 	flex: 1,
+	minHeight: 0,
+	overflowY: 'auto',
+	overscrollBehaviorY: 'contain',
 	paddingLeft: 'env(safe-area-inset-left)',
 	paddingRight: 'env(safe-area-inset-right)',
 });
 
 export const bottom = style({
-	position: 'sticky',
-	bottom: 0,
 	zIndex: 3,
 	backgroundColor: 'var(--mantine-color-body)',
 	borderTop: `1px solid ${line}`,

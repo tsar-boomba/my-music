@@ -1,5 +1,5 @@
 import { ActionIcon } from '@mantine/core';
-import { ReactNode, useEffect } from 'react';
+import { ReactNode, useCallback, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { TbChevronLeft, TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
@@ -30,8 +30,9 @@ export const MobileLayout = ({
 	const title = TITLES[pathname];
 	const items = navItems(user);
 
+	const main = useRef<HTMLElement>(null);
 	useEffect(() => {
-		window.scrollTo(0, 0);
+		main.current?.scrollTo(0, 0);
 	}, [pathname]);
 
 	// The app has no back button of its own
@@ -72,6 +73,15 @@ export const MobileLayout = ({
 		},
 	});
 
+	// Kept the same, so the swipe's listeners stay put between renders
+	const mainRef = useCallback(
+		(el: HTMLElement | null) => {
+			main.current = el;
+			edge(el);
+		},
+		[edge],
+	);
+
 	return (
 		<div className={classes.mobile}>
 			<header className={classes.topBar}>
@@ -89,7 +99,7 @@ export const MobileLayout = ({
 				<UploadsButton />
 				<ThemeButton />
 			</header>
-			<main ref={edge} className={classes.mobileMain}>{children}</main>
+			<main ref={mainRef} className={classes.mobileMain}>{children}</main>
 			<div className={classes.bottom}>
 				{playbackManager}
 				{!!items.length && (
