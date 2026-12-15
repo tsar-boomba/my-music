@@ -20,6 +20,8 @@ export const row = style({
 		'&:active': { backgroundColor: hover },
 		'&[data-dragging]': { backgroundColor: surface },
 		'&[data-selected]': { backgroundColor: 'var(--mantine-primary-color-light)' },
+		// Offline and not on the device
+		'&[data-unavailable]': { opacity: 0.4, cursor: 'default' },
 	},
 });
 

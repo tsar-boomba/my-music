@@ -1,7 +1,9 @@
-import { useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { IN_APP } from '../inApp';
 import type { DownloadStatus, Pin } from '../player/bindings';
 import { LibraryTrack } from '../types/LibraryTrack';
+import { useLibrary } from './maps';
+import { useOnline } from './online';
 
 export type { Pin } from '../player/bindings';
 
@@ -48,6 +50,32 @@ const subscribe = (listener: () => void) => {
 };
 
 export const useDownloads = () => useSyncExternalStore(subscribe, () => state);
+
+/** Offline only songs on the device play */
+export const usePlayable = () => {
+	const online = useOnline();
+	const { ids } = useDownloads();
+	return (trackId: number) => online || ids.has(trackId);
+};
+
+/** Offline, the albums, artists and songs worth showing: ones with something on the device. Null online */
+export const useOfflineShown = () => {
+	const online = useOnline();
+	const { ids } = useDownloads();
+	const { library } = useLibrary();
+	return useMemo(() => {
+		if (online || !library) return null;
+		const tracks = library.tracksArray.filter((t) => ids.has(t.id));
+		const albums = new Set(tracks.flatMap((t) => t.albumId ?? []));
+		const artists = new Set(
+			tracks.flatMap((t) => [
+				...t.artistIds,
+				...(t.albumId != null ? (library.albums.get(t.albumId)?.artistIds ?? []) : []),
+			]),
+		);
+		return { albums, artists, songs: ids };
+	}, [online, ids, library]);
+};
 
 export const samePin = (a: Pin, b: Pin) => a.type === b.type && ('id' in a ? a.id : null) === ('id' in b ? b.id : null);
 

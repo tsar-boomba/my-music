@@ -2,14 +2,12 @@ import { User } from '../types/User';
 import { apiUrl } from '../api';
 import useSWR from 'swr';
 import { useNavigate } from 'react-router';
-import { IN_APP, OFFLINE } from '../inApp';
-import { offlineFetch } from '../api/offline';
+import { IN_APP, NATIVE_API } from '../inApp';
 import { clearSaved } from './saved';
 
 // Last signed in user, so pages don't wait on the check to show
 const USER_KEY = 'auth-user';
 const savedUser = (): User | undefined => {
-	if (OFFLINE) return undefined;
 	try {
 		return JSON.parse(localStorage.getItem(USER_KEY) ?? 'null') ?? undefined;
 	} catch {
@@ -19,22 +17,28 @@ const savedUser = (): User | undefined => {
 const cachedUser = savedUser();
 
 // The app serves the page itself, so the first check is the first time the
-// server's asked. Not there, the app goes offline or back to setup
+// server's asked. Builds before it could stay without the server go to their
+// offline page or back to setup
 let checked = false;
-const firstCheck = (res: Response) => {
-	if (checked) return false;
+const firstCheck = () => {
+	if (checked) return;
 	checked = true;
-	if (!IN_APP || !res.headers.get('x-my-music-offline')) return false;
-	import('../player/bindings')
-		.then(({ commands }) => commands.serverUnreachable())
-		.catch(console.error);
-	return true;
+	NATIVE_API.then(async (api) => {
+		if (api >= 2) return;
+		const { commands } = await import('../player/bindings');
+		await commands.serverUnreachable();
+	}).catch(console.error);
 };
 
 export const authFetcher = (url: string): Promise<User | undefined> =>
-	OFFLINE ? offlineFetch<User>('/check-auth') : fetch(url, { credentials: 'include' }).then(
+	fetch(url, { credentials: 'include' }).then(
 		(res) => {
-			if (firstCheck(res)) return undefined;
+			// Can't reach the server, still whoever was signed in
+			if (IN_APP && res.headers.get('x-my-music-offline')) {
+				firstCheck();
+				return cachedUser;
+			}
+			checked = true;
 			if (res.status === 401) {
 				localStorage.removeItem(USER_KEY);
 				clearSaved();

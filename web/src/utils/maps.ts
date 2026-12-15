@@ -1,13 +1,11 @@
 import useSWR, { KeyedMutator } from 'swr';
 import { useMemo } from 'react';
-import { apiFetcher } from '../api';
 import { Library } from '../types/Library';
 import { LibraryTrack } from '../types/LibraryTrack';
 import { LibraryAlbum } from '../types/LibraryAlbum';
 import { Artist } from '../types/Artist';
 import { Tag } from '../types/Tag';
 import { Rendition } from '../types/Rendition';
-import { OFFLINE } from '../inApp';
 import { cachedLibrary, libraryFetcher } from './libraryCache';
 
 export type LibraryMaps = {
@@ -28,7 +26,7 @@ export const useLibrary = (): {
 	mutate: KeyedMutator<Library>;
 } => {
 	// The saved copy shows right away, then the fresh one replaces it
-	const { data, error, mutate } = useSWR<Library>('/library', OFFLINE ? apiFetcher : libraryFetcher, {
+	const { data, error, mutate } = useSWR<Library>('/library', libraryFetcher, {
 		fallbackData: cachedLibrary,
 	});
 

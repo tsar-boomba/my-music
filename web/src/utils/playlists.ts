@@ -1,10 +1,10 @@
-import { OFFLINE } from '../inApp';
 import useSWR, { mutate } from 'swr';
 import { apiSend } from '../api';
 import { saved, savedFetcher } from './saved';
 import { Playlist } from '../types/Playlist';
 import { PlaylistInput } from '../types/PlaylistInput';
 import { RecentPlay } from '../types/RecentPlay';
+import { isOnline } from './online';
 
 export const usePlaylists = () =>
 	useSWR<Playlist[]>('/playlists', savedFetcher, { fallbackData: saved('/playlists') });
@@ -62,7 +62,7 @@ export const deletePlaylist = async (id: number) => {
 
 export const recordPlay = async (trackId: number) => {
 	// The native player's listens are kept for later, these are only for the recent list
-	if (OFFLINE) return;
+	if (!isOnline()) return;
 	await apiSend('/plays', 'POST', { trackId });
 	await mutate('/plays/recent');
 };

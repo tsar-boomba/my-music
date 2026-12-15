@@ -7,6 +7,7 @@ import { searchTracks } from '../utils/search';
 import { SearchBar } from '../components/SearchBar';
 import { useAuth } from '../utils/useAuth';
 import { usePlaylists, useRecentPlays } from '../utils/playlists';
+import { useOfflineShown } from '../utils/downloads';
 import { usePlayback } from '../components/Playback';
 import { AlbumCover } from '../components/Playback/AlbumCover';
 import { TrackList } from '../components/Library/TrackList';
@@ -66,7 +67,9 @@ export const Home = () => {
 };
 
 const Playlists = () => {
-	const { data: playlists } = usePlaylists();
+	const { data: all } = usePlaylists();
+	const offline = useOfflineShown();
+	const playlists = offline ? all?.filter((p) => p.trackIds.some((id) => offline.songs.has(id))) : all;
 
 	return (
 		<Stack gap='sm'>
@@ -97,7 +100,7 @@ const Playlists = () => {
 				</div>
 			) : (
 				<Text c='dimmed' size='sm'>
-					No playlists yet, add songs to one from their menu
+					{offline ? 'No playlists downloaded' : 'No playlists yet, add songs to one from their menu'}
 				</Text>
 			)}
 		</Stack>
@@ -107,7 +110,10 @@ const Playlists = () => {
 const RecentlyPlayed = ({ library }: { library: LibraryMaps }) => {
 	const { data: plays } = useRecentPlays();
 	const { startSession } = usePlayback();
-	const tracks = plays?.flatMap((play) => library.tracks.get(play.trackId) ?? []) ?? [];
+	const offline = useOfflineShown();
+	const tracks =
+		plays?.flatMap((play) => library.tracks.get(play.trackId) ?? []).filter((t) => !offline || offline.songs.has(t.id)) ??
+		[];
 	if (!tracks.length) return null;
 
 	return (

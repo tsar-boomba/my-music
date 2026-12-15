@@ -10,7 +10,7 @@ import { LibraryTrack } from '../../types/LibraryTrack';
 import { apiSend } from '../../api';
 import { artistNames, useLibrary } from '../../utils/maps';
 import { useAuth } from '../../utils/useAuth';
-import { downloadSize, formatSize, isPinned, setPinned, useDownloads } from '../../utils/downloads';
+import { downloadSize, formatSize, isPinned, setPinned, useDownloads, usePlayable } from '../../utils/downloads';
 import { confirmRemoveDownload } from '../DownloadButton';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
@@ -62,6 +62,7 @@ export const TrackList = ({
 	const { user } = useAuth({ allowAnon: true });
 	const playingId = usePlayingTrackId();
 	const { ids: downloaded } = useDownloads();
+	const playable = usePlayable();
 	const mobile = useIsMobile();
 	const [limit, setLimit] = useState(BATCH);
 	// Songs picked to do something to all at once, by id. Null when not picking
@@ -96,6 +97,7 @@ export const TrackList = ({
 		const album = track.albumId != null ? library?.albums.get(track.albumId) : undefined;
 		const artists = library ? artistNames(library, track) : '';
 		const isPlaying = track.id === playingId;
+		const unavailable = !playable(track.id);
 		return (
 			<SwipeRow key={`${track.id}-${i}`} track={track} enabled={mobile && !selected} menu={!!user && !selected}>
 				<div
@@ -103,9 +105,14 @@ export const TrackList = ({
 					className={classes.row}
 					data-dragging={dragging || undefined}
 					data-selected={selected?.has(track.id) || undefined}
+					data-unavailable={(!selected && unavailable) || undefined}
 					// Downloading starts while it's pressed, so it plays sooner on the click
-					onPointerDown={(e) => !selected && e.button === 0 && prepare({ id: track.id, title: track.title })}
-					onClick={() => (selected ? toggle(track.id) : startSession({ songs: tracks, start: i }))}
+					onPointerDown={(e) =>
+						!selected && !unavailable && e.button === 0 && prepare({ id: track.id, title: track.title })
+					}
+					onClick={() =>
+						selected ? toggle(track.id) : !unavailable && startSession({ songs: tracks, start: i })
+					}
 				>
 					{handle}
 					{selected && <Checkbox checked={selected.has(track.id)} readOnly tabIndex={-1} style={{ pointerEvents: 'none' }} />}

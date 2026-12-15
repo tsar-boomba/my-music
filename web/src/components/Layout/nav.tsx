@@ -9,7 +9,6 @@ import { TbChartBar, TbDisc, TbDownload, TbHome2, TbMicrophone2, TbMoon, TbSetti
 import { commitPercent, sessionProgress, useUploads } from '../AddSongModal/uploadMusic';
 import { useAuth } from '../../utils/useAuth';
 import { User } from '../../types/User';
-import { OFFLINE } from '../../inApp';
 
 export const MOBILE_WIDTH = 600;
 
@@ -45,14 +44,11 @@ const NAV: NavItem[] = [
 	{ label: 'Settings', path: '/settings', icon: <SettingsIcon /> },
 ];
 
-/** Settings are only for admins */
-export const navItems = (user: User | undefined): NavItem[] =>
-	// Offline is browsing what's downloaded
-	OFFLINE
-		? NAV.filter((item) => ['/', '/albums', '/artists'].includes(item.path))
-		: !user || user.admin
-			? NAV
-			: NAV.filter((item) => item.path !== '/settings');
+/** Settings are only for admins, stats need the server */
+export const navItems = (user: User | undefined, online: boolean): NavItem[] =>
+	NAV.filter(
+		(item) => (item.path !== '/settings' || !user || user.admin) && (item.path !== '/stats' || online),
+	);
 
 /** Albums/1 is under albums, tags and playlists are under home */
 export const isActive = (item: NavItem, pathname: string) =>

@@ -364,6 +364,8 @@ pub(crate) struct Engine {
     /// Counts queue changes, so the session is saved after one
     queue_changes: u64,
     saver: Option<Saver>,
+    /// Whether the server can be reached. Without it, only songs on the device play
+    reach: watch::Receiver<bool>,
 }
 
 struct Shown {
@@ -390,6 +392,7 @@ enum Wake {
     Artwork(String, Bytes),
     Opened,
     Retry,
+    Reach,
     Tick,
     Closed,
 }
@@ -417,7 +420,9 @@ impl Engine {
             events.clone(),
         );
         let dir = downloads.as_ref().map(|d| d.dir().to_path_buf());
+        let reach = net.reach().subscribe();
         let mut engine = Self {
+            reach,
             listens,
             net,
             base,
@@ -595,6 +600,7 @@ impl Engine {
                 Some((url, bytes)) = self.artwork_rx.recv() => Wake::Artwork(url, bytes),
                 _ = self.opened.notified(), if self.opening.is_some() => Wake::Opened,
                 _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() => Wake::Retry,
+                Ok(()) = self.reach.changed() => Wake::Reach,
                 _ = tick.tick(), if ticking => Wake::Tick,
                 _ = tokio::time::sleep(loading_tick), if loading => Wake::Tick,
             };
@@ -616,6 +622,7 @@ impl Engine {
                     }
                 }
                 Wake::Retry => self.try_again(),
+                Wake::Reach => self.on_reach(),
                 Wake::Tick => {}
                 Wake::Closed => break,
             }
@@ -649,7 +656,7 @@ impl Engine {
                 if self.queue.current().is_none() {
                     self.stop();
                 } else {
-                    self.start(position, autoplay);
+                    self.start_available(position, autoplay);
                 }
             }
             PlayerCommand::Play => self.set_playing(true),
@@ -672,6 +679,14 @@ impl Engine {
                 {
                     *at = 0.0;
                 } else if self.queue.prev() {
+                    // Offline, back past songs that aren't on the device
+                    for _ in 0..self.queue.songs() {
+                        if self.queue.current().is_none_or(|i| self.available(i))
+                            || !self.queue.prev()
+                        {
+                            break;
+                        }
+                    }
                     self.queue_changed();
                     self.start(0.0, true);
                 }
@@ -887,6 +902,14 @@ impl Engine {
         if !self.queue.next(self.state.shuffle) {
             return false;
         }
+        // Offline, on past songs that aren't on the device
+        for _ in 0..self.queue.songs() {
+            if self.queue.current().is_none_or(|i| self.available(i))
+                || !self.queue.next(self.state.shuffle)
+            {
+                break;
+            }
+        }
         self.queue_changed();
         self.start(0.0, play);
         true
@@ -902,7 +925,7 @@ impl Engine {
             // Nothing playing yet, start the queue
             if playing {
                 if self.queue.current().is_some() {
-                    self.start(at, true);
+                    self.start_available(at, true);
                 } else {
                     self.next();
                 }
@@ -962,11 +985,60 @@ impl Engine {
         self.start_as(position, play, None);
     }
 
+    /// Like `start`, but offline a song that isn't on the device is passed for the next that is
+    fn start_available(&mut self, position: f64, play: bool) {
+        if self.queue.current().is_some_and(|i| !self.available(i)) && self.advance(play) {
+            return;
+        }
+        self.start(position, play);
+    }
+
+    /// Whether it can play now: anything online, offline only what's on the device
+    fn available(&self, item: &QueueItem) -> bool {
+        if *self.reach.borrow() {
+            return true;
+        }
+        let Some(kind) = self.choose(item, None) else {
+            return false;
+        };
+        self.local_file(item.track_id, kind).is_some()
+            || item
+                .sources
+                .get(kind)
+                .and_then(|url| self.base.join(url).ok())
+                .is_some_and(|url| self.cache.as_ref().is_some_and(|c| c.has(&url)))
+    }
+
+    /// Offline, a song that was streaming gives way to one on the device. Back
+    /// online, one waiting to try again goes now
+    fn on_reach(&mut self) {
+        let online = *self.reach.borrow_and_update();
+        tracing::info!(
+            "server {}",
+            if online { "reachable" } else { "unreachable" }
+        );
+        if online {
+            if let Some(retry) = &mut self.retry {
+                retry.at = Some(Instant::now());
+            }
+            return;
+        }
+        let stuck = self
+            .now
+            .started()
+            .is_some_and(|c| !c.local && (c.failed || self.retry.is_some()));
+        if stuck && self.playing {
+            self.retry = None;
+            self.next();
+        }
+    }
+
     /// Like `start`, in the source `keep` if the song has it
     fn start_as(&mut self, position: f64, play: bool, keep: Option<SourceKind>) {
         let Some(item) = self.queue.current() else {
             return;
         };
+        let offline = !self.available(item);
         let kind = self.choose(item, keep);
         let title = item.title.clone();
         let url = kind
@@ -981,6 +1053,15 @@ impl Engine {
         };
         self.retry = None;
         self.trim_songs(url.as_ref());
+        if offline {
+            if let Some(output) = &self.output {
+                output.flush();
+                output.set_paused(true);
+            }
+            self.state.source = None;
+            self.playing = false;
+            return self.error(format!("{title} isn't downloaded"));
+        }
         let Some(kind) = kind else {
             // Like a deleted song. It shows, stopped, then the next plays
             if let Some(output) = &self.output {
@@ -1155,6 +1236,10 @@ impl Engine {
         } else {
             self.queue.peek_next(self.state.shuffle)
         }?;
+        // Offline, the song ends and the next on the device starts then
+        if !repeat && !self.available(item) {
+            return None;
+        }
         let kind = if repeat {
             current.kind
         } else {
@@ -1357,6 +1442,14 @@ impl Engine {
                     .failure
                     .or_else(|| current.store.as_ref().and_then(|s| s.failure()));
                 let paused = !self.playing;
+                if failure == Some(Failure::Transient) && !local {
+                    self.net.reach().check();
+                    // Offline, on to what's on the device
+                    if !*self.reach.borrow() && !paused {
+                        self.next();
+                        return;
+                    }
+                }
                 match failure {
                     // Played again from here, nothing to say
                     Some(Failure::Transient) if !local && paused => {
@@ -1546,6 +1639,9 @@ impl Engine {
         let Some(current) = self.now.started() else {
             return;
         };
+        if !*self.reach.borrow() {
+            return;
+        }
         let key = (
             self.state.play_id,
             self.queue_changes,

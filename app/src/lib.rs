@@ -33,7 +33,8 @@ const WINDOW: &str = "main";
 /// Bumped when commands or events change, so the server's page, which
 /// updates without the app, knows what this build understands.
 /// 1: the player keeps its own session, the page leaves it be
-const NATIVE_API: u32 = 1;
+/// 2: says whether the server can be reached, and serves what's kept while it can't
+const NATIVE_API: u32 = 2;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -59,6 +60,10 @@ pub struct PlayerNotice(PlayerEvent);
 /// What's downloaded and how syncing is going, whenever it changes
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
 pub struct DownloadsUpdate(DownloadStatus);
+
+/// Whether the server can be reached, whenever that changes
+#[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
+pub struct ServerReachable(pub bool);
 
 /// A newer copy of the server's pages is ready, `use_new_web` and a reload show it
 #[derive(Clone, Serialize, Deserialize, specta::Type, Event)]
@@ -89,7 +94,8 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     change_server,
                     server_unreachable,
                     page_timing,
-                    use_new_web
+                    use_new_web,
+                    server_reachable
                     $($command)*
                 ])
                 .events(tauri_specta::collect_events![
@@ -97,7 +103,8 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     QueueUpdate,
                     PlayerNotice,
                     DownloadsUpdate,
-                    WebUpdated
+                    WebUpdated,
+                    ServerReachable
                     $($event)*
                 ])
         };
@@ -219,6 +226,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-downloads-originals")
         .permission("allow-downloaded-tracks")
         .permission("allow-offline-data")
+        .permission("allow-server-reachable")
         .permission("allow-go-online")
         .permission("allow-go-offline")
         .permission("allow-change-server")
@@ -607,11 +615,23 @@ fn page_visible(app: AppHandle, state: tauri::State<'_, PageVisible>, visible: b
     }
 }
 
-/// Each time it shows, the server may have newer pages
+/// Each time it shows, the server may have newer pages, and may be back
 fn check_web(app: &AppHandle, wait: Duration) {
+    if let Some(remote) = local::remote(app)
+        && !remote.reach.online()
+    {
+        remote.reach.check();
+    }
     if !tauri::is_dev() && server(app).is_some() {
         tauri::async_runtime::spawn(local::update_web(app.clone(), wait));
     }
+}
+
+/// Whether the server can be reached now, `ServerReachable` says when it changes
+#[tauri::command]
+#[specta::specta]
+fn server_reachable(app: AppHandle) -> bool {
+    local::remote(&app).is_none_or(|r| r.reach.online())
 }
 
 /// The page reloads after, into the newest copy of the server's pages
@@ -673,7 +693,7 @@ async fn player_snapshot(
 }
 
 /// One per server, each has its own ids
-fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     if tauri::is_dev() {
         return Ok(data.join("downloads-dev"));
@@ -790,17 +810,29 @@ fn go_offline(app: AppHandle) -> Result<(), String> {
 
 /// Saved covers for the offline page, at offline://localhost/cover/{asset id}
 fn serve_offline(app: &AppHandle, path: &str) -> tauri::http::Response<Vec<u8>> {
-    let file = path
-        .strip_prefix("/cover/")
+    path.strip_prefix("/cover/")
         .and_then(|id| id.parse::<i64>().ok())
-        .and_then(|id| Some(downloads_dir(app).ok()?.join("covers").join(id.to_string())))
-        .and_then(|path| std::fs::read(path).ok());
-    let Some(bytes) = file else {
-        return tauri::http::Response::builder()
-            .status(404)
-            .body(Vec::new())
-            .expect("a plain response");
-    };
+        .and_then(|id| saved_cover(app, id))
+        .unwrap_or_else(|| {
+            tauri::http::Response::builder()
+                .status(404)
+                .body(Vec::new())
+                .expect("a plain response")
+        })
+}
+
+/// A cover kept with the downloads
+pub(crate) fn saved_cover(
+    app: &AppHandle,
+    asset_id: i64,
+) -> Option<tauri::http::Response<Vec<u8>>> {
+    let bytes = std::fs::read(
+        downloads_dir(app)
+            .ok()?
+            .join("covers")
+            .join(asset_id.to_string()),
+    )
+    .ok()?;
     let mime = match bytes.get(..4) {
         Some([0x89, b'P', b'N', b'G']) => "image/png",
         Some([b'R', b'I', b'F', b'F']) => "image/webp",
@@ -810,7 +842,7 @@ fn serve_offline(app: &AppHandle, path: &str) -> tauri::http::Response<Vec<u8>> 
         .header("content-type", mime)
         .header("cache-control", "max-age=31536000, immutable")
         .body(bytes)
-        .expect("a plain response")
+        .ok()
 }
 
 fn spawn_native(app: &AppHandle) -> Result<Native, String> {
@@ -830,7 +862,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         .ok()
         .map(|dir| SongCache::new(dir.join("songs")));
     let player = Player::spawn(
-        Net::new(make_client),
+        Net::new(make_client).sharing(remote.reach.clone()),
         server,
         Some(downloads.clone()),
         cache,

@@ -4,11 +4,12 @@
 
 use std::{
     fmt,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
 use reqwest::{Client, StatusCode};
+use tokio::sync::{Notify, watch};
 
 /// Wall time, which keeps counting while the phone sleeps
 const QUIET: Duration = Duration::from_secs(60);
@@ -19,6 +20,7 @@ pub struct Net {
     make: Box<dyn Fn() -> Client + Send + Sync>,
     /// The client and when it was last asked for
     state: Mutex<(Client, SystemTime)>,
+    reach: Arc<Reach>,
 }
 
 impl Net {
@@ -28,7 +30,18 @@ impl Net {
         Self {
             make: Box::new(make),
             state: Mutex::new((client, SystemTime::now())),
+            reach: Arc::default(),
         }
+    }
+
+    /// Whether the server answers, as known by everything else talking to it
+    pub fn sharing(mut self, reach: Arc<Reach>) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    pub fn reach(&self) -> &Arc<Reach> {
+        &self.reach
     }
 
     /// For a request, new after a quiet while
@@ -69,6 +82,52 @@ impl Net {
         *state = ((self.make)(), SystemTime::now());
         state.0.clone()
     }
+}
+
+/// Whether the server can be reached. Connections failing say it can't, a
+/// check says when it can again
+pub struct Reach {
+    online: watch::Sender<bool>,
+    check: Notify,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self {
+            online: watch::channel(true).0,
+            check: Notify::new(),
+        }
+    }
+}
+
+impl Reach {
+    pub fn online(&self) -> bool {
+        *self.online.borrow()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.online.subscribe()
+    }
+
+    pub fn set(&self, online: bool) {
+        self.online
+            .send_if_modified(|was| std::mem::replace(was, online) != online);
+    }
+
+    /// Something failed that may mean it's gone, whoever checks should look now
+    pub fn check(&self) {
+        self.check.notify_one();
+    }
+
+    /// Until someone asks for a check
+    pub async fn checks(&self) {
+        self.check.notified().await;
+    }
+}
+
+/// What a proxy in front of the server says when the server's down
+pub fn is_gateway_error(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502 | 504 | 520..=530)
 }
 
 /// Why a request failed, which says whether trying again can help

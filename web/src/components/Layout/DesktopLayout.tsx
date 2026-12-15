@@ -3,6 +3,7 @@ import { ReactNode, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router';
 import { TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
+import { useOnline } from '../../utils/online';
 import { ThemeButton, UploadsButton, isActive, navItems, openAddSongs } from './nav';
 import * as classes from './Layout.css';
 
@@ -14,6 +15,7 @@ export const DesktopLayout = ({
 	playbackManager: ReactNode;
 }) => {
 	const { user } = useAuth({ allowAnon: true });
+	const online = useOnline();
 	const { pathname } = useLocation();
 	const main = useRef<HTMLElement>(null);
 
@@ -27,7 +29,7 @@ export const DesktopLayout = ({
 				<Link to='/' className={classes.brand}>
 					My Music
 				</Link>
-				{navItems(user).map((item) => (
+				{navItems(user, online).map((item) => (
 					<Link
 						key={item.path}
 						to={item.path}

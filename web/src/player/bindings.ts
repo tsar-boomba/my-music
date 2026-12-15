@@ -44,6 +44,8 @@ export const commands = {
 	pageTiming: (what: string, ms: number, options?: InvokeOptions) => __TAURI_INVOKE<void>("page_timing", { what, ms }, options),
 	/**  The page reloads after, into the newest copy of the server's pages */
 	useNewWeb: (options?: InvokeOptions) => __TAURI_INVOKE<void>("use_new_web", undefined, options),
+	/**  Whether the server can be reached now, `ServerReachable` says when it changes */
+	serverReachable: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("server_reachable", undefined, options),
 	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
 	/**  Reads the disc's track list and finds the releases it could be */
 	cdDisc: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<CdDisc>("cd_disc", { drive }, options),
@@ -69,6 +71,7 @@ export const events = {
 	playerNotice: makeEvent<PlayerNotice, PlayerNotice>("player-notice"),
 	playerUpdate: makeEvent<PlayerUpdate, PlayerUpdate>("player-update"),
 	queueUpdate: makeEvent<QueueUpdate, QueueUpdate>("queue-update"),
+	serverReachable: makeEvent<ServerReachable, ServerReachable>("server-reachable"),
 	webUpdated: makeEvent<WebUpdated, WebUpdated>("web-updated"),
 };
 
@@ -357,6 +360,9 @@ export type QueuedItem = {
 	id: number,
 	item: QueueItem,
 };
+
+/**  Whether the server can be reached, whenever that changes */
+export type ServerReachable = boolean;
 
 /**  What the setup page shows */
 export type ServerSetup = {

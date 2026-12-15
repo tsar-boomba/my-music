@@ -4,7 +4,7 @@ import App from './App.tsx';
 import { BrowserRouter, Route, Routes } from 'react-router';
 import { Home } from './pages/Home.tsx';
 import { preload } from 'swr';
-import { apiFetcher, apiUrl } from './api/index.ts';
+import { apiUrl } from './api/index.ts';
 import { Albums } from './pages/Albums.tsx';
 import { Album } from './pages/Album.tsx';
 import { Artist } from './pages/Artist.tsx';
@@ -12,7 +12,6 @@ import { Artists } from './pages/Artists.tsx';
 import { TagPage } from './pages/TagPage.tsx';
 import { Playlist } from './pages/Playlist.tsx';
 import { authFetcher } from './utils/useAuth.ts';
-import { OFFLINE } from './inApp.ts';
 import { libraryFetcher, loadCachedLibrary } from './utils/libraryCache.ts';
 import { startupMark } from './utils/startup.ts';
 
@@ -21,7 +20,7 @@ startupMark('script');
 // Same keys and fetchers as useAuth and useLibrary, so these requests are reused.
 // Their hooks handle failures
 preload(apiUrl('/check-auth'), authFetcher).catch(() => {});
-preload('/library', OFFLINE ? apiFetcher : libraryFetcher).catch(() => {});
+preload('/library', libraryFetcher).catch(() => {});
 
 // Pages most visits don't open load when first opened
 const page = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => {

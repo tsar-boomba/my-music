@@ -1,5 +1,4 @@
 import { apiUrl } from '../api';
-import { OFFLINE } from '../inApp';
 import { Library } from '../types/Library';
 import { mutate } from 'swr';
 import { startupMark } from './startup';
@@ -39,7 +38,7 @@ let savedEtag: string | null = null;
 
 /** Reads the saved library. Past `timeoutMs` the page goes on, and gets it once it's read if the server hasn't answered */
 export const loadCachedLibrary = (timeoutMs = 1000): Promise<void> => {
-	if (OFFLINE || !('indexedDB' in window)) return Promise.resolve();
+	if (!('indexedDB' in window)) return Promise.resolve();
 	let late = false;
 	const read = run<Saved | undefined>('readonly', (s) => s.get(KEY)).then(
 		(saved) => {
@@ -62,7 +61,7 @@ export const loadCachedLibrary = (timeoutMs = 1000): Promise<void> => {
 export const clearCachedLibrary = () => {
 	cachedLibrary = undefined;
 	savedEtag = null;
-	if (OFFLINE || !('indexedDB' in window)) return;
+	if (!('indexedDB' in window)) return;
 	run('readwrite', (s) => s.delete(KEY)).catch(console.warn);
 };
 

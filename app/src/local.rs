@@ -8,13 +8,13 @@ use std::{
     hash::{Hash, Hasher},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use my_music_player::net::Net;
+use my_music_player::net::{Net, Reach, is_gateway_error};
 use reqwest::{
     Client, Method,
     cookie::CookieStore,
@@ -198,6 +198,8 @@ pub struct Remote {
     pub server: Url,
     pub session: Arc<Session>,
     pub net: Arc<Net>,
+    /// Whether the server answers, shared with the player
+    pub reach: Arc<Reach>,
     cache: Cache,
 }
 
@@ -257,7 +259,8 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
             .ok()
             .map(|d| d.join("sessions").join(format!("{key}.json"))),
     ));
-    let net = Arc::new(Net::new(Remote::client_maker(&server, &session)));
+    let reach = Arc::new(Reach::default());
+    let net = Arc::new(Net::new(Remote::client_maker(&server, &session)).sharing(reach.clone()));
     let cache = Cache {
         dir: app
             .path()
@@ -269,10 +272,56 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
         server,
         session,
         net,
+        reach,
         cache,
     });
     *remote = Some(made.clone());
+    tauri::async_runtime::spawn(watch_reach(app.clone(), Arc::downgrade(&made)));
     Some(made)
+}
+
+/// Offline, the server's checked this often to see if it's back
+const CHECK_EVERY: Duration = Duration::from_secs(20);
+
+/// Checks the server when something failed, and while it's away. Tells the
+/// page when that changes
+async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
+    let Some(reach) = remote.upgrade().map(|r| r.reach.clone()) else {
+        return;
+    };
+    let mut online = reach.subscribe();
+    loop {
+        let offline = !*online.borrow_and_update();
+        tokio::select! {
+            _ = reach.checks() => {}
+            _ = tokio::time::sleep(CHECK_EVERY), if offline => {}
+            changed = online.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let now = *online.borrow();
+                tracing::info!("server {}", if now { "back" } else { "unreachable" });
+                crate::ServerReachable(now).emit(&app).ok();
+                continue;
+            }
+        }
+        let Some(remote) = remote.upgrade() else {
+            return;
+        };
+        reach.set(answers(&remote).await);
+    }
+}
+
+/// Whether the server answers at all, quickly. Even a 401 is an answer
+async fn answers(remote: &Remote) -> bool {
+    let Ok(url) = remote.server.join("/api/check-auth") else {
+        return false;
+    };
+    let request = remote.net.fresh().get(url).send();
+    match tokio::time::timeout(Duration::from_secs(5), request).await {
+        Ok(Ok(res)) => !is_gateway_error(res.status()),
+        _ => false,
+    }
 }
 
 /// Serves a page's request
@@ -610,6 +659,10 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
     {
         return meta.response(body.clone());
     }
+    // Away, what's kept answers straight away until a check finds it back
+    if !remote.reach.online() {
+        return kept(app, &path, get, cached, "offline");
+    }
 
     let generation = remote.session.generation();
     let started = std::time::Instant::now();
@@ -651,8 +704,17 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
                 }
                 client = remote.net.fresh();
             }
-            Ok(Err(err)) => return offline(&path, &describe(&err)),
-            Err(_) => return offline(&path, "the server didn't answer in time"),
+            Ok(Err(err)) => return unreachable(app, &remote, &path, get, cached, &describe(&err)),
+            Err(_) => {
+                return unreachable(
+                    app,
+                    &remote,
+                    &path,
+                    get,
+                    cached,
+                    "the server didn't answer in time",
+                );
+            }
         }
     };
     if remote.session.generation() != generation {
@@ -660,6 +722,16 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
     }
     let status = res.status();
     tracing::debug!("{method} {path}: {status} in {:?}", started.elapsed());
+    if is_gateway_error(status) {
+        return unreachable(
+            app,
+            &remote,
+            &path,
+            get,
+            cached,
+            &format!("the server's proxy said {status}"),
+        );
+    }
     if status == reqwest::StatusCode::NOT_MODIFIED
         && let Some((meta, body)) = cached
     {
@@ -674,7 +746,7 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
         .collect();
     let body = match res.bytes().await {
         Ok(body) => body.to_vec(),
-        Err(err) => return offline(&path, &describe(&err)),
+        Err(err) => return unreachable(app, &remote, &path, get, cached, &describe(&err)),
     };
     let meta = Meta {
         status: status.as_u16(),
@@ -691,6 +763,56 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
         remote.cache.put(&path, &meta, &body).await;
     }
     meta.response(body)
+}
+
+/// A request failed in a way that may mean the server's away: it's checked,
+/// and what's kept answers meanwhile
+fn unreachable(
+    app: &AppHandle,
+    remote: &Remote,
+    path: &str,
+    get: bool,
+    cached: Option<(Meta, Vec<u8>)>,
+    why: &str,
+) -> Response<Vec<u8>> {
+    remote.reach.check();
+    kept(app, path, get, cached, why)
+}
+
+/// The last answer kept, else what downloads saved, else that it's offline
+fn kept(
+    app: &AppHandle,
+    path: &str,
+    get: bool,
+    cached: Option<(Meta, Vec<u8>)>,
+    why: &str,
+) -> Response<Vec<u8>> {
+    if let Some((meta, body)) = cached {
+        return meta.response(body);
+    }
+    // Changes need the server
+    get.then(|| saved(app, path))
+        .flatten()
+        .unwrap_or_else(|| offline(path, why))
+}
+
+/// Saved with the downloads, the library, playlists, login and covers
+fn saved(app: &AppHandle, path: &str) -> Option<Response<Vec<u8>>> {
+    let route = path.split('?').next()?;
+    if let Some(id) = route.strip_prefix("/api/assets/") {
+        return crate::saved_cover(app, id.parse().ok()?);
+    }
+    let file = match route {
+        "/api/library" => "library.json",
+        "/api/playlists" => "playlists.json",
+        "/api/check-auth" => "user.json",
+        _ => return None,
+    };
+    let body = std::fs::read(crate::downloads_dir(app).ok()?.join(file)).ok()?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .ok()
 }
 
 /// Couldn't reach the server. The page decides what to do

@@ -1,8 +1,8 @@
 import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
 import { useEffect, useState } from 'react';
-import { OFFLINE } from '../../inApp';
 import { TbX } from 'react-icons/tb';
 import { useLibrary } from '../../utils/maps';
+import { useOnline } from '../../utils/online';
 import { usePlaylists } from '../../utils/playlists';
 import { confirmRemoveDownload } from '../DownloadButton';
 import { Pin, downloadSize, formatSize, isPinned, setOriginals, setPinned, syncDownloads, useDownloads } from '../../utils/downloads';
@@ -12,7 +12,8 @@ export const Downloads = () => {
 	const { status, ids } = useDownloads();
 	const { library } = useLibrary();
 	const { data: playlists } = usePlaylists();
-	const [offlineError, setOfflineError] = useState('');
+	const online = useOnline();
+	const [error, setError] = useState('');
 	// The app serves the page, so it's the app that knows the server
 	const [server, setServer] = useState(location.host);
 	useEffect(() => {
@@ -24,22 +25,12 @@ export const Downloads = () => {
 	if (!status) return null;
 
 	const changeServer = async () => {
-		setOfflineError('');
+		setError('');
 		try {
 			const { commands } = await import('../../player/bindings');
 			await commands.changeServer();
 		} catch {
-			setOfflineError('Update the app to change servers');
-		}
-	};
-
-	const goOffline = async () => {
-		setOfflineError('');
-		try {
-			const { commands } = await import('../../player/bindings');
-			await commands.goOffline();
-		} catch (e) {
-			setOfflineError(String(e));
+			setError('Update the app to change servers');
 		}
 	};
 
@@ -69,7 +60,7 @@ export const Downloads = () => {
 	return (
 		<Stack align='center' p='md' maw={500} mx='auto'>
 			<Group gap='xs'>
-				<Text c='dimmed'>{OFFLINE ? 'Offline' : `Connected to ${server}`}</Text>
+				<Text c='dimmed'>{online ? `Connected to ${server}` : `Can't reach ${server}`}</Text>
 				<Button size='xs' variant='light' color='gray' onClick={changeServer}>
 					Change Server
 				</Button>
@@ -136,14 +127,9 @@ export const Downloads = () => {
 					Download albums and playlists from their pages to play them without a connection
 				</Text>
 			)}
-			{!!status.done && (
-				<Button variant='light' size='xs' onClick={goOffline}>
-					Go offline
-				</Button>
-			)}
-			{offlineError && (
+			{error && (
 				<Text size='sm' c='red'>
-					{offlineError}
+					{error}
 				</Text>
 			)}
 			<Button variant='light' color='gray' size='xs' loading={status.syncing} onClick={() => syncDownloads().catch(console.error)}>

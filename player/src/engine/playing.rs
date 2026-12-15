@@ -17,7 +17,7 @@ use tokio::{
 use super::{Engine, tests::Quiet};
 use crate::{
     downloads::Downloads,
-    net::Net,
+    net::{Net, Reach},
     output::{FakeDevice, Output},
     types::*,
 };
@@ -157,6 +157,7 @@ struct Player {
     device: Arc<FakeDevice>,
     server: Server,
     dir: PathBuf,
+    reach: Arc<Reach>,
 }
 
 impl Player {
@@ -174,8 +175,9 @@ impl Player {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (events_tx, events) = broadcast::channel(64);
+        let reach = Arc::new(Reach::default());
         let mut engine = Engine::new(
-            Arc::new(Net::new(reqwest::Client::new)),
+            Arc::new(Net::new(reqwest::Client::new).sharing(reach.clone())),
             base,
             Some(downloads),
             None,
@@ -203,6 +205,7 @@ impl Player {
             device: Arc::new(device),
             server,
             dir,
+            reach,
         }
     }
 
@@ -584,4 +587,24 @@ async fn repeat_turned_on_late_still_repeats() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].0, 0.25);
     assert_eq!(player.now().track_id, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_plays_only_whats_downloaded() {
+    let dir = std::env::temp_dir().join(format!("engine-offline-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("tracks")).unwrap();
+    std::fs::write(dir.join("tracks/2-original"), fixture("level50.flac")).unwrap();
+    std::fs::write(
+        dir.join("index.json"),
+        r#"{"pins":[],"originals":false,"tracks":{"2":{"kind":"original","asset_id":1,"bytes":1}},"covers":{}}"#,
+    )
+    .unwrap();
+    let mut player = Player::start_in(Server::start().await, dir);
+    player.reach.set(false);
+    player.load(&[1, 2, 3], true);
+    player.playing(2).await;
+    assert_eq!(player.server.asked("/songs/1"), 0);
+    assert_eq!(player.server.asked("/songs/3"), 0);
+    assert!(player.errors().is_empty());
 }

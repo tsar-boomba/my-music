@@ -1,38 +1,17 @@
-import { Button, Group, Text } from '@mantine/core';
-import { useState } from 'react';
+import { Group, Text } from '@mantine/core';
 import { TbCloudOff } from 'react-icons/tb';
-import { OFFLINE } from '../../inApp';
+import { useOnline } from '../../utils/online';
 
-/** Says it's offline, with a way back once the server's reachable */
+/** Says the server can't be reached. It goes away on its own once it can */
 export const OfflineBanner = () => {
-	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState('');
-	if (!OFFLINE) return null;
-
-	const goOnline = async () => {
-		setBusy(true);
-		setError('');
-		try {
-			const { commands } = await import('../../player/bindings');
-			await commands.goOnline();
-		} catch (e) {
-			setError(String(e));
-		} finally {
-			setBusy(false);
-		}
-	};
-
+	const online = useOnline();
+	if (online) return null;
 	return (
-		<Group justify='space-between' wrap='nowrap' px='md' py='xs' bg='var(--mantine-color-default-hover)'>
-			<Group gap='xs' wrap='nowrap' miw={0}>
-				<TbCloudOff style={{ flexShrink: 0 }} />
-				<Text size='sm' truncate>
-					{error ? `Still offline, ${error}` : "Offline, playing what's downloaded"}
-				</Text>
-			</Group>
-			<Button size='xs' variant='light' loading={busy} onClick={goOnline}>
-				Go online
-			</Button>
+		<Group gap='xs' wrap='nowrap' px='md' py='xs' bg='var(--mantine-color-default-hover)'>
+			<TbCloudOff style={{ flexShrink: 0 }} />
+			<Text size='sm' truncate>
+				Offline, playing what's downloaded
+			</Text>
 		</Group>
 	);
 };

@@ -2,9 +2,11 @@ import { Center, Loader, Stack } from '@mantine/core';
 import { useLibrary } from '../utils/maps';
 import { LibraryAlbum } from '../types/LibraryAlbum';
 import { AlbumGrid } from '../components/Library/AlbumGrid';
+import { useOfflineShown } from '../utils/downloads';
 
 export const Albums = () => {
 	const { library, error } = useLibrary();
+	const offline = useOfflineShown();
 
 	if (error) {
 		return error.toString();
@@ -18,7 +20,9 @@ export const Albums = () => {
 		);
 	}
 
-	const albums = [...library.albums.values()].sort((a, b) => a.title.localeCompare(b.title));
+	const albums = [...library.albums.values()]
+		.filter((a) => !offline || offline.albums.has(a.id))
+		.sort((a, b) => a.title.localeCompare(b.title));
 	return (
 		<Stack p='md'>
 			<AlbumGrid

@@ -4,6 +4,7 @@ import { PageHeader } from '../components/Library/PageHeader';
 import { usePlayback } from '../components/Playback';
 import { useParams } from 'react-router';
 import { useLibrary } from '../utils/maps';
+import { useOfflineShown } from '../utils/downloads';
 import { AlbumGrid } from '../components/Library/AlbumGrid';
 import { TrackList } from '../components/Library/TrackList';
 
@@ -11,6 +12,7 @@ export const Artist = () => {
 	const { id } = useParams();
 	const { library, error } = useLibrary();
 	const { startSession } = usePlayback();
+	const offline = useOfflineShown();
 
 	if (error) {
 		return error.toString();
@@ -36,6 +38,7 @@ export const Artist = () => {
 		...tracks.flatMap((t) => (t.albumId != null ? [t.albumId] : [])),
 	]);
 	const albums = [...albumIds]
+		.filter((albumId) => !offline || offline.albums.has(albumId))
 		.flatMap((albumId) => library.albums.get(albumId) ?? [])
 		.sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title));
 

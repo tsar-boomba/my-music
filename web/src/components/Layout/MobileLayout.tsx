@@ -3,6 +3,7 @@ import { ReactNode, useCallback, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { TbChevronLeft, TbPlus } from 'react-icons/tb';
 import { useAuth } from '../../utils/useAuth';
+import { useOnline } from '../../utils/online';
 import { ThemeButton, UploadsButton, isActive, navItems, openAddSongs } from './nav';
 import { slide, useSwipe } from '../../utils/gestures';
 import * as classes from './Layout.css';
@@ -24,11 +25,12 @@ export const MobileLayout = ({
 	playbackManager: ReactNode;
 }) => {
 	const { user } = useAuth({ allowAnon: true });
+	const online = useOnline();
 	const location = useLocation();
 	const navigate = useNavigate();
 	const { pathname } = location;
 	const title = TITLES[pathname];
-	const items = navItems(user);
+	const items = navItems(user, online);
 
 	const main = useRef<HTMLElement>(null);
 	useEffect(() => {

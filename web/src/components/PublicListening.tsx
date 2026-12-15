@@ -4,7 +4,8 @@ import { useEffect, useState } from 'react';
 import { TbCheck, TbCopy } from 'react-icons/tb';
 import { mutate } from 'swr';
 import { apiSend, apiUrl } from '../api';
-import { IN_APP, OFFLINE } from '../inApp';
+import { IN_APP } from '../inApp';
+import { useOnline } from '../utils/online';
 import { useAuth } from '../utils/useAuth';
 
 /** Where the server is. The app serves its pages itself, so it's the app that knows */
@@ -25,7 +26,8 @@ export const PublicListening = () => {
 	const { user } = useAuth();
 	const origin = useServerOrigin();
 	const [saving, setSaving] = useState(false);
-	if (!user || OFFLINE) return null;
+	const online = useOnline();
+	if (!user || !online) return null;
 	const url = `${origin}/api/public/${encodeURIComponent(user.username)}`;
 
 	const set = async (on: boolean) => {
