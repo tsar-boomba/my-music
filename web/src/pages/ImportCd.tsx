@@ -449,11 +449,11 @@ export const ImportCd = () => {
 					)}
 					<Group align='flex-start' gap='lg'>
 						<Stack gap={6} align='center'>
-							<Box w={160} h={160} style={{ background: surface, borderRadius: 'var(--mantine-radius-md)', overflow: 'hidden' }}>
+							<Box w={160} style={{ background: surface, borderRadius: 'var(--mantine-radius-md)', overflow: 'hidden' }}>
 								{coverSrc ? (
-									<Image src={coverSrc} w={160} h={160} fit='cover' />
+									<Image src={coverSrc} w={160} />
 								) : (
-									<Center h='100%'>
+									<Center h={160}>
 										<TbDisc size={40} />
 									</Center>
 								)}

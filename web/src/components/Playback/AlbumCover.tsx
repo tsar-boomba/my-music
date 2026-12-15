@@ -10,7 +10,7 @@ type Props = {
 	/** Needed for the detail modal */
 	track?: LibraryTrack;
 	album?: LibraryAlbum;
-	/** Shown width, it's always square. Fills its box by default */
+	/** Shown width, the height follows the cover. Fills its box by default */
 	w?: number | string;
 	canOpenModal?: boolean;
 	/** Cover size to load, see assetUrl */
@@ -27,6 +27,7 @@ export const AlbumCover = ({ track, album, w, canOpenModal, size = 300, radius }
 	return (
 		<div
 			className={classes.cover}
+			data-loaded={(src && loaded === src) || undefined}
 			style={{
 				width: w ?? '100%',
 				borderRadius: radius && `var(--mantine-radius-${radius})`,

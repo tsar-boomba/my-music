@@ -12,6 +12,10 @@ export const cover = style({
 	display: 'flex',
 	alignItems: 'center',
 	justifyContent: 'center',
+	// Square until the cover's in, then its own shape so nothing's cropped
+	selectors: {
+		'&[data-loaded]': { aspectRatio: 'auto' },
+	},
 });
 
 export const placeholder = style({
@@ -27,10 +31,9 @@ export const image = style({
 	inset: 0,
 	width: '100%',
 	height: '100%',
-	objectFit: 'cover',
 	opacity: 0,
 	transition: 'opacity 150ms',
 	selectors: {
-		'&[data-loaded]': { opacity: 1 },
+		'&[data-loaded]': { position: 'static', display: 'block', height: 'auto', opacity: 1 },
 	},
 });

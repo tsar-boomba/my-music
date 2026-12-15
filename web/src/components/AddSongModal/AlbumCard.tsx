@@ -16,7 +16,6 @@ export const AlbumCard = ({ add, group }: { add: AddSongs; group: string }) => {
 				{coverFileId != null && session && (
 					<Image
 						w={56}
-						h={56}
 						radius='sm'
 						src={apiUrl(`/uploads/${session.id}/files/${coverFileId}/cover`)}
 					/>
