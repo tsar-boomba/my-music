@@ -118,6 +118,15 @@ const useJumped = ({ playId, position }: PlayerSnapshot) => {
 };
 const SNAP = { transition: 'none' };
 
+/** Seconds between positions, which the bars take to slide. The app's player sets its own */
+let every: number | undefined;
+const positionEvery = () =>
+	(every ??= (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--position-ms')) || 250) / 1000);
+
+/** Where bars slide to: playing, where it'll be by the next position, so they aren't a step behind */
+const aheadFraction = ({ position, duration, status }: PlayerSnapshot) =>
+	duration ? Math.min((position + (status === 'playing' ? positionEvery() : 0)) / duration, 1) : 0;
+
 const Controls = ({ snapshot, big }: { snapshot: PlayerSnapshot; big?: boolean }) => {
 	const { shuffle, loopMode } = snapshot;
 	const size = big ? 'xl' : 'lg';
@@ -164,7 +173,7 @@ const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: b
 		const { x, width } = e.currentTarget.getBoundingClientRect();
 		return clamp((e.clientX - x) / width, 0, 1);
 	};
-	const played = drag ?? (duration ? position / duration : 0);
+	const played = drag ?? aheadFraction(snapshot);
 	const snap = useJumped(snapshot) ? SNAP : undefined;
 	const shownSeconds = drag != null ? drag * duration : position;
 
@@ -427,7 +436,7 @@ const MiniPlayer = (props: Shown) => {
 	// Going to an album or artist from inside it shows that page
 	const { pathname } = useLocation();
 	useEffect(() => setOpen(false), [pathname]);
-	const played = snapshot.duration ? (snapshot.position / snapshot.duration) * 100 : 0;
+	const played = aheadFraction(snapshot) * 100;
 	const snap = useJumped(snapshot) ? SNAP : undefined;
 	const skip = skipSwipe((s) => s.el.querySelector<HTMLElement>(`.${classes.miniInfo}`));
 	// Up opens the sheet, sideways skips
