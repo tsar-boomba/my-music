@@ -96,7 +96,9 @@
 
             postInstall = ''
               mkdir -p $out/share
-              ln -s ${web} $out/share/my-music-web
+              # Copied, not symlinked: the static file handler rejects
+              # paths that resolve outside web_dir
+              cp -r --no-preserve=mode ${web} $out/share/my-music-web
               wrapProgram $out/bin/my-music --prefix PATH : ${lib.makeBinPath runtimePath}
             '';
 

@@ -104,7 +104,16 @@ impl Default for TranscodeConfig {
 
 impl Config {
     pub fn from_json(json: &str) -> color_eyre::Result<Self> {
-        let config: Self = serde_json::from_str(json)?;
+        let mut config: Self = serde_json::from_str(json)?;
+        // Static files are canonicalized before checking they're under web_dir,
+        // so web_dir has to be canonical too or a symlink in it 404s everything
+        config.web_dir = config
+            .web_dir
+            .canonicalize()
+            .map_err(|e| {
+                color_eyre::eyre::eyre!("web_dir {} is unusable: {e}", config.web_dir.display())
+            })?
+            .into();
         let kbps = config.transcode.opus_bitrate_kbps;
         if !(6..=510).contains(&kbps) {
             color_eyre::eyre::bail!("transcode.opus_bitrate_kbps must be 6-510, got {kbps}");
