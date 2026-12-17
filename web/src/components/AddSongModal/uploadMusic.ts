@@ -161,7 +161,7 @@ export const watching = new Set<number>();
  * about once it's gone from the list, which means it's in the library */
 export const followed = new Map<number, CommitProgress>();
 
-const formatBytes = (bytes: number) =>
+export const formatBytes = (bytes: number) =>
 	bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
 
 /** "downloading 1.2 GB / 6.0 GB", "unpacking 40%" */

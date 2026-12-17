@@ -40,7 +40,7 @@ use sqlx::{Pool, Sqlite};
 use crate::{
     ApiError,
     config::Config,
-    db::{Asset, Track, track::pick_rendition},
+    db::{Asset, Track, storage_reads, track::pick_rendition},
 };
 
 use uploads::DEFAULT_BACKEND;
@@ -151,6 +151,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
             put(yt_dlp::set_cookies).delete(yt_dlp::remove_cookies),
         )
         .route("/jobs", get(jobs::status))
+        .route("/storage-reads", get(storage_reads))
         .route("/jobs/backfill", post(jobs::backfill))
         .route("/jobs/retry-failed", post(jobs::retry_failed))
         .route("/jobs/{id}/retry", post(jobs::retry))
@@ -170,6 +171,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
             patch(users::update).delete(users::delete),
         )
         .route("/users/{username}/sign-out", post(users::sign_out))
+        .route_layer(axum::middleware::from_fn(storage_reads::tag_request))
         .with_state(state);
 
     Ok(router)
@@ -258,6 +260,7 @@ async fn serve_asset(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     if let Some(uri) = asset.presigned_url(&state.sqlite).await? {
+        count_redirect(&asset, headers);
         return Ok(Response::builder()
             .status(StatusCode::FOUND)
             .header(LOCATION, uri.to_string())
@@ -292,7 +295,10 @@ async fn serve_asset(
         },
     };
 
-    let body = Body::from_stream(reader.into_bytes_stream(range).await?);
+    // Read as the response goes out, after the handler's done
+    let body = Body::from_stream(storage_reads::tag_stream(
+        reader.into_bytes_stream(range).await?,
+    ));
     let mut builder = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, &asset.mime_type)
@@ -314,6 +320,52 @@ async fn serve_asset(
     );
 
     Ok(res)
+}
+
+/// What a client sent to storage asks for: the range, else the whole file
+fn count_redirect(asset: &Asset, headers: &HeaderMap) {
+    let size = asset.size.unwrap_or_default().max(0) as u64;
+    let bytes = headers
+        .typed_get::<headers::Range>()
+        .and_then(|range| range.satisfiable_ranges(size).next())
+        .map(|(start, end)| {
+            let start = match start {
+                Bound::Included(s) => s,
+                Bound::Excluded(s) => s + 1,
+                Bound::Unbounded => 0,
+            };
+            let end = match end {
+                Bound::Included(e) => (e + 1).min(size),
+                Bound::Excluded(e) => e.min(size),
+                Bound::Unbounded => size,
+            };
+            end.saturating_sub(start)
+        })
+        .unwrap_or(size);
+    let what = match asset.mime_type.split('/').next() {
+        Some("audio") => "song",
+        Some("image") => "cover",
+        _ => "other",
+    };
+    storage_reads::redirected(what, bytes as i64);
+}
+
+#[derive(Debug, Deserialize)]
+struct StorageReadsQuery {
+    days: Option<i64>,
+}
+
+async fn storage_reads(
+    extract::State(state): extract::State<State>,
+    extract::Query(query): extract::Query<StorageReadsQuery>,
+    cookies: CookieJar,
+) -> Result<Json<Vec<storage_reads::StorageReads>>, ApiError> {
+    auth::authenticate_admin(&state, &cookies).await?;
+    let days = query.days.unwrap_or(30).clamp(1, 366);
+    let rows = storage_reads::recent(&state.sqlite, days)
+        .await
+        .map_err(|e| crate::db::Error::Select("storage_reads", e))?;
+    Ok(Json(rows))
 }
 
 fn format_content_range_header(bounds: impl RangeBounds<u64>, size: u64) -> String {

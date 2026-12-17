@@ -488,7 +488,10 @@ async fn run_job(ctx: &Ctx, Claimed { id, job, attempts }: Claimed) {
     let started = std::time::Instant::now();
 
     let res = match tokio::fs::create_dir_all(&work_dir).await {
-        Ok(()) => handlers::run(ctx, &job, &work_dir).await,
+        Ok(()) => {
+            db::storage_reads::tagged(format!("job {kind}"), handlers::run(ctx, &job, &work_dir))
+                .await
+        }
         Err(err) => Err(err.into()),
     };
     tokio::fs::remove_dir_all(&work_dir).await.ok();

@@ -123,7 +123,8 @@ impl StorageBackendConfig {
         )
         .layer(opendal::layers::RetryLayer::new())
         .layer(opendal::layers::TracingLayer::new())
-        .layer(super::upload_progress::UploadProgressLayer))
+        .layer(super::upload_progress::UploadProgressLayer)
+        .layer(super::storage_reads::StorageReadsLayer))
     }
 }
 

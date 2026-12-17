@@ -8,6 +8,7 @@ import { Jobs } from '../components/Settings/Jobs';
 import { Playback } from '../components/Settings/Playback';
 import { Server } from '../components/Settings/Server';
 import { Downloads } from '../components/Settings/Downloads';
+import { StorageReads } from '../components/Settings/StorageReads';
 import { useDownloads } from '../utils/downloads';
 import * as classes from '../components/Library/Library.css';
 import { useJobProblems } from '../components/Layout/nav';
@@ -32,6 +33,7 @@ export const Settings = () => {
 					Jobs
 				</Indicator>
 			</Tabs.Tab>
+			<Tabs.Tab value='storage' onClick={() => setTab('storage')}>Storage</Tabs.Tab>
 			<Tabs.Tab value='playback' onClick={() => setTab('playback')}>Playback</Tabs.Tab>
 			{downloads && <Tabs.Tab value='downloads' onClick={() => setTab('downloads')}>Downloads</Tabs.Tab>}
 			<Tabs.Tab value='server' onClick={() => setTab('server')}>Server</Tabs.Tab>
@@ -51,6 +53,10 @@ export const Settings = () => {
 
 		<Tabs.Panel value='jobs'>
 			{tab === 'jobs' && <Jobs />}
+		</Tabs.Panel>
+
+		<Tabs.Panel value='storage'>
+			{tab === 'storage' && <StorageReads />}
 		</Tabs.Panel>
 
 		<Tabs.Panel value='playback'>

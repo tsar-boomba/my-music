@@ -6,6 +6,7 @@ pub mod artist;
 pub mod asset;
 pub mod library;
 pub mod storage_backend;
+pub mod storage_reads;
 pub mod tag;
 pub mod track;
 pub mod upload_progress;
