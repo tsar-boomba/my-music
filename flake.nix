@@ -80,9 +80,10 @@
           # Dependencies alone, so they stay cached until Cargo.lock changes
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-          my-music = craneLib.buildPackage (commonArgs // {
+          # For compiling my-music itself, in the package and in its tests
+          crateArgs = commonArgs // {
             inherit cargoArtifacts;
-            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.sqlite pkgs.makeWrapper ];
+            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.sqlite ];
 
             # sqlx's query! macros check queries against a real database at
             # compile time, so build a throwaway one from the migrations.
@@ -93,6 +94,14 @@
               done
               export DATABASE_URL="sqlite://$TMPDIR/db/db"
             '';
+          };
+
+          my-music = craneLib.buildPackage (crateArgs // {
+            nativeBuildInputs = crateArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+
+            # Compiling the tests rebuilds the whole crate, a third of every
+            # deploy. They run in `nix flake check` instead
+            doCheck = false;
 
             postInstall = ''
               mkdir -p $out/share
@@ -108,6 +117,11 @@
           packages = {
             inherit my-music web;
             default = my-music;
+          };
+
+          checks = {
+            inherit my-music;
+            my-music-tests = craneLib.cargoTest crateArgs;
           };
 
           # `nix develop`: rust toolchain, the same native libs as the package,
@@ -130,6 +144,7 @@
     in {
       packages = lib.mapAttrs (_: o: o.packages) outputsBySystem;
       devShells = lib.mapAttrs (_: o: o.devShells) outputsBySystem;
+      checks = lib.mapAttrs (_: o: o.checks) outputsBySystem;
 
       nixosModules.default = { config, lib, pkgs, ... }:
         let
