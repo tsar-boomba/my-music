@@ -171,7 +171,11 @@ impl Player {
     /// Picks up what was saved in `dir`, as when the app opens again
     fn start_in(server: Server, dir: PathBuf) -> Self {
         let base = server.base.clone().unwrap();
-        let downloads = Downloads::open(dir.clone(), reqwest::Client::new(), base.clone());
+        let downloads = Downloads::open(
+            dir.clone(),
+            Arc::new(Net::new(reqwest::Client::new)),
+            base.clone(),
+        );
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
         let (events_tx, events) = broadcast::channel(64);

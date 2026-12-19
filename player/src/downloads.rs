@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::{Client, Url};
+use reqwest::{Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
@@ -22,7 +22,7 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-use crate::types::SourceKind;
+use crate::{net::Net, types::SourceKind};
 
 /// Synced again this often while the app's open, for new songs in what's kept
 const RESYNC: Duration = Duration::from_secs(30 * 60);
@@ -94,7 +94,7 @@ struct Want {
 
 pub struct Downloads {
     dir: PathBuf,
-    client: Client,
+    net: Arc<Net>,
     base: Url,
     index: Mutex<Index>,
     status: watch::Sender<DownloadStatus>,
@@ -105,8 +105,8 @@ pub struct Downloads {
 
 impl Downloads {
     /// Loads what's in `dir` and starts syncing in the background on the
-    /// current tokio runtime. `client` carries the login
-    pub fn open(dir: PathBuf, client: Client, base: Url) -> Arc<Self> {
+    /// current tokio runtime. `net`'s clients carry the login
+    pub fn open(dir: PathBuf, net: Arc<Net>, base: Url) -> Arc<Self> {
         let index: Index = std::fs::read(dir.join("index.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -121,7 +121,7 @@ impl Downloads {
         };
         let downloads = Arc::new(Self {
             dir,
-            client,
+            net,
             base,
             index: Mutex::new(index),
             status: watch::channel(status).0,
@@ -256,10 +256,22 @@ impl Downloads {
     }
 
     async fn run(self: Arc<Self>) {
+        let mut online = self.net.reach().subscribe();
         loop {
             tokio::select! {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(RESYNC) => {}
+                // Back, so whatever failed meanwhile goes again
+                changed = online.changed() => {
+                    if changed.is_err() || !*online.borrow_and_update() {
+                        continue;
+                    }
+                }
+            }
+            if !self.net.reach().online() {
+                self.status
+                    .send_modify(|s| s.error = Some("waiting for the server".into()));
+                continue;
             }
             self.status.send_modify(|s| {
                 s.syncing = true;
@@ -355,6 +367,8 @@ impl Downloads {
                 }
                 Err(err) => {
                     tracing::warn!("downloading track {id} failed: {err}");
+                    // Cut off midway, the next one starts on new connections
+                    self.net.fresh();
                     failures += 1;
                     if failures >= MAX_FAILURES {
                         self.save(&self.index.lock().unwrap());
@@ -422,17 +436,25 @@ impl Downloads {
         });
     }
 
-    async fn get_json(&self, path: &str) -> Result<Value, String> {
+    /// A dead connection, like after the phone slept or changed networks,
+    /// gets one more try on new ones
+    async fn get(&self, path: &str) -> Result<Response, String> {
         let url = self.base.join(path).map_err(|e| e.to_string())?;
-        self.client
-            .get(url)
-            .send()
-            .await
-            .and_then(|res| res.error_for_status())
-            .map_err(|e| format!("couldn't reach the server: {e}"))?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        let res = match self.net.client().get(url.clone()).send().await {
+            Ok(res) => Ok(res),
+            Err(_) => self.net.fresh().get(url).send().await,
+        };
+        match res {
+            Ok(res) => res.error_for_status().map_err(|e| describe(&e)),
+            Err(err) => {
+                self.net.reach().check();
+                Err(format!("couldn't reach the server: {}", describe(&err)))
+            }
+        }
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value, String> {
+        self.get(path).await?.json().await.map_err(|e| describe(&e))
     }
 
     async fn download_track(&self, id: i64, want: &Want) -> Result<u64, String> {
@@ -448,14 +470,7 @@ impl Downloads {
 
     /// Into a temporary file first, so a cut off download is never taken for a whole one
     async fn download(&self, path: &str, to: &Path) -> Result<u64, String> {
-        let url = self.base.join(path).map_err(|e| e.to_string())?;
-        let mut res = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .and_then(|res| res.error_for_status())
-            .map_err(|e| e.to_string())?;
+        let mut res = self.get(path).await?;
         let dir = to.parent().expect("files are in a folder");
         tokio::fs::create_dir_all(dir)
             .await
@@ -466,7 +481,7 @@ impl Downloads {
             .map_err(|e| e.to_string())?;
         let mut bytes = 0;
         let written = async {
-            while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+            while let Some(chunk) = res.chunk().await.map_err(|e| describe(&e))? {
                 file.write_all(&chunk).await.map_err(|e| e.to_string())?;
                 bytes += chunk.len() as u64;
             }
@@ -552,6 +567,17 @@ fn resolve(
         covers.extend(album.and_then(|a| a["coverAssetId"].as_i64()));
     }
     (wanted, covers)
+}
+
+/// reqwest's own message leaves out why, like the connection being reset
+fn describe(err: &reqwest::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(err) = source {
+        message.push_str(&format!(": {err}"));
+        source = err.source();
+    }
+    message
 }
 
 fn kind_name(kind: SourceKind) -> &'static str {

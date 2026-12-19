@@ -849,12 +849,16 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     let remote = local::remote(app).ok_or("no server set")?;
     let server = remote.server.clone();
     let make_client = local::Remote::client_maker(&server, &remote.session);
-    let client = make_client();
     let dir = downloads_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
-    let downloads = Downloads::open(dir, client.clone(), server.clone());
+    // Its own connections, sharing whether the server answers
+    let downloads = Downloads::open(
+        dir,
+        Arc::new(Net::new(make_client.clone()).sharing(remote.reach.clone())),
+        server.clone(),
+    );
     // Urls hold the server, so each server's songs are apart
     let cache = app
         .path()

@@ -2092,7 +2092,11 @@ mod tests {
 
     fn engine(dir: &Path) -> Engine {
         let base = Url::parse("http://127.0.0.1:9/").unwrap();
-        let downloads = Downloads::open(dir.to_path_buf(), reqwest::Client::new(), base.clone());
+        let downloads = Downloads::open(
+            dir.to_path_buf(),
+            Arc::new(Net::new(reqwest::Client::new)),
+            base.clone(),
+        );
         Engine::new(
             Arc::new(Net::new(reqwest::Client::new)),
             base,
