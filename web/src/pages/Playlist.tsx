@@ -24,6 +24,7 @@ import { DownloadButton } from '../components/DownloadButton';
 import { deletePlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
 import { ListActions, TrackList } from '../components/Library/TrackList';
 import { usePlayback } from '../components/Playback';
+import { LoadError } from '../components/LoadError';
 
 export const Playlist = () => {
 	const { id } = useParams();
@@ -37,7 +38,7 @@ export const Playlist = () => {
 
 	// A saved copy is still worth showing when the server can't be reached
 	if (error || (playlistsError && !playlists)) {
-		return (error ?? playlistsError).toString();
+		return <LoadError error={error ?? playlistsError} />;
 	}
 
 	if (!library || !playlists) {

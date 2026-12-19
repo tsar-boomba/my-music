@@ -9,6 +9,7 @@ import { TagInput } from '../../types/TagInput';
 import { apiSend, apiUrl } from '../../api';
 import { openModal } from '@mantine/modals';
 import { EditTagModal } from './EditTagModal';
+import { LoadError } from '../LoadError';
 
 export const Tags = () => {
 	const { library, error, mutate } = useLibrary();
@@ -29,7 +30,7 @@ export const Tags = () => {
 	});
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!tags) {

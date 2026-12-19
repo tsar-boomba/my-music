@@ -3,6 +3,7 @@ import { useState } from 'react';
 import useSWR from 'swr';
 import { apiFetcher, apiSend } from '../../api';
 import { YtDlpStatus } from '../../types/YtDlpStatus';
+import { LoadError } from '../LoadError';
 
 /** yt-dlp's version and cookies, both change without a restart */
 export const YouTube = () => {
@@ -34,7 +35,7 @@ export const YouTube = () => {
 		return status;
 	});
 
-	if (error) return <Text c='red'>{error.toString()}</Text>;
+	if (error) return <LoadError error={error} />;
 
 	const cookies = data?.cookies;
 	const cookiesText = !data

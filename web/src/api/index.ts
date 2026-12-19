@@ -13,10 +13,19 @@ export const streamUrl = (trackId: number, prefer: string, version?: number) =>
 export const assetUrl = (assetId: number, size?: number) => apiUrl(`/assets/${assetId}${size ? `?size=${size}` : ''}`);
 export const staticUrl = (path: string) => `${BASE_URL}${path}`;
 
+/** The app couldn't reach the server, and had nothing kept for it */
+export class OfflineError extends Error {
+	constructor() {
+		super("You're offline");
+	}
+}
+
 export const fetcher = <JSON = unknown>(url: string): Promise<JSON> =>
 	fetch(url, { credentials: 'include' }).then((res) => {
 		if (res.ok) {
 			return res.json();
+		} else if (res.headers.has('x-my-music-offline')) {
+			throw new OfflineError();
 		} else {
 			throw new Error(`Bad response ${res.status}`);
 		}

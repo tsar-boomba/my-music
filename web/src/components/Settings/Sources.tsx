@@ -3,12 +3,13 @@ import { apiFetcher } from '../../api';
 import { Asset } from '../../types/Asset';
 import { Box, Center, Loader, Stack, Text } from '@mantine/core';
 import * as classes from '../Library/Library.css';
+import { LoadError } from '../LoadError';
 
 export const Sources = () => {
 	const { data: sources, error } = useSWR<Asset[]>('/assets', apiFetcher);
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!sources) {

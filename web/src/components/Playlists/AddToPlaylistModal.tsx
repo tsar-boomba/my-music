@@ -3,6 +3,7 @@ import * as classes from '../Library/Library.css';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useState } from 'react';
 import { addToPlaylist, createPlaylist, usePlaylists } from '../../utils/playlists';
+import { LoadError } from '../LoadError';
 
 const AddToPlaylistModal = ({ trackIds, onDone }: { trackIds: number[]; onDone?: () => void }) => {
 	const { data: playlists, error } = usePlaylists();
@@ -26,7 +27,7 @@ const AddToPlaylistModal = ({ trackIds, onDone }: { trackIds: number[]; onDone?:
 	};
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!playlists) {

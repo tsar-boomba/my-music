@@ -4,13 +4,14 @@ import { useParams } from 'react-router';
 import { useLibrary } from '../utils/maps';
 import { Tag } from '../components/Tag';
 import { TrackList } from '../components/Library/TrackList';
+import { LoadError } from '../components/LoadError';
 
 export const TagPage = () => {
 	const { id } = useParams();
 	const { library, error } = useLibrary();
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!library) {

@@ -34,7 +34,8 @@ const WINDOW: &str = "main";
 /// updates without the app, knows what this build understands.
 /// 1: the player keeps its own session, the page leaves it be
 /// 2: says whether the server can be reached, and serves what's kept while it can't
-const NATIVE_API: u32 = 2;
+/// 3: lists the songs kept from streaming
+const NATIVE_API: u32 = 3;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -87,6 +88,7 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     downloads_pin,
                     downloads_originals,
                     downloaded_tracks,
+                    cached_songs,
                     offline_data,
                     go_online,
                     go_offline,
@@ -167,6 +169,8 @@ fn save(app: &AppHandle, saved: &Saved) -> Result<(), String> {
 struct Native {
     player: Player,
     downloads: Arc<Downloads>,
+    /// Songs kept from streaming
+    cache: Option<Arc<SongCache>>,
     /// The server, its login and connections
     remote: Arc<local::Remote>,
 }
@@ -225,6 +229,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-downloads-pin")
         .permission("allow-downloads-originals")
         .permission("allow-downloaded-tracks")
+        .permission("allow-cached-songs")
         .permission("allow-offline-data")
         .permission("allow-server-reachable")
         .permission("allow-go-online")
@@ -522,6 +527,30 @@ async fn downloaded_tracks(
 ) -> Result<Vec<i64>, String> {
     let native = native(&app, &window, &state, false).await?;
     Ok(native.downloads.tracks())
+}
+
+/// Songs kept from streaming, as the page asks for them: the server's path and query
+#[tauri::command]
+#[specta::specta]
+async fn cached_songs(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<Vec<String>, String> {
+    let native = native(&app, &window, &state, false).await?;
+    let Some(cache) = &native.cache else {
+        return Ok(Vec::new());
+    };
+    let server = &native.remote.server;
+    Ok(cache
+        .urls()
+        .into_iter()
+        .filter(|url| url.origin() == server.origin())
+        .map(|url| match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        })
+        .collect())
 }
 
 /// The webview's cookies for `host`, as a Cookie header. Matched here since
@@ -864,12 +893,12 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         .path()
         .app_cache_dir()
         .ok()
-        .map(|dir| SongCache::new(dir.join("songs")));
+        .map(|dir| Arc::new(SongCache::new(dir.join("songs"))));
     let player = Player::spawn(
         Net::new(make_client).sharing(remote.reach.clone()),
-        server,
+        server.clone(),
         Some(downloads.clone()),
-        cache,
+        cache.clone(),
     );
 
     // Forward what the player does to the page. Only the latest once it
@@ -931,6 +960,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     Ok(Native {
         player,
         downloads,
+        cache,
         remote,
     })
 }

@@ -6,6 +6,7 @@ import { ServerSettings } from '../../types/ServerSettings';
 import { YouTube } from './YouTube';
 import { KINDS } from './Jobs';
 import { JobLimits } from '../../types/JobLimits';
+import { LoadError } from '../LoadError';
 
 /** By the jobs table's kind */
 const LIMITS: [keyof JobLimits, string][] = [
@@ -31,7 +32,7 @@ export const Server = () => {
 	}, [data]);
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!form) {

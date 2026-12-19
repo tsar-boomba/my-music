@@ -9,6 +9,7 @@ import { apiFetcher, apiSend } from '../../api';
 import { UserSummary } from '../../types/UserSummary';
 import { useAuth } from '../../utils/useAuth';
 import * as classes from '../Library/Library.css';
+import { LoadError } from '../LoadError';
 
 const failed = (e: unknown) => notifications.show({ color: 'red', message: e instanceof Error ? e.message : String(e) });
 
@@ -95,7 +96,7 @@ export const Users = () => {
 	const { data: users, error, mutate } = useSWR<UserSummary[]>('/users', apiFetcher);
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!users) {

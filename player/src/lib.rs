@@ -38,7 +38,7 @@ impl Player {
         net: net::Net,
         base: Url,
         downloads: Option<Arc<downloads::Downloads>>,
-        cache: Option<cache::SongCache>,
+        cache: Option<Arc<cache::SongCache>>,
     ) -> Self {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
@@ -50,7 +50,7 @@ impl Player {
             Arc::new(net),
             base,
             downloads,
-            cache.map(Arc::new),
+            cache,
             commands_rx,
             snapshots_tx,
             queue_tx,

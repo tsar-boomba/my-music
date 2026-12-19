@@ -1,6 +1,6 @@
-import { Avatar, Box, Center, Group, Loader, SegmentedControl, SimpleGrid, Stack, Text, Title } from '@mantine/core';
+import { Avatar, Box, Button, Center, Group, Loader, SegmentedControl, SimpleGrid, Stack, Text, Title } from '@mantine/core';
 import { useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import useSWR from 'swr';
 import { apiFetcher } from '../api';
 import { TrackList } from '../components/Library/TrackList';
@@ -10,6 +10,10 @@ import { surface } from '../theme.css';
 import { ListenStats } from '../types/ListenStats';
 import { useLibrary } from '../utils/maps';
 import { PublicListening } from '../components/PublicListening';
+import { LoadError } from '../components/LoadError';
+import { createPlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
+import { useOnline } from '../utils/online';
+import { TbPlaylistAdd } from 'react-icons/tb';
 
 const RANGES = [
 	{ label: 'Week', value: '7' },
@@ -33,6 +37,43 @@ const Tile = ({ value, label }: { value: string; label: string }) => (
 	</Box>
 );
 
+/** The top songs as a playlist, the same one again each time for a range */
+const SaveTop = ({ range, trackIds }: { range: string; trackIds: number[] }) => {
+	const online = useOnline();
+	const navigate = useNavigate();
+	const { data: playlists } = usePlaylists();
+	const [saving, setSaving] = useState(false);
+	const name = `Most Played · ${RANGES.find((r) => r.value === range)?.label ?? range}`;
+
+	const save = async () => {
+		setSaving(true);
+		try {
+			const existing = playlists?.find((p) => p.name === name);
+			let id = existing?.id;
+			if (id != null) await updatePlaylist(id, { trackIds });
+			else id = (await createPlaylist({ name, trackIds })).id;
+			navigate(`/playlists/${id}`);
+		} catch (e) {
+			console.error(e);
+		} finally {
+			setSaving(false);
+		}
+	};
+
+	return (
+		<Button
+			size='xs'
+			variant='light'
+			leftSection={<TbPlaylistAdd />}
+			loading={saving}
+			disabled={!online || !playlists}
+			onClick={save}
+		>
+			{playlists?.some((p) => p.name === name) ? 'Update playlist' : 'Save as playlist'}
+		</Button>
+	);
+};
+
 export const Stats = () => {
 	const mobile = useIsMobile();
 	const [range, setRange] = useState('30');
@@ -48,7 +89,7 @@ export const Stats = () => {
 		{ keepPreviousData: true },
 	);
 
-	if (error) return error.toString();
+	if (error && !stats) return <LoadError error={error} />;
 
 	const header = (
 		<Group justify='space-between' gap='sm'>
@@ -116,7 +157,11 @@ export const Stats = () => {
 						</Stack>
 					</Stack>
 					<Stack gap='xs'>
-						<Title order={4}>Top Songs</Title>
+						<Group justify='space-between'>
+							<Title order={4}>Top Songs</Title>
+							{/* Only one's own */}
+							{!user && <SaveTop range={range} trackIds={top.map((t) => t.track.id)} />}
+						</Group>
 						<TrackList tracks={top.map((t) => t.track)} detail={(track) => minutes(seconds.get(track.id) ?? 0)} />
 					</Stack>
 				</>

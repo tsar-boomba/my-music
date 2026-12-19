@@ -7,6 +7,7 @@ import { useLibrary } from '../utils/maps';
 import { useOfflineShown } from '../utils/downloads';
 import { AlbumGrid } from '../components/Library/AlbumGrid';
 import { TrackList } from '../components/Library/TrackList';
+import { LoadError } from '../components/LoadError';
 
 export const Artist = () => {
 	const { id } = useParams();
@@ -15,7 +16,7 @@ export const Artist = () => {
 	const offline = useOfflineShown();
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!library) {

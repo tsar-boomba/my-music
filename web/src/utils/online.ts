@@ -26,9 +26,10 @@ if (IN_APP) {
 
 export const isOnline = () => online;
 
-const subscribe = (listener: () => void) => {
+/** Calls `listener` when it goes online or off */
+export const onOnlineChange = (listener: () => void) => {
 	listeners.add(listener);
 	return () => void listeners.delete(listener);
 };
 
-export const useOnline = () => useSyncExternalStore(subscribe, isOnline);
+export const useOnline = () => useSyncExternalStore(onOnlineChange, isOnline);

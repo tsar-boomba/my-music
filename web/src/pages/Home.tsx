@@ -13,6 +13,7 @@ import { AlbumCover } from '../components/Playback/AlbumCover';
 import { TrackList } from '../components/Library/TrackList';
 import { openAddToPlaylist } from '../components/Playlists/AddToPlaylistModal';
 import * as classes from '../components/Library/Library.css';
+import { LoadError } from '../components/LoadError';
 
 export const Home = () => {
 	const { library, error } = useLibrary();
@@ -21,7 +22,7 @@ export const Home = () => {
 	const [tagIds, setTagIds] = useState<number[]>([]);
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!library || !user) {

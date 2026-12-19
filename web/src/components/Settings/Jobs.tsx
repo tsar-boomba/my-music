@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { apiFetcher, apiSend } from '../../api';
 import { JobsStatus } from '../../types/JobsStatus';
 import { JobProblem } from '../../types/JobProblem';
+import { LoadError } from '../LoadError';
 
 export const KINDS: Record<string, string> = {
 	probe: 'Reading song details',
@@ -32,7 +33,7 @@ export const Jobs = () => {
 	const [running, setRunning] = useState<string | null>(null);
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!data) {

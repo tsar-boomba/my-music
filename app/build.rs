@@ -14,6 +14,7 @@ fn main() {
             "downloads_pin",
             "downloads_originals",
             "downloaded_tracks",
+            "cached_songs",
             "offline_data",
             "go_online",
             "go_offline",

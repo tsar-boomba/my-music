@@ -5,6 +5,7 @@ import { apiFetcher } from '../../api';
 import { StorageReads as Row } from '../../types/StorageReads';
 import { formatBytes } from '../AddSongModal/uploadMusic';
 import { KINDS } from './Jobs';
+import { LoadError } from '../LoadError';
 
 /** "job write_tags" as the job's name, routes as they are */
 const callerLabel = (caller: string) => {
@@ -33,7 +34,7 @@ export const StorageReads = () => {
 	const { data, error } = useSWR<Row[]>(`/storage-reads?days=${days}`, apiFetcher, { refreshInterval: 60000 });
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	const rows = data && totals(data);

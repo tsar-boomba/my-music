@@ -19,6 +19,8 @@ import { recordPlay } from '../../utils/playlists';
 import { useLeveling, usePreferOriginal } from '../../utils/usePreferOriginal';
 import { trackGain } from '../../utils/loudness';
 import { IN_APP, NATIVE_API } from '../../inApp';
+import { notifications } from '@mantine/notifications';
+import { usePlayableIds } from '../../utils/downloads';
 
 /** The app's player keeps the session itself, the page only shows it */
 const PLAYER_KEEPS_SESSION = NATIVE_API.then((api) => api >= 1);
@@ -105,6 +107,19 @@ export const PlaybackManagerProvider = ({
 	);
 };
 
+/** Offline, only the songs that can play, starting from the one picked or
+ * the next that can. Null when none can */
+const playableSession = (session: SessionInit, playable: Set<number> | null): SessionInit | null => {
+	if (!playable) return session;
+	const songs = session.songs.filter((s) => playable.has(s.id));
+	if (!songs.length) return null;
+	const next = session.songs.slice(session.start).find((s) => playable.has(s.id));
+	return { songs, start: next ? songs.indexOf(next) : 0 };
+};
+
+const NOTHING_HERE = () =>
+	notifications.show({ message: "None of these songs are on this device, they'll play once you're back online" });
+
 /** What the player needs for a song, including what the OS shows */
 const queueItem = (library: LibraryMaps, song: SessionTrack): QueueItem => {
 	const track = library.tracks.get(song.id);
@@ -137,6 +152,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	const { library } = useLibrary();
 	const [preferOriginal] = usePreferOriginal();
 	const snapshot = usePlayerSnapshot();
+	const playable = usePlayableIds();
 	const restored = useRef(false);
 	/** A song was picked, the saved session mustn't replace it */
 	const started = useRef(false);
@@ -144,8 +160,10 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	const [pageKeeps, setPageKeeps] = useState(!IN_APP);
 	useEffect(() => void PLAYER_KEEPS_SESSION.then((player) => setPageKeeps(!player)), []);
 
-	ref.current.startSession = (session) => {
+	ref.current.startSession = (picked) => {
 		if (!library) return;
+		const session = playableSession(picked, playable);
+		if (!session) return NOTHING_HERE();
 		const kept = session.songs.map(({ id, title }) => ({ id, title }));
 		if (pageKeeps) setSongs(kept);
 		// A new session replaces the saved one
@@ -162,8 +180,10 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	ref.current.prepare = (song) => {
 		if (library) player.prepare?.(queueItem(library, song));
 	};
-	ref.current.addToQueue = (added) => {
+	ref.current.addToQueue = (picked) => {
 		if (!library) return;
+		const added = playable ? picked.filter((s) => playable.has(s.id)) : picked;
+		if (!added.length) return NOTHING_HERE();
 		player.send({ type: 'enqueue', items: added.map((song) => queueItem(library, song)) });
 	};
 	const playingTrack = playingId(snapshot.trackId, snapshot.index, songs);

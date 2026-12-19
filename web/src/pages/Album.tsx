@@ -12,6 +12,7 @@ import { openEditAlbumModal } from '../components/Library/EditAlbumModal';
 import { useAuth } from '../utils/useAuth';
 import { PageHeader } from '../components/Library/PageHeader';
 import { usePlayback } from '../components/Playback';
+import { LoadError } from '../components/LoadError';
 
 export const Album = () => {
 	const { id } = useParams();
@@ -22,7 +23,7 @@ export const Album = () => {
 	const [tagIds, setTagIds] = useState<number[]>([]);
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!library) {

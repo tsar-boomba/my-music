@@ -26,6 +26,8 @@ export const commands = {
 	downloadsOriginals: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_originals", { on }, options),
 	/**  Ids of the songs on the device */
 	downloadedTracks: (options?: InvokeOptions) => __TAURI_INVOKE<number[]>("downloaded_tracks", undefined, options),
+	/**  Songs kept from streaming, as the page asks for them: the server's path and query */
+	cachedSongs: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("cached_songs", undefined, options),
 	/**  What's saved for offline: library, playlists or user, as JSON */
 	offlineData: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("offline_data", { name }, options),
 	/**  Back to the server's page, if it can be reached */

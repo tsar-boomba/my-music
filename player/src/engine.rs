@@ -1001,12 +1001,15 @@ impl Engine {
         let Some(kind) = self.choose(item, None) else {
             return false;
         };
-        self.local_file(item.track_id, kind).is_some()
-            || item
-                .sources
-                .get(kind)
-                .and_then(|url| self.base.join(url).ok())
-                .is_some_and(|url| self.cache.as_ref().is_some_and(|c| c.has(&url)))
+        self.local_file(item.track_id, kind).is_some() || self.cached(item, kind)
+    }
+
+    /// Whether `kind` of it is kept from streaming
+    fn cached(&self, item: &QueueItem, kind: SourceKind) -> bool {
+        item.sources
+            .get(kind)
+            .and_then(|url| self.base.join(url).ok())
+            .is_some_and(|url| self.cache.as_ref().is_some_and(|c| c.has(&url)))
     }
 
     /// Offline, a song that was streaming gives way to one on the device. Back
@@ -1105,13 +1108,27 @@ impl Engine {
         }
     }
 
-    /// `keep` if it has it, else what's downloaded, else the preferred one
+    /// `keep` if it has it, else what's downloaded, else offline what's
+    /// kept from streaming, else the preferred one
     fn choose(&self, item: &QueueItem, keep: Option<SourceKind>) -> Option<SourceKind> {
         let has = |kind: &SourceKind| item.sources.get(*kind).is_some();
         keep.filter(has)
             .or_else(|| {
                 let downloads = self.downloads.as_ref()?;
                 downloads.kind(item.track_id).filter(has)
+            })
+            .or_else(|| {
+                if *self.reach.borrow() {
+                    return None;
+                }
+                let preferred = item.sources.pick(self.state.prefer_original)?.0;
+                let other = match preferred {
+                    SourceKind::Original => SourceKind::Opus,
+                    SourceKind::Opus => SourceKind::Original,
+                };
+                [preferred, other]
+                    .into_iter()
+                    .find(|&kind| self.cached(item, kind))
             })
             .or_else(|| {
                 item.sources

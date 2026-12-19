@@ -4,13 +4,14 @@ import { TbChevronRight } from 'react-icons/tb';
 import { useLibrary } from '../utils/maps';
 import { useOfflineShown } from '../utils/downloads';
 import * as classes from '../components/Library/Library.css';
+import { LoadError } from '../components/LoadError';
 
 export const Artists = () => {
 	const { library, error } = useLibrary();
 	const offline = useOfflineShown();
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!library) {

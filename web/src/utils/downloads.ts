@@ -1,9 +1,10 @@
 import { useMemo, useSyncExternalStore } from 'react';
-import { IN_APP } from '../inApp';
+import { IN_APP, NATIVE_API } from '../inApp';
 import type { DownloadStatus, Pin } from '../player/bindings';
 import { LibraryTrack } from '../types/LibraryTrack';
+import { streamUrl } from '../api';
 import { useLibrary } from './maps';
-import { useOnline } from './online';
+import { isOnline, onOnlineChange, useOnline } from './online';
 
 export type { Pin } from '../player/bindings';
 
@@ -12,9 +13,11 @@ type Downloads = {
 	status: DownloadStatus | null;
 	/** Songs on the device */
 	ids: Set<number>;
+	/** Stream urls of songs kept from playing them, as of going offline */
+	cached: Set<string>;
 };
 
-let state: Downloads = { status: null, ids: new Set() };
+let state: Downloads = { status: null, ids: new Set(), cached: new Set() };
 const listeners = new Set<() => void>();
 let started = false;
 
@@ -25,9 +28,18 @@ const set = (next: Partial<Downloads>) => {
 
 const bindings = () => import('../player/bindings');
 
+/** What's kept from streaming, which only matters offline */
+const refreshCached = async () => {
+	if ((await NATIVE_API) < 3) return;
+	const { commands } = await bindings();
+	set({ cached: new Set(await commands.cachedSongs()) });
+};
+
 /** Listens for changes, refetching the ids when the songs on the device change */
 const start = async () => {
 	if (!IN_APP) return;
+	onOnlineChange(() => void (isOnline() || refreshCached().catch(console.error)));
+	if (!isOnline()) refreshCached().catch(console.error);
 	const { commands, events } = await bindings();
 	let version: number | null = null;
 	const update = async (status: DownloadStatus) => {
@@ -51,20 +63,39 @@ const subscribe = (listener: () => void) => {
 
 export const useDownloads = () => useSyncExternalStore(subscribe, () => state);
 
+/** Offline, the songs that can play: downloaded, or kept from streaming them.
+ * Null online, when they all can */
+export const usePlayableIds = (): Set<number> | null => {
+	const online = useOnline();
+	const { ids, cached } = useDownloads();
+	const { library } = useLibrary();
+	return useMemo(() => {
+		if (online || !library) return null;
+		const playable = new Set(ids);
+		if (cached.size) {
+			for (const track of library.tracksArray) {
+				if (track.renditions.some((r) => cached.has(streamUrl(track.id, r.kind, r.assetId)))) {
+					playable.add(track.id);
+				}
+			}
+		}
+		return playable;
+	}, [online, ids, cached, library]);
+};
+
 /** Offline only songs on the device play */
 export const usePlayable = () => {
-	const online = useOnline();
-	const { ids } = useDownloads();
-	return (trackId: number) => online || ids.has(trackId);
+	const playable = usePlayableIds();
+	return (trackId: number) => !playable || playable.has(trackId);
 };
 
 /** Offline, the albums, artists and songs worth showing: ones with something on the device. Null online */
 export const useOfflineShown = () => {
-	const online = useOnline();
-	const { ids } = useDownloads();
+	const playable = usePlayableIds();
 	const { library } = useLibrary();
 	return useMemo(() => {
-		if (online || !library) return null;
+		if (!playable || !library) return null;
+		const ids = playable;
 		const tracks = library.tracksArray.filter((t) => ids.has(t.id));
 		const albums = new Set(tracks.flatMap((t) => t.albumId ?? []));
 		const artists = new Set(
@@ -74,7 +105,7 @@ export const useOfflineShown = () => {
 			]),
 		);
 		return { albums, artists, songs: ids };
-	}, [online, ids, library]);
+	}, [playable, library]);
 };
 
 export const samePin = (a: Pin, b: Pin) => a.type === b.type && ('id' in a ? a.id : null) === ('id' in b ? b.id : null);

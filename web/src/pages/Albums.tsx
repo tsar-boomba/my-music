@@ -3,13 +3,14 @@ import { useLibrary } from '../utils/maps';
 import { LibraryAlbum } from '../types/LibraryAlbum';
 import { AlbumGrid } from '../components/Library/AlbumGrid';
 import { useOfflineShown } from '../utils/downloads';
+import { LoadError } from '../components/LoadError';
 
 export const Albums = () => {
 	const { library, error } = useLibrary();
 	const offline = useOfflineShown();
 
 	if (error) {
-		return error.toString();
+		return <LoadError error={error} />;
 	}
 
 	if (!library) {
