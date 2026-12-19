@@ -26,6 +26,7 @@
 		"allow-current-server",
 		"allow-change-server",
 		"allow-use-new-web",
-		"allow-server-reachable"
+		"allow-server-reachable",
+		"allow-network-changed"
 	]
 }

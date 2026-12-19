@@ -35,7 +35,8 @@ const WINDOW: &str = "main";
 /// 1: the player keeps its own session, the page leaves it be
 /// 2: says whether the server can be reached, and serves what's kept while it can't
 /// 3: lists the songs kept from streaming
-const NATIVE_API: u32 = 3;
+/// 4: told when the device's network comes and goes
+const NATIVE_API: u32 = 4;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -97,7 +98,8 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     server_unreachable,
                     page_timing,
                     use_new_web,
-                    server_reachable
+                    server_reachable,
+                    network_changed
                     $($command)*
                 ])
                 .events(tauri_specta::collect_events![
@@ -232,6 +234,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-cached-songs")
         .permission("allow-offline-data")
         .permission("allow-server-reachable")
+        .permission("allow-network-changed")
         .permission("allow-go-online")
         .permission("allow-go-offline")
         .permission("allow-change-server")
@@ -653,6 +656,16 @@ fn check_web(app: &AppHandle, wait: Duration) {
     }
     if !tauri::is_dev() && server(app).is_some() {
         tauri::async_runtime::spawn(local::update_web(app.clone(), wait));
+    }
+}
+
+/// The device's network as the page sees it. Gone is offline for sure,
+/// back is checked right away
+#[tauri::command]
+#[specta::specta]
+fn network_changed(app: AppHandle, up: bool) {
+    if let Some(remote) = local::remote(&app) {
+        remote.reach.set_network(up);
     }
 }
 

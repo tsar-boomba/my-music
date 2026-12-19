@@ -22,7 +22,10 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-use crate::{net::Net, types::SourceKind};
+use crate::{
+    net::{Net, is_gateway_error},
+    types::SourceKind,
+};
 
 /// Synced again this often while the app's open, for new songs in what's kept
 const RESYNC: Duration = Duration::from_secs(30 * 60);
@@ -445,7 +448,12 @@ impl Downloads {
             Err(_) => self.net.fresh().get(url).send().await,
         };
         match res {
-            Ok(res) => res.error_for_status().map_err(|e| describe(&e)),
+            Ok(res) => {
+                if !is_gateway_error(res.status()) {
+                    self.net.reach().answered();
+                }
+                res.error_for_status().map_err(|e| describe(&e))
+            }
             Err(err) => {
                 self.net.reach().check();
                 Err(format!("couldn't reach the server: {}", describe(&err)))

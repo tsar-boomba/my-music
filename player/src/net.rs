@@ -4,7 +4,10 @@
 
 use std::{
     fmt,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -84,11 +87,14 @@ impl Net {
     }
 }
 
-/// Whether the server can be reached. Connections failing say it can't, a
-/// check says when it can again
+/// Whether the server can be reached. No network at all says it can't right
+/// away. With one, failing requests ask for a check, and any answer from the
+/// server says it can
 pub struct Reach {
     online: watch::Sender<bool>,
     check: Notify,
+    /// As the device sees it, which can't tell whether the server answers
+    network: AtomicBool,
 }
 
 impl Default for Reach {
@@ -96,6 +102,7 @@ impl Default for Reach {
         Self {
             online: watch::channel(true).0,
             check: Notify::new(),
+            network: AtomicBool::new(true),
         }
     }
 }
@@ -103,6 +110,30 @@ impl Default for Reach {
 impl Reach {
     pub fn online(&self) -> bool {
         *self.online.borrow()
+    }
+
+    pub fn network(&self) -> bool {
+        self.network.load(Ordering::Relaxed)
+    }
+
+    /// The device lost or got a network. Lost is offline for sure, got is
+    /// worth a check now rather than at the next try
+    pub fn set_network(&self, up: bool) {
+        if self.network.swap(up, Ordering::Relaxed) == up {
+            return;
+        }
+        if up {
+            self.check();
+        } else {
+            self.set(false);
+        }
+    }
+
+    /// The server answered something, so it's there
+    pub fn answered(&self) {
+        if self.network() {
+            self.set(true);
+        }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<bool> {
@@ -233,6 +264,24 @@ mod tests {
             Failure::of_status(StatusCode::UNAUTHORIZED),
             Failure::Refused
         );
+    }
+
+    #[tokio::test]
+    async fn no_network_is_offline_until_the_server_answers() {
+        let reach = Reach::default();
+        reach.set_network(false);
+        assert!(!reach.online());
+        // Nothing gets through without a network, whatever says otherwise
+        reach.answered();
+        assert!(!reach.online());
+        // Back, a check is asked for and the server answering says it's there
+        reach.set_network(true);
+        tokio::time::timeout(Duration::from_secs(1), reach.checks())
+            .await
+            .expect("a check");
+        assert!(!reach.online());
+        reach.answered();
+        assert!(reach.online());
     }
 
     #[test]

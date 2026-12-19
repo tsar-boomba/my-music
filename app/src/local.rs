@@ -305,12 +305,25 @@ async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
                 continue;
             }
         }
+        // No network is offline already, getting one asks for a check
+        if !reach.network() {
+            continue;
+        }
         let Some(remote) = remote.upgrade() else {
             return;
         };
-        reach.set(answers(&remote).await);
+        // One miss is often a blip, like a phone just woken, so it takes two
+        let mut up = answers(&remote).await;
+        if !up && reach.online() {
+            tokio::time::sleep(RECHECK_AFTER).await;
+            up = answers(&remote).await;
+        }
+        reach.set(up && reach.network());
     }
 }
+
+/// Between the checks that both have to fail before it's offline
+const RECHECK_AFTER: Duration = Duration::from_secs(2);
 
 /// Whether the server answers at all, quickly. Even a 401 is an answer
 async fn answers(remote: &Remote) -> bool {
@@ -318,7 +331,7 @@ async fn answers(remote: &Remote) -> bool {
         return false;
     };
     let request = remote.net.fresh().get(url).send();
-    match tokio::time::timeout(Duration::from_secs(5), request).await {
+    match tokio::time::timeout(Duration::from_secs(6), request).await {
         Ok(Ok(res)) => !is_gateway_error(res.status()),
         _ => false,
     }
@@ -721,6 +734,9 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
         remote.cache.clear().await;
     }
     let status = res.status();
+    if !is_gateway_error(status) {
+        remote.reach.answered();
+    }
     tracing::debug!("{method} {path}: {status} in {:?}", started.elapsed());
     if is_gateway_error(status) {
         return unreachable(

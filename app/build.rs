@@ -24,6 +24,7 @@ fn main() {
             "page_timing",
             "use_new_web",
             "server_reachable",
+            "network_changed",
             "cd_drives",
             "cd_disc",
             "cd_release",

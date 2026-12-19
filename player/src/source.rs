@@ -262,6 +262,9 @@ async fn request(
         .map_err(|_| FetchError::new(Failure::Transient, "no answer"))?
         .map_err(|e| FetchError::new(Failure::Transient, e.to_string()))?;
     let status = res.status();
+    if !crate::net::is_gateway_error(status) {
+        net.reach().answered();
+    }
     if !status.is_success() {
         return Err(FetchError::new(
             Failure::of_status(status),

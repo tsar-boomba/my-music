@@ -48,6 +48,11 @@ export const commands = {
 	useNewWeb: (options?: InvokeOptions) => __TAURI_INVOKE<void>("use_new_web", undefined, options),
 	/**  Whether the server can be reached now, `ServerReachable` says when it changes */
 	serverReachable: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("server_reachable", undefined, options),
+	/**
+	 *  The device's network as the page sees it. Gone is offline for sure,
+	 *  back is checked right away
+	 */
+	networkChanged: (up: boolean, options?: InvokeOptions) => __TAURI_INVOKE<void>("network_changed", { up }, options),
 	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
 	/**  Reads the disc's track list and finds the releases it could be */
 	cdDisc: (drive: string, options?: InvokeOptions) => __TAURI_INVOKE<CdDisc>("cd_disc", { drive }, options),
