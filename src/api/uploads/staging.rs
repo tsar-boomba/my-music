@@ -69,6 +69,9 @@ pub(super) async fn stage(
         let _ = file.read(&mut head).await?;
         file.metadata().await?.len() as i64
     };
+    if size == 0 {
+        return Err(ApiError::BadRequest(format!("{name} arrived empty")));
+    }
     if head.starts_with(b"PK\x03\x04") {
         return Ok(Staged::Zip);
     }

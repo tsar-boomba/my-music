@@ -1,4 +1,5 @@
 import { isOnline } from '../utils/online';
+import { IN_APP } from '../inApp';
 
 export const HOST = location.host;
 export const BASE_URL = import.meta.env.DEV ? `http://${HOST}` : ''; // TODO: get base path from cookie?
@@ -37,6 +38,11 @@ export const apiSend = async <T = void>(path: string, method: string, body?: unk
 	return (text ? JSON.parse(text) : undefined) as T;
 };
 
+/** A file as a request body. The app's webview hands its proxy a file as a
+ * stream that's read before any of it arrives, so it's sent empty. Bytes in
+ * memory come whole */
+export const fileBody = async (file: Blob): Promise<Blob | ArrayBuffer> => (IN_APP ? file.arrayBuffer() : file);
+
 /** An image file as the album's cover */
 export const uploadAlbumCover = async (albumId: number, file: Blob) => {
 	if (!isOnline()) throw new Error("You're offline, changes need the server");
@@ -44,7 +50,7 @@ export const uploadAlbumCover = async (albumId: number, file: Blob) => {
 		method: 'PUT',
 		credentials: 'include',
 		headers: { 'content-type': file.type || 'application/octet-stream' },
-		body: file,
+		body: await fileBody(file),
 	});
 	if (!res.ok) throw new Error((await res.text()) || `Bad response ${res.status}`);
 };

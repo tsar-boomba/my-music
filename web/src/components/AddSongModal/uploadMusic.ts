@@ -1,6 +1,6 @@
 import { FileWithPath } from '@mantine/dropzone';
 import useSWR from 'swr';
-import { apiFetcher, apiSend, apiUrl } from '../../api';
+import { apiFetcher, apiSend, apiUrl, fileBody } from '../../api';
 import { NewUpload } from '../../types/NewUpload';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
@@ -43,7 +43,7 @@ export type UploadProgress = {
 };
 
 /** fetch can't report upload progress */
-const putFile = (url: string, body: File, onProgress: (loaded: number) => void) =>
+const putFile = (url: string, body: Blob | ArrayBuffer, onProgress: (loaded: number) => void) =>
 	new Promise<{ ok: boolean; status: number; text: string }>((resolve, reject) => {
 		const xhr = new XMLHttpRequest();
 		xhr.open('PUT', url);
@@ -108,7 +108,7 @@ export const handleUpload = async (
 			uploading.add(file.id);
 			setFile({ ...file, status: 'uploading' });
 			try {
-				const res = await putFile(apiUrl(`/uploads/${session.id}/files/${file.id}`), data, (loaded) => {
+				const res = await putFile(apiUrl(`/uploads/${session.id}/files/${file.id}`), await fileBody(data), (loaded) => {
 					sent[file.id] = loaded;
 					report();
 				});
