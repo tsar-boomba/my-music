@@ -282,6 +282,8 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
 
 /// Offline, the server's checked this often to see if it's back
 const CHECK_EVERY: Duration = Duration::from_secs(20);
+/// Offline with a network that just came, this often
+const CHECK_SOON: Duration = Duration::from_secs(2);
 
 /// Checks the server when something failed, and while it's away. Tells the
 /// page when that changes
@@ -292,9 +294,14 @@ async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
     let mut online = reach.subscribe();
     loop {
         let offline = !*online.borrow_and_update();
+        let wait = if reach.network_just_back() {
+            CHECK_SOON
+        } else {
+            CHECK_EVERY
+        };
         tokio::select! {
             _ = reach.checks() => {}
-            _ = tokio::time::sleep(CHECK_EVERY), if offline => {}
+            _ = tokio::time::sleep(wait), if offline => {}
             changed = online.changed() => {
                 if changed.is_err() {
                     return;
@@ -305,20 +312,22 @@ async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
                 continue;
             }
         }
-        // No network is offline already, getting one asks for a check
-        if !reach.network() {
-            continue;
-        }
         let Some(remote) = remote.upgrade() else {
             return;
         };
-        // One miss is often a blip, like a phone just woken, so it takes two
+        // Checked even when the page said there's no network, it may have
+        // missed it coming back. One miss is often a blip, like a phone just
+        // woken, so it takes two
         let mut up = answers(&remote).await;
         if !up && reach.online() {
             tokio::time::sleep(RECHECK_AFTER).await;
             up = answers(&remote).await;
         }
-        reach.set(up && reach.network());
+        if up {
+            reach.answered();
+        } else {
+            reach.set(false);
+        }
     }
 }
 

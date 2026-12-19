@@ -2,12 +2,17 @@ import { useSyncExternalStore } from 'react';
 import { mutate } from 'swr';
 import { IN_APP, NATIVE_API } from '../inApp';
 
-// Whether the server can be reached. The device having no network says it
-// can't for sure, having one says nothing, so the app checks the server too
-let online = navigator.onLine;
+// Whether the server can be reached: the device has a network, and the app
+// says the server answers. Either can change without the other saying so, so
+// each is kept and online is both
+let network = navigator.onLine;
+// Outside the app, and in apps too old to say, only the network goes by
+let reachable = true;
+let online = network && reachable;
 const listeners = new Set<() => void>();
 
-const set = (next: boolean) => {
+const update = () => {
+	const next = network && reachable;
 	if (next === online) return;
 	online = next;
 	listeners.forEach((listener) => listener());
@@ -18,26 +23,31 @@ const set = (next: boolean) => {
 // Older apps only know what they check themselves
 const NETWORK_TOLD = IN_APP ? NATIVE_API.then((api) => api >= 4) : Promise.resolve(false);
 
-const network = async () => {
-	if (!navigator.onLine) set(false);
-	// Outside the app the network's all there is to go by
-	else if (!IN_APP) set(true);
+const networkChanged = async () => {
+	network = navigator.onLine;
+	update();
 	if (await NETWORK_TOLD) {
 		const { commands } = await import('../player/bindings');
-		await commands.networkChanged(navigator.onLine);
+		await commands.networkChanged(network);
 	}
 };
-window.addEventListener('online', () => void network().catch(console.error));
-window.addEventListener('offline', () => void network().catch(console.error));
+window.addEventListener('online', () => void networkChanged().catch(console.error));
+window.addEventListener('offline', () => void networkChanged().catch(console.error));
+// Events can be missed while it's hidden, like an app in the background
+document.addEventListener('visibilitychange', () => void (document.hidden || networkChanged().catch(console.error)));
 
 if (IN_APP) {
 	NATIVE_API.then(async (api) => {
 		if (api < 2) return;
 		const { commands, events } = await import('../player/bindings');
-		await events.serverReachable.listen((e) => set(e.payload));
+		await events.serverReachable.listen((e) => {
+			reachable = e.payload;
+			update();
+		});
 		// The app's told first, so what it says next counts the network
 		if (api >= 4) await commands.networkChanged(navigator.onLine);
-		set(await commands.serverReachable());
+		reachable = await commands.serverReachable();
+		update();
 	}).catch(console.error);
 }
 

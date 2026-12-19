@@ -95,6 +95,8 @@ pub struct Reach {
     check: Notify,
     /// As the device sees it, which can't tell whether the server answers
     network: AtomicBool,
+    /// When it last got one, it may take a moment to carry anything
+    network_since: Mutex<Option<Instant>>,
 }
 
 impl Default for Reach {
@@ -103,6 +105,7 @@ impl Default for Reach {
             online: watch::channel(true).0,
             check: Notify::new(),
             network: AtomicBool::new(true),
+            network_since: Mutex::default(),
         }
     }
 }
@@ -123,17 +126,26 @@ impl Reach {
             return;
         }
         if up {
+            *self.network_since.lock().unwrap() = Some(Instant::now());
             self.check();
         } else {
             self.set(false);
         }
     }
 
-    /// The server answered something, so it's there
+    /// Got a network lately, so checks that fail may soon work
+    pub fn network_just_back(&self) -> bool {
+        self.network_since
+            .lock()
+            .unwrap()
+            .is_some_and(|since| since.elapsed() < NETWORK_SETTLES)
+    }
+
+    /// The server answered something, so it's there, and so is a network
+    /// whatever was said last
     pub fn answered(&self) {
-        if self.network() {
-            self.set(true);
-        }
+        self.network.store(true, Ordering::Relaxed);
+        self.set(true);
     }
 
     pub fn subscribe(&self) -> watch::Receiver<bool> {
@@ -155,6 +167,9 @@ impl Reach {
         self.check.notified().await;
     }
 }
+
+/// A network that just came may take this long to carry anything
+const NETWORK_SETTLES: Duration = Duration::from_secs(15);
 
 /// What a proxy in front of the server says when the server's down
 pub fn is_gateway_error(status: StatusCode) -> bool {
@@ -271,17 +286,19 @@ mod tests {
         let reach = Reach::default();
         reach.set_network(false);
         assert!(!reach.online());
-        // Nothing gets through without a network, whatever says otherwise
-        reach.answered();
-        assert!(!reach.online());
         // Back, a check is asked for and the server answering says it's there
         reach.set_network(true);
+        assert!(reach.network_just_back());
         tokio::time::timeout(Duration::from_secs(1), reach.checks())
             .await
             .expect("a check");
         assert!(!reach.online());
         reach.answered();
         assert!(reach.online());
+        // A network that came back unsaid shows by the server answering
+        reach.set_network(false);
+        reach.answered();
+        assert!(reach.online() && reach.network());
     }
 
     #[test]
