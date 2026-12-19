@@ -292,8 +292,16 @@ async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
         return;
     };
     let mut online = reach.subscribe();
+    // What the page was told. Changes made by the checks here are seen at
+    // the top of the loop, not by waiting for them
+    let mut told = *online.borrow();
     loop {
-        let offline = !*online.borrow_and_update();
+        let now = *online.borrow_and_update();
+        if now != told {
+            told = now;
+            tracing::info!("server {}", if now { "back" } else { "unreachable" });
+            crate::ServerReachable(now).emit(&app).ok();
+        }
         let wait = if reach.network_just_back() {
             CHECK_SOON
         } else {
@@ -301,14 +309,11 @@ async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
         };
         tokio::select! {
             _ = reach.checks() => {}
-            _ = tokio::time::sleep(wait), if offline => {}
+            _ = tokio::time::sleep(wait), if !now => {}
             changed = online.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                let now = *online.borrow();
-                tracing::info!("server {}", if now { "back" } else { "unreachable" });
-                crate::ServerReachable(now).emit(&app).ok();
                 continue;
             }
         }
@@ -341,8 +346,19 @@ async fn answers(remote: &Remote) -> bool {
     };
     let request = remote.net.fresh().get(url).send();
     match tokio::time::timeout(Duration::from_secs(6), request).await {
-        Ok(Ok(res)) => !is_gateway_error(res.status()),
-        _ => false,
+        Ok(Ok(res)) if !is_gateway_error(res.status()) => true,
+        Ok(Ok(res)) => {
+            tracing::info!("server check: the proxy said {}", res.status());
+            false
+        }
+        Ok(Err(err)) => {
+            tracing::info!("server check failed: {}", describe(&err));
+            false
+        }
+        Err(_) => {
+            tracing::info!("server check got no answer in time");
+            false
+        }
     }
 }
 

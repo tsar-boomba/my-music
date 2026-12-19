@@ -20,6 +20,8 @@ use tauri_specta::Event;
 #[cfg(desktop)]
 mod cd;
 mod local;
+#[cfg(target_vendor = "apple")]
+mod network;
 
 /// When the app started, for how long starting takes
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1024,6 +1026,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             add_menu(app.handle())?;
             let handle = app.handle();
+            // The OS says when the network goes, the page may not
+            #[cfg(target_vendor = "apple")]
+            network::watch(handle);
             match server(handle) {
                 // Straight away, the page finds out whether the server's there
                 Some(server) => {
