@@ -454,7 +454,9 @@ async fn make_lean(ctx: &Ctx, source: &Asset, input: &Path, work_dir: &Path) -> 
     })
 }
 
-/// Rewrites tags in each of the track's files, uploading changed ones as a new rev
+/// Rewrites tags in each of the track's files that's on disk, uploading changed
+/// ones as a new rev. The rest keep their old tags, only the db has the new
+/// ones. `written_tags` tells which are up to date
 async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> {
     let Some((mut tags, cover_asset_id)) = db_file_tags(&ctx.pool, track_id).await? else {
         return Ok(format!("skipped, track {track_id} is gone"));
@@ -479,13 +481,16 @@ async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String>
             written.push(format!("{} already has them", asset.path));
             continue;
         }
+        let file = work_dir.join(format!("{}", asset.id));
+        let operator = asset.operator(&ctx.pool).await?;
+        if !local::fetch_if_here(&ctx.config, &operator, &asset, &file).await? {
+            written.push(format!("{} left alone, not on disk", asset.path));
+            continue;
+        }
         if !cover_loaded {
             tags.cover = load_cover(ctx, cover_asset_id, work_dir).await?;
             cover_loaded = true;
         }
-
-        let file = work_dir.join(format!("{}", asset.id));
-        download(ctx, &asset, &file).await?;
         let before = media::sha256_file(&file).await?;
         if !write_file_tags(file.clone(), tags.clone()).await? {
             wrote_tags(&ctx.pool, asset.id, asset.rev, &hash).await?;

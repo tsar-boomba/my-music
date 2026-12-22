@@ -22,6 +22,8 @@ pub struct Settings {
     pub write_tags_to_originals: bool,
     /// Disk for files jobs may read again, uploads waiting on jobs can go over
     pub file_cache_gb: u32,
+    /// Backfills that'd download more than this wait to be run by hand
+    pub ask_before_gb: u32,
     pub jobs: JobLimits,
 }
 
@@ -128,6 +130,7 @@ impl Default for Settings {
             transcode: Default::default(),
             write_tags_to_originals: true,
             file_cache_gb: 10,
+            ask_before_gb: 5,
             jobs: Default::default(),
         }
     }
@@ -171,6 +174,7 @@ impl Settings {
             },
             write_tags_to_originals: config.write_tags_to_originals,
             file_cache_gb: Settings::default().file_cache_gb,
+            ask_before_gb: Settings::default().ask_before_gb,
             jobs: JobLimits {
                 transcode: config.transcode.max_concurrent,
                 ..Default::default()

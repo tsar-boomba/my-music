@@ -2,7 +2,13 @@ use axum::{Json, extract};
 use axum_extra::extract::CookieJar;
 use serde::Serialize;
 
-use crate::{ApiError, db, jobs};
+use crate::{
+    ApiError, db,
+    jobs::{
+        self,
+        held::{HeldJobs, held},
+    },
+};
 
 use super::{State, auth::authenticate_admin};
 
@@ -13,6 +19,8 @@ pub struct JobsStatus {
     pub counts: Vec<JobCount>,
     /// Failed for good or retrying, newest first
     pub problems: Vec<JobProblem>,
+    /// Would download a lot, so they wait to be run by hand
+    pub held: Vec<HeldJobs>,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -82,20 +90,37 @@ pub async fn status(
     .await
     .map_err(|e| db::Error::Select("jobs", e))?;
 
-    Ok(Json(JobsStatus { counts, problems }))
+    Ok(Json(JobsStatus {
+        counts,
+        problems,
+        held: held(),
+    }))
 }
 
-/// Queues whatever the library is missing
+/// Queues whatever the library is missing, big downloads wait for `run_held`
 pub async fn backfill(
     extract::State(state): extract::State<State>,
     cookies: CookieJar,
 ) -> Result<(), ApiError> {
     authenticate_admin(&state, &cookies).await?;
+    queue_missing(&state, false).await
+}
+
+/// Queues what backfill held back
+pub async fn run_held(
+    extract::State(state): extract::State<State>,
+    cookies: CookieJar,
+) -> Result<(), ApiError> {
+    authenticate_admin(&state, &cookies).await?;
+    queue_missing(&state, true).await
+}
+
+async fn queue_missing(state: &State, all: bool) -> Result<(), ApiError> {
     let ctx = jobs::Ctx {
         pool: state.sqlite.clone(),
         config: state.config.clone(),
     };
-    jobs::backfill(&ctx)
+    jobs::backfill(&ctx, all)
         .await
         .map_err(|err| std::io::Error::other(format!("{err:?}")))?;
     Ok(())

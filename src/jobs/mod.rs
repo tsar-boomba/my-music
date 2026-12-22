@@ -3,6 +3,7 @@
 mod cover;
 pub mod file_tags;
 mod handlers;
+pub mod held;
 
 pub use handlers::{db_file_tags, write_file_tags};
 pub mod local;
@@ -170,7 +171,7 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
     .await?;
 
     forget_unstored(&ctx).await?;
-    backfill(&ctx).await?;
+    backfill(&ctx, false).await?;
     // Counts what's on disk before jobs add to it
     if let Err(err) = local::prune(&ctx).await {
         tracing::error!("error pruning local files: {err:?}");
@@ -246,19 +247,19 @@ async fn forget_unstored(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Queues whatever work the library is missing, safe to run any time
-pub async fn backfill(ctx: &Ctx) -> Result<()> {
+/// Queues whatever work the library is missing, safe to run any time. Jobs
+/// that'd download a lot wait to be asked for, unless it's `all`
+pub async fn backfill(ctx: &Ctx, all: bool) -> Result<()> {
+    let mut jobs = Vec::new();
     // Not ones still being stored, they have no path yet
     let legacy =
         sqlx::query_scalar!("SELECT id FROM assets WHERE path NOT LIKE 'media/%' AND path != ''")
             .fetch_all(&ctx.pool)
             .await?;
     for asset_id in &legacy {
-        Job::MigrateCopy {
+        jobs.push(Job::MigrateCopy {
             asset_id: *asset_id,
-        }
-        .enqueue(&ctx.pool)
-        .await?;
+        });
     }
 
     let unprobed = sqlx::query_scalar!(
@@ -270,11 +271,9 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
     .fetch_all(&ctx.pool)
     .await?;
     for asset_id in &unprobed {
-        Job::Probe {
+        jobs.push(Job::Probe {
             asset_id: *asset_id,
-        }
-        .enqueue(&ctx.pool)
-        .await?;
+        });
     }
 
     let kbps = i64::from(crate::settings::get().transcode.opus_bitrate_kbps);
@@ -294,11 +293,9 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
     .await?;
     let mut transcodes = 0;
     for r in needs_opus.iter().filter(|r| media::is_lossless(&r.codec)) {
-        Job::Transcode {
+        jobs.push(Job::Transcode {
             track_id: r.track_id,
-        }
-        .enqueue(&ctx.pool)
-        .await?;
+        });
         transcodes += 1;
     }
 
@@ -313,11 +310,9 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
     .fetch_all(&ctx.pool)
     .await?;
     for asset_id in &covers {
-        Job::CoverVariants {
+        jobs.push(Job::CoverVariants {
             asset_id: *asset_id,
-        }
-        .enqueue(&ctx.pool)
-        .await?;
+        });
     }
 
     // Lean copies whose complete file is gone
@@ -357,9 +352,7 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
         })
         .collect();
     for asset in &unlean {
-        Job::LeanCopy { asset_id: asset.id }
-            .enqueue(&ctx.pool)
-            .await?;
+        jobs.push(Job::LeanCopy { asset_id: asset.id });
     }
 
     let unmeasured = sqlx::query_scalar!(
@@ -368,11 +361,12 @@ pub async fn backfill(ctx: &Ctx) -> Result<()> {
     .fetch_all(&ctx.pool)
     .await?;
     for &track_id in &unmeasured {
-        Job::Loudness { track_id }.enqueue(&ctx.pool).await?;
+        jobs.push(Job::Loudness { track_id });
     }
 
+    let held = held::queue(ctx, jobs, all).await?;
     tracing::info!(
-        "backfill queued {} copies, {} probes, {transcodes} transcodes, {} cover sizes, {} lean copies, {} loudness, cleaned {} old ones",
+        "backfill found {} copies, {} probes, {transcodes} transcodes, {} cover sizes, {} lean copies, {} loudness, cleaned {} old ones, {held} wait to be run",
         legacy.len(),
         unprobed.len(),
         covers.len(),

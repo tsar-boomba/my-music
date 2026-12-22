@@ -125,6 +125,40 @@ pub async fn get(config: &Config, asset: &Asset) -> Option<PathBuf> {
     Some(path)
 }
 
+/// (asset id, rev) of every file kept
+pub async fn on_disk(config: &Config) -> FxHashSet<Key> {
+    let mut keys = FxHashSet::default();
+    if let Ok(mut entries) = tokio::fs::read_dir(dir(config)).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            keys.extend(key_of(&entry));
+        }
+    }
+    keys
+}
+
+fn key_of(entry: &tokio::fs::DirEntry) -> Option<Key> {
+    let name = entry.file_name();
+    let (id, rev) = name.to_str()?.split_once('-')?;
+    Some((id.parse().ok()?, rev.parse().ok()?))
+}
+
+/// Copies the asset's file to `dest` if that takes no download, else false
+pub async fn fetch_if_here(
+    config: &Config,
+    operator: &Operator,
+    asset: &Asset,
+    dest: &Path,
+) -> Result<bool> {
+    if operator.info().scheme() == "fs" {
+        fetch(config, operator, asset, dest).await?;
+        return Ok(true);
+    }
+    Ok(match get(config, asset).await {
+        Some(local) => tokio::fs::copy(&local, dest).await.is_ok(),
+        None => false,
+    })
+}
+
 /// Copies the asset's file to `dest`, downloading it if it isn't on disk
 pub async fn fetch(config: &Config, operator: &Operator, asset: &Asset, dest: &Path) -> Result<()> {
     let key = (asset.id, asset.rev);
@@ -217,13 +251,9 @@ pub async fn prune(ctx: &Ctx) -> Result<()> {
         let Ok(meta) = entry.metadata().await else {
             continue;
         };
-        let key = entry.file_name().to_str().and_then(|name| {
-            let (id, rev) = name.split_once('-')?;
-            Some((id.parse().ok()?, rev.parse().ok()?))
-        });
         files.push(Kept {
             path: entry.path(),
-            key,
+            key: key_of(&entry),
             size: meta.len(),
             age: meta.modified()?.elapsed().unwrap_or_default(),
         });
@@ -345,7 +375,11 @@ mod tests {
         };
         operator.write(&asset.path, "song").await.unwrap();
         let dest = tmp.join("in");
+        let here = fetch_if_here(&config, &operator, &asset, &dest).await;
+        assert!(!here.unwrap());
         fetch(&config, &operator, &asset, &dest).await.unwrap();
+        let here = fetch_if_here(&config, &operator, &asset, &dest).await;
+        assert!(here.unwrap());
 
         // Only on disk now, and a job changing its file leaves it alone
         operator.delete(&asset.path).await.unwrap();

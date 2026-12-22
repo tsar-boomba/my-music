@@ -125,10 +125,19 @@ export const Server = () => {
 				onChange={(v) => setForm({ ...form, fileCacheGb: Number(v) || 0 })}
 			/>
 
+			<Title order={4}>Big downloads</Title>
+			<NumberInput
+				label='Ask first over (GB)'
+				description='Work on songs already in the library that would download more than this from storage waits in Jobs until you run it'
+				min={0}
+				value={form.askBeforeGb}
+				onChange={(v) => setForm({ ...form, askBeforeGb: Number(v) || 0 })}
+			/>
+
 			<Title order={4}>Tags</Title>
 			<Switch
 				label='Write tags into original files'
-				description='Transcodes always get them'
+				description='Transcodes always get them. Either way, edits only reach files the server still has on disk, it never downloads a song to tag it'
 				checked={form.writeTagsToOriginals}
 				onChange={(e) => setForm({ ...form, writeTagsToOriginals: e.currentTarget.checked })}
 			/>

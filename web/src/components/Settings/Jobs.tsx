@@ -6,6 +6,7 @@ import { apiFetcher, apiSend } from '../../api';
 import { JobsStatus } from '../../types/JobsStatus';
 import { JobProblem } from '../../types/JobProblem';
 import { LoadError } from '../LoadError';
+import { formatBytes } from '../AddSongModal/uploadMusic';
 
 export const KINDS: Record<string, string> = {
 	probe: 'Reading song details',
@@ -72,6 +73,31 @@ export const Jobs = () => {
 					Retry All
 				</Button>
 			</Group>
+			{data.held.length > 0 && (
+				<Box className={classes.item} w='100%' maw={800}>
+					<Group justify='space-between' wrap='nowrap' align='start'>
+						<Stack gap={2} miw={0}>
+							<Text fw={700}>
+								Waiting for you, downloads up to {formatBytes(data.held.reduce((sum, h) => sum + h.bytes, 0))}{' '}
+								from storage
+							</Text>
+							{data.held.map((h) => (
+								<Text key={h.kind} size='sm' c='dimmed'>
+									{kindLabel(h.kind)}: {h.count}, {formatBytes(h.bytes)}
+								</Text>
+							))}
+						</Stack>
+						<Button
+							size='xs'
+							variant='light'
+							loading={running === '/jobs/run-held'}
+							onClick={run('/jobs/run-held')}
+						>
+							Run
+						</Button>
+					</Group>
+				</Box>
+			)}
 			<Table w='auto'>
 				<Table.Thead>
 					<Table.Tr>

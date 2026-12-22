@@ -153,6 +153,7 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/jobs", get(jobs::status))
         .route("/storage-reads", get(storage_reads))
         .route("/jobs/backfill", post(jobs::backfill))
+        .route("/jobs/run-held", post(jobs::run_held))
         .route("/jobs/retry-failed", post(jobs::retry_failed))
         .route("/jobs/{id}/retry", post(jobs::retry))
         .route("/playlists", get(playlists::list).post(playlists::create))

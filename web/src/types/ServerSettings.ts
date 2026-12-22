@@ -11,4 +11,8 @@ writeTagsToOriginals: boolean,
 /**
  * Disk for files jobs may read again, uploads waiting on jobs can go over
  */
-fileCacheGb: number, jobs: JobLimits, };
+fileCacheGb: number, 
+/**
+ * Backfills that'd download more than this wait to be run by hand
+ */
+askBeforeGb: number, jobs: JobLimits, };
