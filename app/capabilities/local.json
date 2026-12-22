@@ -20,6 +20,8 @@
 		"allow-downloads-originals",
 		"allow-downloaded-tracks",
 		"allow-cached-songs",
+		"allow-song-cache",
+		"allow-set-song-cache",
 		"allow-offline-data",
 		"allow-go-online",
 		"allow-go-offline",

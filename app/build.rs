@@ -15,6 +15,8 @@ fn main() {
             "downloads_originals",
             "downloaded_tracks",
             "cached_songs",
+            "song_cache",
+            "set_song_cache",
             "offline_data",
             "go_online",
             "go_offline",

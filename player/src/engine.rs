@@ -83,16 +83,20 @@ struct Song {
     _preload: Option<Task>,
     /// Pressed but not played (yet)
     prepared: bool,
-    /// Put in the cache
-    cached: bool,
 }
 
 /// For a pressed song, enough to start
 const PREPARE_AHEAD: u64 = 256 * 1024;
 
-async fn open(store: &Cell, net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Store>, FetchError> {
+async fn open(
+    store: &Cell,
+    net: Arc<Net>,
+    url: Url,
+    ahead: u64,
+    cache: Option<Arc<SongCache>>,
+) -> Result<Arc<Store>, FetchError> {
     store
-        .get_or_try_init(|| Store::open(net, url, ahead))
+        .get_or_try_init(|| Store::open(net, url, ahead, cache))
         .await
         .cloned()
 }
@@ -628,7 +632,7 @@ impl Engine {
             }
             self.watch_output();
             self.chain();
-            self.cache_downloaded();
+            self.drop_cached();
             self.track_listening();
             self.observe_listens();
             self.preload();
@@ -828,8 +832,9 @@ impl Engine {
         let store = Cell::default();
         let task = tokio::spawn({
             let (store, net, url) = (store.clone(), self.net.clone(), url.clone());
+            let cache = self.cache.clone();
             async move {
-                if let Err(err) = open(&store, net, url.clone(), PREPARE_AHEAD).await {
+                if let Err(err) = open(&store, net, url.clone(), PREPARE_AHEAD, cache).await {
                     tracing::debug!("preparing {url} failed: {err}");
                 }
             }
@@ -839,31 +844,18 @@ impl Engine {
             store,
             _preload: Some(Task(task)),
             prepared: true,
-            cached: false,
         });
     }
 
-    /// Songs that downloaded in full go in the cache
-    fn cache_downloaded(&mut self) {
-        let Some(cache) = &self.cache else {
-            return;
-        };
-        for song in &mut self.songs {
-            if song.cached {
-                continue;
-            }
-            if let Some(all) = song.store.get().and_then(|store| store.all()) {
-                song.cached = true;
-                cache.save(&song.url, all);
-            }
-        }
-        // Once on disk they play from there, the copy in memory can go
+    /// Songs downloaded in full play from the cache, the copy in memory can go
+    fn drop_cached(&mut self) {
         let playing = self.now.started().and_then(|current| {
             let url = self.queue.current()?.sources.get(current.kind)?;
             self.base.join(url).ok()
         });
-        self.songs
-            .retain(|s| !s.cached || Some(&s.url) == playing.as_ref() || !cache.has(&s.url));
+        self.songs.retain(|s| {
+            Some(&s.url) == playing.as_ref() || !s.store.get().is_some_and(|store| store.kept())
+        });
     }
 
     /// The ui shows what's next, and preloading follows it
@@ -1230,13 +1222,13 @@ impl Engine {
                     store: store.clone(),
                     _preload: None,
                     prepared: false,
-                    cached: false,
                 });
                 store
             }
         };
         let input = Input::Stream {
             net: self.net.clone(),
+            cache: self.cache.clone(),
             store,
             url,
         };
@@ -1723,8 +1715,11 @@ impl Engine {
                     let store = Cell::default();
                     let task = tokio::spawn({
                         let (store, net, url) = (store.clone(), self.net.clone(), url.clone());
+                        let cache = self.cache.clone();
                         async move {
-                            if let Err(err) = open(&store, net, url.clone(), PRELOAD_AHEAD).await {
+                            if let Err(err) =
+                                open(&store, net, url.clone(), PRELOAD_AHEAD, cache).await
+                            {
                                 tracing::debug!("preloading {url} failed: {err}");
                             }
                         }
@@ -1734,7 +1729,6 @@ impl Engine {
                         store,
                         _preload: Some(Task(task)),
                         prepared: false,
-                        cached: false,
                     });
                 }
             }
@@ -1887,6 +1881,7 @@ impl Engine {
 enum Input {
     Stream {
         net: Arc<Net>,
+        cache: Option<Arc<SongCache>>,
         store: Cell,
         url: Url,
     },
@@ -1984,8 +1979,13 @@ async fn decode_inner(
     tx: &mpsc::UnboundedSender<(Slot, Decoded)>,
 ) -> Result<(), Failed> {
     let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
-        Input::Stream { net, store, url } => {
-            let store = open(&store, net, url, AHEAD).await?;
+        Input::Stream {
+            net,
+            cache,
+            store,
+            url,
+        } => {
+            let store = open(&store, net, url, AHEAD, cache).await?;
             store.set_ahead(AHEAD);
             tx.send((slot, Decoded::Downloading(store.clone()))).ok();
             Box::new(store.reader())

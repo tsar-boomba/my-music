@@ -1,7 +1,8 @@
 //! A song streamed over http into a store of downloaded byte ranges.
 //! Readers share the store, so seeking or starting over reuses what's
 //! downloaded, and only missing bytes are fetched, ahead of the reader. In
-//! big pieces with nothing open in between, so the phone's radio can sleep
+//! big pieces with nothing open in between, so the phone's radio can sleep.
+//! Written to the cache as it comes, which also has what memory let go of
 
 use std::{
     collections::BTreeMap,
@@ -15,11 +16,14 @@ use std::{
 use moq_radio::symphonia::core::io::{self as sio, ErrorType, MediaSource, SeekFrom};
 use reqwest::{
     Response, StatusCode, Url,
-    header::{CONTENT_RANGE, RANGE},
+    header::{CONTENT_RANGE, ETAG, RANGE},
 };
 use tokio::{sync::Notify, task::JoinHandle};
 
-use crate::net::{Backoff, Failure, FetchError, Net};
+use crate::{
+    cache::{Partial, Parts, Ranges, SongCache},
+    net::{Backoff, Failure, FetchError, Net},
+};
 
 /// Most downloaded past the reader. A whole lossy song, minutes of flac
 pub const AHEAD: u64 = 10 * 1024 * 1024;
@@ -27,6 +31,8 @@ pub const AHEAD: u64 = 10 * 1024 * 1024;
 pub const PRELOAD_AHEAD: u64 = 4 * 1024 * 1024;
 /// Most kept per song, what's furthest behind goes first
 const KEEP: u64 = 32 * 1024 * 1024;
+/// Read from the cache at once
+const FROM_DISK: u64 = 256 * 1024;
 /// Always kept, it's read again whenever the song is opened
 const HEAD: u64 = 1024 * 1024;
 /// Tries at a request in a row before giving up, phones drop connections
@@ -47,6 +53,8 @@ pub struct Store {
     /// After redirects, e.g. a presigned S3 url, so later requests skip the server
     url: Url,
     pub len: u64,
+    /// Everything downloaded, on disk
+    disk: Option<Arc<Partial>>,
     ahead: AtomicU64,
     state: Mutex<State>,
     /// Bytes arrived, or a download ended
@@ -62,8 +70,6 @@ struct State {
     /// By offset, never overlapping
     chunks: BTreeMap<u64, bytes::Bytes>,
     size: u64,
-    /// Downloaded from the start up to here, with no gap
-    prefix: u64,
     /// Where the latest read was
     reader: u64,
     download: Option<Download>,
@@ -87,8 +93,8 @@ impl Drop for Download {
 }
 
 impl State {
-    /// The end of the downloaded run of bytes `pos` is in
-    fn downloaded_to(&self, pos: u64) -> u64 {
+    /// The end of the run of bytes in memory `pos` is in
+    fn in_memory_to(&self, pos: u64) -> u64 {
         let mut end = match self.chunks.range(..=pos).next_back() {
             Some((&start, chunk)) if pos < start + chunk.len() as u64 => start + chunk.len() as u64,
             _ => return pos,
@@ -109,7 +115,6 @@ impl State {
                 return;
             }
             self.size -= chunk.len() as u64;
-            self.prefix = self.prefix.min(start);
             self.chunks.remove(&start);
         }
     }
@@ -118,12 +123,44 @@ impl State {
 impl Store {
     /// Starts downloading from the beginning, which also says how long it is.
     /// Stays up to `ahead` bytes ahead of reading. Only `ahead` is asked for,
-    /// so the connection is free for the next piece instead of hung up on
-    pub async fn open(net: Arc<Net>, url: Url, ahead: u64) -> Result<Arc<Self>, FetchError> {
+    /// so the connection is free for the next piece instead of hung up on.
+    /// Goes on from the parts in `cache`, if they're still of the same file
+    pub async fn open(
+        net: Arc<Net>,
+        url: Url,
+        ahead: u64,
+        cache: Option<Arc<SongCache>>,
+    ) -> Result<Arc<Self>, FetchError> {
+        let mut parts = cache.as_ref().and_then(|c| c.parts(&url));
         let mut tries = 1;
-        let res = loop {
-            match request(&net, &url, 0, Some(ahead), tries > 1).await {
-                Ok(res) => break res,
+        let (res, from) = loop {
+            // The first byte missing. There's always a request, to see it hasn't changed
+            let from = parts
+                .as_ref()
+                .map_or(0, |p| p.ranges.end_of(0).min(p.len - 1));
+            // Enough is there to start, just look
+            let to = if from >= ahead { from + 1 } else { ahead };
+            match request(&net, &url, from, Some(to), tries > 1).await {
+                Ok(res) => {
+                    let same = parts
+                        .as_ref()
+                        .is_some_and(|p| total(&res) == Some(p.len) && etag(&res) == p.etag);
+                    if !same {
+                        parts = None;
+                    }
+                    if same || from == 0 {
+                        break (res, from);
+                    }
+                    // All of it when the server ignored the range
+                    if res.status() == StatusCode::OK {
+                        break (res, 0);
+                    }
+                }
+                // It may be shorter now
+                Err(err) if parts.is_some() && !err.transient() => {
+                    tracing::debug!("not going on with {url}: {err}");
+                    parts = None;
+                }
                 Err(err) if err.transient() && tries < TRIES => {
                     tracing::debug!("opening {url} failed, try {tries}: {err}");
                     backoff(tries).await;
@@ -132,20 +169,21 @@ impl Store {
                 Err(err) => return Err(err),
             }
         };
-        let total = res
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit('/').next())
-            .and_then(|v| v.parse::<u64>().ok());
-        let len = total.or(res.content_length()).ok_or_else(|| {
+        let len = total(&res).or(res.content_length()).ok_or_else(|| {
             FetchError::new(
                 Failure::Refused,
                 "the server didn't say how long the song is",
             )
         })?;
+        let parts = parts.unwrap_or_else(|| Parts {
+            len,
+            etag: etag(&res),
+            ranges: Ranges::default(),
+        });
+        let disk = cache.and_then(|c| c.partial(&url, parts)).map(Arc::new);
         let store = Arc::new(Self {
             net,
+            disk,
             origin: url,
             url: res.url().clone(),
             len,
@@ -156,7 +194,7 @@ impl Store {
             wanted: AtomicBool::new(true),
         });
         let mut state = store.state.lock().unwrap();
-        state.download = Some(store.spawn_download(&mut state, 0, Some(res)));
+        state.download = Some(store.spawn_download(&mut state, from, Some(res)));
         drop(state);
         Ok(store)
     }
@@ -189,26 +227,61 @@ impl Store {
     /// Downloaded past the reader, up to here
     pub fn downloaded_to(&self) -> u64 {
         let state = self.state.lock().unwrap();
-        state.downloaded_to(state.reader)
+        self.run_end(&state, state.reader)
     }
 
     /// The end of the downloaded run `pos` is in
     pub fn downloaded_from(&self, pos: u64) -> u64 {
-        self.state.lock().unwrap().downloaded_to(pos)
+        self.run_end(&self.state.lock().unwrap(), pos)
     }
 
-    /// The whole song, once it's all downloaded and none was let go
-    pub fn all(&self) -> Option<Vec<bytes::Bytes>> {
-        let state = self.state.lock().unwrap();
-        if state.prefix < self.len {
-            return None;
+    /// The same, in memory or on disk
+    fn run_end(&self, state: &State, pos: u64) -> u64 {
+        let mut end = pos;
+        loop {
+            let mut next = state.in_memory_to(end);
+            if let Some(disk) = &self.disk {
+                next = disk.end_of(next);
+            }
+            if next == end {
+                return end;
+            }
+            end = next;
         }
-        Some(state.chunks.values().cloned().collect())
+    }
+
+    /// Where downloaded bytes start, from `at` on
+    fn next_downloaded(&self, state: &State, at: u64) -> Option<u64> {
+        let memory = state.chunks.range(at..).next().map(|(&start, _)| start);
+        let disk = self.disk.as_ref().and_then(|d| d.next_from(at));
+        memory.into_iter().chain(disk).min()
+    }
+
+    /// Puts a piece from disk in memory. False if it isn't there
+    fn load(&self, pos: u64) -> bool {
+        let Some(mut bytes) = self.disk.as_ref().and_then(|d| d.read(pos, FROM_DISK)) else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.in_memory_to(pos) > pos {
+            return true;
+        }
+        if let Some((&next, _)) = state.chunks.range(pos..).next() {
+            bytes.truncate((next - pos) as usize);
+        }
+        state.size += bytes.len() as u64;
+        state.chunks.insert(pos, bytes.into());
+        true
+    }
+
+    /// Whether it's a whole song in the cache now
+    pub fn kept(&self) -> bool {
+        self.disk.as_ref().is_some_and(|d| d.is_whole())
     }
 
     /// Makes sure the bytes after `pos`'s downloaded run are coming
     fn keep_downloading(self: &Arc<Self>, state: &mut State, pos: u64) {
-        let end = state.downloaded_to(pos);
+        let end = self.run_end(state, pos);
         if end >= self.len || end - pos >= self.ahead.load(Ordering::Relaxed) {
             return;
         }
@@ -274,6 +347,16 @@ async fn request(
     Ok(res)
 }
 
+/// How long the whole song is, from a ranged response
+fn total(res: &Response) -> Option<u64> {
+    let range = res.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    range.rsplit('/').next()?.parse().ok()
+}
+
+fn etag(res: &Response) -> Option<String> {
+    Some(res.headers().get(ETAG)?.to_str().ok()?.to_string())
+}
+
 /// Where a ranged response ends
 fn range_end(res: &Response) -> Option<u64> {
     let range = res.headers().get(CONTENT_RANGE)?.to_str().ok()?;
@@ -322,10 +405,14 @@ async fn download(
                     let Some(store) = store.upgrade() else {
                         return;
                     };
-                    let reader = store.state.lock().unwrap().reader;
+                    let (reader, next) = {
+                        let state = store.state.lock().unwrap();
+                        (state.reader, store.next_downloaded(&state, at))
+                    };
                     let ahead = store.ahead.load(Ordering::Relaxed);
                     if at < reader + ahead / 2 {
-                        break (reader + ahead).min(len);
+                        // Not what's there already
+                        break (reader + ahead).min(next.unwrap_or(len)).min(len);
                     }
                     drop(store);
                     room.await;
@@ -394,7 +481,8 @@ async fn download(
                 return;
             }
             // Stop at the end, or where downloaded bytes start
-            let next = state.chunks.range(at..).next().map(|(&start, _)| start);
+            let next = store.next_downloaded(&state, at);
+            let mut got = None;
             // The piece asked for came, maybe not all of the song
             let piece_done = chunk.is_none();
             let mut finished = piece_done && (at >= len || next == Some(at));
@@ -409,9 +497,7 @@ async fn download(
                     tries = 0;
                     state.size += bytes.len() as u64;
                     state.chunks.insert(at, bytes.clone());
-                    while let Some(chunk) = state.chunks.get(&state.prefix) {
-                        state.prefix += chunk.len() as u64;
-                    }
+                    got = Some((at, bytes.clone()));
                     at += bytes.len() as u64;
                 }
             }
@@ -422,12 +508,24 @@ async fn download(
             }
             drop(state);
             store.arrived.notify_one();
+            if let Some(disk) = &store.disk {
+                let disk = disk.clone();
+                if got.is_some_and(|(at, bytes)| disk.write(at, &bytes)) {
+                    tokio::task::spawn_blocking(move || disk.finish());
+                } else if finished {
+                    tokio::task::spawn_blocking(move || disk.save());
+                }
+            }
             if finished {
                 return;
             }
             if piece_done {
                 break;
             }
+        }
+        // Waiting for the reader now, and the app may be gone before it's dropped
+        if let Some(disk) = store.upgrade().and_then(|s| s.disk.clone()) {
+            tokio::task::spawn_blocking(move || disk.save());
         }
     }
 }
@@ -475,6 +573,15 @@ impl sio::Read for Reader {
                     drop(state);
                     store.taken.notify_one();
                     return Ok(n);
+                }
+                if store
+                    .disk
+                    .as_ref()
+                    .is_some_and(|d| d.end_of(self.pos) > self.pos)
+                {
+                    drop(state);
+                    store.load(self.pos);
+                    continue;
                 }
                 match state.error.take() {
                     // Waited out while playing, what's decoded ahead plays meanwhile
@@ -607,6 +714,7 @@ mod tests {
             origin: url.clone(),
             url,
             len: BODY.len() as u64,
+            disk: None,
             ahead: AtomicU64::new(ahead),
             state: Mutex::new(State {
                 error,
@@ -676,8 +784,137 @@ mod tests {
             }
         });
         let net = Arc::new(Net::new(reqwest::Client::new));
-        let err = Store::open(net, url, AHEAD).await.err().unwrap();
+        let err = Store::open(net, url, AHEAD, None).await.err().unwrap();
         assert_eq!(err.failure, Failure::Gone);
         assert_eq!(tries.load(Ordering::Relaxed), 1);
+    }
+
+    /// Serves `body` with this etag, noting ranges asked for
+    async fn versioned(body: Vec<u8>, etag: Arc<Mutex<&'static str>>) -> (Url, Asked) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/song", listener.local_addr().unwrap())).unwrap();
+        let asked = Asked::default();
+        let (log, body) = (asked.clone(), Arc::new(body));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let range = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .unwrap();
+                let (from, to) = range.split_once('-').unwrap();
+                let from: usize = from.parse().unwrap();
+                let to = to.parse().unwrap_or(usize::MAX).min(body.len() - 1);
+                log.lock().unwrap().push((from, to));
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\netag: {}\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{to}/{}\r\nconnection: close\r\n\r\n",
+                    etag.lock().unwrap(),
+                    to - from + 1,
+                    body.len()
+                );
+                let body = body.clone();
+                tokio::spawn(async move {
+                    socket.write_all(head.as_bytes()).await.ok();
+                    socket.write_all(&body[from..=to]).await.ok();
+                });
+            }
+        });
+        (url, asked)
+    }
+
+    fn song_cache(name: &str) -> Arc<SongCache> {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        Arc::new(SongCache::new(dir, u64::MAX))
+    }
+
+    async fn read_from(store: &Arc<Store>, at: u64, n: usize) -> Vec<u8> {
+        let mut reader = store.reader();
+        reader.pos = at;
+        let mut got = vec![0; n];
+        let mut done = 0;
+        while done < n {
+            done += reader.read(&mut got[done..]).await.expect("downloads");
+        }
+        got
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it never happened");
+    }
+
+    #[tokio::test]
+    async fn a_skipped_song_goes_on_where_it_was() {
+        let etag = Arc::new(Mutex::new("1"));
+        let (url, asked) = versioned(BODY.to_vec(), etag.clone()).await;
+        let cache = song_cache("skipped");
+        let open = async |ahead| {
+            let net = Arc::new(Net::new(reqwest::Client::new));
+            Store::open(net, url.clone(), ahead, Some(cache.clone()))
+                .await
+                .unwrap()
+        };
+        let store = open(8).await;
+        until(|| store.downloaded_from(0) == 8).await;
+        until(|| cache.parts(&url).is_some()).await;
+        drop(store);
+
+        // The rest only, then it's a whole song
+        asked.lock().unwrap().clear();
+        let store = open(1000).await;
+        assert_eq!(read_from(&store, 0, BODY.len()).await, BODY);
+        assert_eq!(*asked.lock().unwrap(), [(8, BODY.len() - 1)]);
+        until(|| store.kept()).await;
+        assert_eq!(std::fs::read(cache.get(&url).unwrap()).unwrap(), BODY);
+        std::fs::remove_dir_all(cache.get(&url).unwrap().parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn parts_of_an_edited_song_arent_used() {
+        let etag = Arc::new(Mutex::new("1"));
+        let (url, asked) = versioned(BODY.to_vec(), etag.clone()).await;
+        let cache = song_cache("edited");
+        let net = || Arc::new(Net::new(reqwest::Client::new));
+        let store = Store::open(net(), url.clone(), 8, Some(cache.clone())).await;
+        let store = store.unwrap();
+        until(|| cache.parts(&url).is_some()).await;
+        drop(store);
+        *etag.lock().unwrap() = "2";
+        asked.lock().unwrap().clear();
+        let store = Store::open(net(), url.clone(), 1000, Some(cache.clone())).await;
+        let store = store.unwrap();
+        assert_eq!(read_from(&store, 0, BODY.len()).await, BODY);
+        assert_eq!(asked.lock().unwrap().last(), Some(&(0, BODY.len() - 1)));
+    }
+
+    #[tokio::test]
+    async fn big_and_seeked_songs_are_kept() {
+        let body: Vec<u8> = (0..KEEP as usize + 9_000_000)
+            .map(|i| (i / 999) as u8)
+            .collect();
+        let (url, asked) = versioned(body.clone(), Arc::new(Mutex::new("1"))).await;
+        let cache = song_cache("big");
+        let net = Arc::new(Net::new(reqwest::Client::new));
+        let store = Store::open(net, url.clone(), AHEAD, Some(cache.clone())).await;
+        let store = store.unwrap();
+        // The end first, then from the start up to it
+        let last = body.len() - 1000;
+        assert!(read_from(&store, last as u64, 1000).await == body[last..]);
+        assert!(read_from(&store, 0, body.len()).await == body);
+        until(|| store.kept()).await;
+        assert!(std::fs::read(cache.get(&url).unwrap()).unwrap() == body);
+        // Memory let go of this, disk has it
+        asked.lock().unwrap().clear();
+        assert!(read_from(&store, 2_000_000, 5000).await == body[2_000_000..2_005_000]);
+        assert!(asked.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(cache.get(&url).unwrap().parent().unwrap()).ok();
     }
 }

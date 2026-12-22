@@ -261,13 +261,19 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
     ));
     let reach = Arc::new(Reach::default());
     let net = Arc::new(Net::new(Remote::client_maker(&server, &session)).sharing(reach.clone()));
-    let cache = Cache {
-        dir: app
-            .path()
+    let covers = app.path().app_data_dir().ok().map(|d| d.join("covers"));
+    #[cfg(target_os = "ios")]
+    if let Some(dir) = &covers {
+        std::fs::create_dir_all(dir).ok();
+        crate::exclude_from_backup(dir);
+    }
+    let cache = Cache::new(
+        app.path()
             .app_cache_dir()
             .ok()
             .map(|d| d.join("http").join(&key)),
-    };
+        covers.map(|d| d.join(&key)),
+    );
     let made = Arc::new(Remote {
         server,
         session,
@@ -800,7 +806,8 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
             .any(|(name, v)| name == "cache-control" && v.contains("immutable")),
         headers,
     };
-    if get && status.is_success() && (meta.immutable || meta.etag.is_some()) {
+    // Not a part of one
+    if get && status == reqwest::StatusCode::OK && (meta.immutable || meta.etag.is_some()) {
         remote.cache.put(&path, &meta, &body).await;
     }
     meta.response(body)
@@ -898,43 +905,94 @@ impl Meta {
     }
 }
 
+/// Covers kept, a big library's worth of small ones
+const MAX_COVERS: u64 = 500_000_000;
+/// Written between looks at how much there is
+const COVERS_CHECK: u64 = 20_000_000;
+
 /// Responses the server lets be kept: unchanging ones as they are, ones with
 /// an ETag until the server says they changed
 struct Cache {
+    /// One login's, the OS may clear it
     dir: Option<PathBuf>,
+    /// Unchanging ones, covers. Every login on a server has the same library,
+    /// so they stay when it changes
+    covers: Option<PathBuf>,
+    /// Bytes of covers written since it last made room, None before the first time
+    written: Mutex<Option<u64>>,
+}
+
+fn kept_files(dir: &Path, key: &str) -> (PathBuf, PathBuf) {
+    let mut hasher = std::hash::DefaultHasher::new();
+    key.hash(&mut hasher);
+    let name = format!("{:016x}", hasher.finish());
+    (
+        dir.join(format!("{name}.json")),
+        dir.join(format!("{name}.body")),
+    )
 }
 
 impl Cache {
-    fn files(&self, key: &str) -> Option<(PathBuf, PathBuf)> {
-        let mut hasher = std::hash::DefaultHasher::new();
-        key.hash(&mut hasher);
-        let name = format!("{:016x}", hasher.finish());
-        let dir = self.dir.as_ref()?;
-        Some((
-            dir.join(format!("{name}.json")),
-            dir.join(format!("{name}.body")),
-        ))
+    fn new(dir: Option<PathBuf>, covers: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            covers,
+            written: Mutex::new(None),
+        }
     }
 
     async fn get(&self, key: &str) -> Option<(Meta, Vec<u8>)> {
-        let (meta, body) = self.files(key)?;
-        let meta = serde_json::from_slice(&tokio::fs::read(meta).await.ok()?).ok()?;
-        Some((meta, tokio::fs::read(body).await.ok()?))
+        for dir in [&self.covers, &self.dir].into_iter().flatten() {
+            let (meta_file, body_file) = kept_files(dir, key);
+            let Ok(meta) = tokio::fs::read(&meta_file).await else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_slice::<Meta>(&meta) else {
+                continue;
+            };
+            let Ok(body) = tokio::fs::read(&body_file).await else {
+                continue;
+            };
+            if meta.immutable {
+                // Seen now, so it goes later
+                tokio::task::spawn_blocking(move || touch(&body_file));
+            }
+            return Some((meta, body));
+        }
+        None
     }
 
     /// Body first, a meta file means it's whole
     async fn put(&self, key: &str, meta: &Meta, body: &[u8]) {
-        let Some((meta_file, body_file)) = self.files(key) else {
+        let dir = if meta.immutable {
+            &self.covers
+        } else {
+            &self.dir
+        };
+        let Some(dir) = dir else {
             return;
         };
+        let (meta_file, body_file) = kept_files(dir, key);
         let written = async {
-            tokio::fs::create_dir_all(body_file.parent().expect("in a dir")).await?;
+            tokio::fs::create_dir_all(dir).await?;
             tokio::fs::write(&body_file, body).await?;
             tokio::fs::write(&meta_file, serde_json::to_vec(meta).unwrap_or_default()).await
         };
         if let Err(err) = written.await {
             tracing::warn!("couldn't keep {key}: {err}");
         }
+        if meta.immutable && self.time_to_make_room(body.len() as u64) {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || make_room(&dir, MAX_COVERS));
+        }
+    }
+
+    fn time_to_make_room(&self, wrote: u64) -> bool {
+        let mut written = self.written.lock().unwrap();
+        let total = written.map(|w| w + wrote);
+        let now = total.is_none_or(|w| w >= COVERS_CHECK);
+        *written = Some(if now { 0 } else { total.unwrap_or(0) });
+        now
     }
 
     /// Another login's, so none of it's this one's
@@ -942,5 +1000,81 @@ impl Cache {
         if let Some(dir) = &self.dir {
             let _ = tokio::fs::remove_dir_all(dir).await;
         }
+    }
+}
+
+/// Once a day is enough to tell what's not looked at any more
+fn touch(file: &Path) {
+    let old = std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| {
+            at.elapsed()
+                .is_ok_and(|e| e > Duration::from_secs(24 * 60 * 60))
+        });
+    if old && let Ok(file) = std::fs::File::options().append(true).open(file) {
+        file.set_modified(std::time::SystemTime::now()).ok();
+    }
+}
+
+/// Covers not seen for longest go until the rest fit
+fn make_room(dir: &Path, max: u64) {
+    let mut bodies: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "body"))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = bodies.iter().map(|(_, len, _)| len).sum();
+    bodies.sort();
+    for (_, len, body) in bodies {
+        if total <= max {
+            break;
+        }
+        std::fs::remove_file(body.with_extension("json")).ok();
+        if std::fs::remove_file(&body).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(immutable: bool) -> Meta {
+        Meta {
+            status: 200,
+            etag: None,
+            immutable,
+            headers: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn covers_outlive_the_login() {
+        let dir = std::env::temp_dir().join(format!("app-cache-{}", std::process::id()));
+        let covers = dir.join("covers");
+        let cache = Cache::new(Some(dir.join("http")), Some(covers.clone()));
+        cache.put("/api/assets/1", &meta(true), b"cover").await;
+        cache.put("/api/library", &meta(false), b"library").await;
+        assert_eq!(cache.get("/api/library").await.unwrap().1, b"library");
+        cache.clear().await;
+        assert!(cache.get("/api/library").await.is_none());
+        assert_eq!(cache.get("/api/assets/1").await.unwrap().1, b"cover");
+
+        // The one not seen for longest goes
+        cache.put("/api/assets/2", &meta(true), b"other").await;
+        let (_, first) = kept_files(&covers, "/api/assets/1");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(1000);
+        let file = std::fs::File::options().append(true).open(first).unwrap();
+        file.set_modified(long_ago).unwrap();
+        make_room(&covers, 5);
+        assert!(cache.get("/api/assets/1").await.is_none());
+        assert_eq!(cache.get("/api/assets/2").await.unwrap().1, b"other");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

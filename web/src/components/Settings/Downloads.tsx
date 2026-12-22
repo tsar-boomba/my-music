@@ -1,11 +1,69 @@
-import { ActionIcon, Button, Group, Loader, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
+import { ActionIcon, Button, Group, Loader, NumberInput, SegmentedControl, Stack, Switch, Text } from '@mantine/core';
 import { useEffect, useState } from 'react';
 import { TbX } from 'react-icons/tb';
+import { NATIVE_API } from '../../inApp';
 import { useLibrary } from '../../utils/maps';
 import { useOnline } from '../../utils/online';
 import { usePlaylists } from '../../utils/playlists';
 import { confirmRemoveDownload } from '../DownloadButton';
 import { Pin, downloadSize, formatSize, isPinned, setOriginals, setPinned, syncDownloads, useDownloads } from '../../utils/downloads';
+
+/** How much of what's streamed is kept. Nothing in apps from before it could change */
+const StreamedSongs = () => {
+	const [size, setSize] = useState<{ used: number; max: number } | null>(null);
+	const [gb, setGb] = useState<number | string>('');
+	const [error, setError] = useState('');
+
+	const load = async () => {
+		if ((await NATIVE_API) < 5) return;
+		const { commands } = await import('../../player/bindings');
+		const size = await commands.songCache();
+		setSize(size);
+		setGb(Math.round(size.max / 1e9));
+	};
+	useEffect(() => {
+		load().catch(console.error);
+	}, []);
+	if (!size) return null;
+
+	const save = async () => {
+		setError('');
+		try {
+			const { commands } = await import('../../player/bindings');
+			await commands.setSongCache(Number(gb));
+			await load();
+		} catch (e) {
+			setError(e instanceof Error ? e.message : String(e));
+		}
+	};
+	const changed = gb !== '' && Number(gb) !== Math.round(size.max / 1e9);
+
+	return (
+		<Stack gap={4} mt='sm' align='center'>
+			<Group align='end' gap='xs'>
+				<NumberInput
+					label='Keep streamed songs, up to (GB)'
+					min={1}
+					max={1000}
+					allowDecimal={false}
+					value={gb}
+					onChange={setGb}
+				/>
+				<Button variant='light' disabled={!changed} onClick={save}>
+					Save
+				</Button>
+			</Group>
+			<Text size='sm' c='dimmed' ta='center'>
+				{formatSize(size.used)} kept. Songs you've played start again without downloading, the ones played longest ago go first
+			</Text>
+			{error && (
+				<Text size='sm' c='red'>
+					{error}
+				</Text>
+			)}
+		</Stack>
+	);
+};
 
 /** What's kept on this device. Only in the app */
 export const Downloads = () => {
@@ -99,6 +157,7 @@ export const Downloads = () => {
 				Sizes are for what's kept. Opus is much smaller. Originals are lossless when uploaded that way, songs without opus are always
 				downloaded as originals
 			</Text>
+			<StreamedSongs />
 			{!!kept.length && (
 				<Stack gap={4} w='100%' mt='sm'>
 					<Text fw={600}>Kept</Text>

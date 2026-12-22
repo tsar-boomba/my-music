@@ -32,7 +32,7 @@ use axum_extra::extract::CookieJar;
 use headers::HeaderMapExt;
 use http::{
     HeaderMap, StatusCode,
-    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, LOCATION},
+    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG, LOCATION},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
@@ -303,6 +303,8 @@ async fn serve_asset(
     let mut builder = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, &asset.mime_type)
+        // So clients can go on with a file they have part of
+        .header(ETAG, format!("\"{}-{}\"", asset.id, asset.rev))
         .header(ACCEPT_RANGES, "bytes");
 
     if status == StatusCode::PARTIAL_CONTENT {

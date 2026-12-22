@@ -28,6 +28,9 @@ export const commands = {
 	downloadedTracks: (options?: InvokeOptions) => __TAURI_INVOKE<number[]>("downloaded_tracks", undefined, options),
 	/**  Songs kept from streaming, as the page asks for them: the server's path and query */
 	cachedSongs: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("cached_songs", undefined, options),
+	songCache: (options?: InvokeOptions) => __TAURI_INVOKE<SongCacheSize>("song_cache", undefined, options),
+	/**  Songs over the new limit go right away */
+	setSongCache: (gb: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_song_cache", { gb }, options),
 	/**  What's saved for offline: library, playlists or user, as JSON */
 	offlineData: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("offline_data", { name }, options),
 	/**  Back to the server's page, if it can be reached */
@@ -377,6 +380,12 @@ export type ServerSetup = {
 	server: string | null,
 	/**  It couldn't be reached and nothing's downloaded to play offline */
 	unreachable: boolean,
+};
+
+/**  Songs kept from streaming, in bytes */
+export type SongCacheSize = {
+	used: number,
+	max: number,
 };
 
 export type SourceKind = "original" | "opus";

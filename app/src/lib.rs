@@ -37,7 +37,7 @@ const WINDOW: &str = "main";
 /// 2: says whether the server can be reached, and serves what's kept while it can't
 /// 3: lists the songs kept from streaming
 /// 4: told when the device's network comes and goes
-const NATIVE_API: u32 = 4;
+const NATIVE_API: u32 = 5;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -91,6 +91,8 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     downloads_originals,
                     downloaded_tracks,
                     cached_songs,
+                    song_cache,
+                    set_song_cache,
                     offline_data,
                     go_online,
                     go_offline,
@@ -233,6 +235,8 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-downloads-originals")
         .permission("allow-downloaded-tracks")
         .permission("allow-cached-songs")
+        .permission("allow-song-cache")
+        .permission("allow-set-song-cache")
         .permission("allow-offline-data")
         .permission("allow-server-reachable")
         .permission("allow-network-changed")
@@ -555,6 +559,61 @@ async fn cached_songs(
             None => url.path().to_string(),
         })
         .collect())
+}
+
+/// Songs kept from streaming, in bytes
+#[derive(Serialize, Deserialize, specta::Type)]
+struct SongCacheSize {
+    #[specta(type = specta_typescript::Number)]
+    used: u64,
+    #[specta(type = specta_typescript::Number)]
+    max: u64,
+}
+
+fn song_cache_path(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join("song-cache.json"))
+}
+
+/// Set in the settings, else the default for the device
+fn song_cache_max(app: &AppHandle) -> u64 {
+    song_cache_path(app)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(my_music_player::cache::DEFAULT_MAX)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn song_cache(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+) -> Result<SongCacheSize, String> {
+    let native = native(&app, &window, &state, false).await?;
+    Ok(SongCacheSize {
+        used: native.cache.as_ref().map_or(0, |c| c.used()),
+        max: song_cache_max(&app),
+    })
+}
+
+/// Songs over the new limit go right away
+#[tauri::command]
+#[specta::specta]
+async fn set_song_cache(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+    gb: u32,
+) -> Result<(), String> {
+    let max = u64::from(gb) * 1_000_000_000;
+    let path = song_cache_path(&app).ok_or("no config dir")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(path, max.to_string()).map_err(|e| e.to_string())?;
+    let native = native(&app, &window, &state, false).await?;
+    if let Some(cache) = &native.cache {
+        cache.set_max(max);
+    }
+    Ok(())
 }
 
 /// The webview's cookies for `host`, as a Cookie header. Matched here since
@@ -907,7 +966,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         .path()
         .app_cache_dir()
         .ok()
-        .map(|dir| Arc::new(SongCache::new(dir.join("songs"))));
+        .map(|dir| Arc::new(SongCache::new(dir.join("songs"), song_cache_max(app))));
     let player = Player::spawn(
         Net::new(make_client).sharing(remote.reach.clone()),
         server.clone(),
