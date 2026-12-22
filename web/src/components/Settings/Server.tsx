@@ -116,6 +116,15 @@ export const Server = () => {
 				/>
 			))}
 
+			<Title order={4}>Files kept on disk</Title>
+			<NumberInput
+				label='Limit (GB)'
+				description='Saves downloading them from storage again. New uploads can go over until their jobs are done, 0 keeps only those'
+				min={0}
+				value={form.fileCacheGb}
+				onChange={(v) => setForm({ ...form, fileCacheGb: Number(v) || 0 })}
+			/>
+
 			<Title order={4}>Tags</Title>
 			<Switch
 				label='Write tags into original files'

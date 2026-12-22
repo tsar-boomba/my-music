@@ -2,8 +2,6 @@ use std::path::Path;
 
 use axum::body::Bytes;
 use color_eyre::eyre::{Result, bail, eyre};
-use futures::TryStreamExt;
-use tokio::io::AsyncWriteExt;
 
 use super::{
     Ctx, Job, cover, delete_blob_later,
@@ -29,7 +27,7 @@ pub async fn run(ctx: &Ctx, job: &Job, work_dir: &Path) -> Result<String> {
             ref backend,
             ref path,
         } => delete_blob(ctx, backend, path).await,
-        Job::CoverVariants { asset_id } => cover_variants(ctx, asset_id).await,
+        Job::CoverVariants { asset_id } => cover_variants(ctx, asset_id, work_dir).await,
         Job::TrackCover { track_id } => track_cover(ctx, track_id, work_dir).await,
     }
 }
@@ -271,7 +269,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
     let output = work_dir.join("out.m4a");
     media::encode_opus_mp4(&input, &output, kbps).await?;
     // The DB may have been edited since upload
-    if let Some(tags) = load_file_tags(ctx, track_id).await? {
+    if let Some(tags) = load_file_tags(ctx, track_id, work_dir).await? {
         write_file_tags(output.clone(), tags).await?;
     }
 
@@ -326,6 +324,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
             "discarded, track {track_id} was deleted while encoding"
         ));
     }
+    local::offer(&ctx.config, asset.id, asset.rev, &output).await;
     // From the file here rather than downloading it again
     let lean = match Asset::get_by_id(asset.id, &ctx.pool).await? {
         Some(stored) => make_lean(ctx, &stored, &output, work_dir).await,
@@ -451,7 +450,7 @@ async fn make_lean(ctx: &Ctx, source: &Asset, input: &Path, work_dir: &Path) -> 
 
 /// Rewrites tags in each of the track's files, uploading changed ones as a new rev
 async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> {
-    let Some(tags) = load_file_tags(ctx, track_id).await? else {
+    let Some(tags) = load_file_tags(ctx, track_id, work_dir).await? else {
         return Ok(format!("skipped, track {track_id} is gone"));
     };
 
@@ -482,11 +481,7 @@ async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String>
 
         let new_path = replace_data(ctx, &asset, &file).await?;
         // Its other jobs, like the transcode, read the new one
-        if local::get(&ctx.config, &asset).await.is_some()
-            && let Err(err) = local::keep(&ctx.config, asset.id, asset.rev + 1, &file).await
-        {
-            tracing::warn!("couldn't keep asset {} for its jobs: {err:?}", asset.id);
-        }
+        local::replace(&ctx.config, &asset, &file).await;
         written.push(format!("{} -> {new_path}", asset.path));
     }
 
@@ -600,7 +595,7 @@ async fn track_cover(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String
 }
 
 /// Stores each size, or points it at the original when that's small enough
-async fn cover_variants(ctx: &Ctx, asset_id: i64) -> Result<String> {
+async fn cover_variants(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
     let Some(asset) = Asset::get_by_id(asset_id, &ctx.pool).await? else {
         return Ok("skipped, asset is gone".into());
     };
@@ -618,12 +613,9 @@ async fn cover_variants(ctx: &Ctx, asset_id: i64) -> Result<String> {
         return Ok(format!("skipped, asset {asset_id} has every size"));
     }
 
-    let data = asset
-        .operator(&ctx.pool)
-        .await?
-        .read(&asset.path)
-        .await?
-        .to_vec();
+    let input = work_dir.join("in");
+    download(ctx, &asset, &input).await?;
+    let data = tokio::fs::read(&input).await?;
     let rendered = {
         let sizes = sizes.clone();
         tokio::task::spawn_blocking(move || cover::render(&data, &sizes)).await?
@@ -693,15 +685,16 @@ async fn delete_blob(ctx: &Ctx, backend: &str, path: &str) -> Result<String> {
 }
 
 /// What the DB says the track's files should be tagged with
-async fn load_file_tags(ctx: &Ctx, track_id: i64) -> Result<Option<FileTags>> {
+async fn load_file_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<Option<FileTags>> {
     let Some((mut tags, cover_asset_id)) = db_file_tags(&ctx.pool, track_id).await? else {
         return Ok(None);
     };
     tags.cover = match cover_asset_id {
         Some(id) => match Asset::get_by_id(id, &ctx.pool).await? {
             Some(asset) => {
-                let data = asset.operator(&ctx.pool).await?.read(&asset.path).await?;
-                Some((data.to_vec(), asset.mime_type))
+                let file = work_dir.join("cover");
+                download(ctx, &asset, &file).await?;
+                Some((tokio::fs::read(&file).await?, asset.mime_type))
             }
             None => None,
         },
@@ -768,19 +761,8 @@ pub async fn write_file_tags(file: std::path::PathBuf, tags: FileTags) -> Result
 }
 
 async fn download(ctx: &Ctx, asset: &Asset, dest: &Path) -> Result<()> {
-    // Just uploaded, still on disk
-    if let Some(local) = local::get(&ctx.config, asset).await {
-        tokio::fs::copy(&local, dest).await?;
-        return Ok(());
-    }
-    let reader = asset.operator(&ctx.pool).await?.reader(&asset.path).await?;
-    let mut stream = reader.into_bytes_stream(..).await?;
-    let mut file = tokio::fs::File::create(dest).await?;
-    while let Some(chunk) = stream.try_next().await? {
-        file.write_all(&chunk).await?;
-    }
-    file.flush().await?;
-    Ok(())
+    let operator = asset.operator(&ctx.pool).await?;
+    local::fetch(&ctx.config, &operator, asset, dest).await
 }
 
 async fn is_original(ctx: &Ctx, asset_id: i64) -> Result<bool> {

@@ -171,6 +171,10 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
 
     forget_unstored(&ctx).await?;
     backfill(&ctx).await?;
+    // Counts what's on disk before jobs add to it
+    if let Err(err) = local::prune(&ctx).await {
+        tracing::error!("error pruning local files: {err:?}");
+    }
 
     tokio::spawn(run_jobs(ctx.clone()));
     let prune_ctx = ctx.clone();

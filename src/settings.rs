@@ -20,6 +20,8 @@ pub struct Settings {
     pub transcode: TranscodeSettings,
     /// Rewrite tags in originals too, not just transcodes
     pub write_tags_to_originals: bool,
+    /// Disk for files jobs may read again, uploads waiting on jobs can go over
+    pub file_cache_gb: u32,
     pub jobs: JobLimits,
 }
 
@@ -125,6 +127,7 @@ impl Default for Settings {
             radio: Default::default(),
             transcode: Default::default(),
             write_tags_to_originals: true,
+            file_cache_gb: 10,
             jobs: Default::default(),
         }
     }
@@ -167,6 +170,7 @@ impl Settings {
                 opus_bitrate_kbps: config.transcode.opus_bitrate_kbps,
             },
             write_tags_to_originals: config.write_tags_to_originals,
+            file_cache_gb: Settings::default().file_cache_gb,
             jobs: JobLimits {
                 transcode: config.transcode.max_concurrent,
                 ..Default::default()

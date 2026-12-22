@@ -7,4 +7,8 @@ export type ServerSettings = { radio: RadioSettings, transcode: TranscodeSetting
 /**
  * Rewrite tags in originals too, not just transcodes
  */
-writeTagsToOriginals: boolean, jobs: JobLimits, };
+writeTagsToOriginals: boolean, 
+/**
+ * Disk for files jobs may read again, uploads waiting on jobs can go over
+ */
+fileCacheGb: number, jobs: JobLimits, };
