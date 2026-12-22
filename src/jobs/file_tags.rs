@@ -18,6 +18,7 @@ use lofty::{
     probe::Probe,
     tag::{Accessor, ItemKey, ItemValue, MergeTag, SplitTag, Tag, TagItem, items::Timestamp},
 };
+use serde::Serialize;
 
 /// User tags field, one value per tag
 const VORBIS_KEY: &str = "MY_MUSIC_TAGS";
@@ -25,7 +26,7 @@ const ID3_KEY: &str = "MY_MUSIC_TAGS";
 const MP4_MEAN: &str = "com.my-music";
 const MP4_NAME: &str = "tags";
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct FileTags {
     pub title: String,
     pub album: Option<String>,
@@ -36,8 +37,18 @@ pub struct FileTags {
     /// None leaves the file's date alone
     pub year: Option<u16>,
     /// (data, mime), only added to files without a cover. Tracks can have their own art
+    #[serde(skip)]
     pub cover: Option<(Vec<u8>, String)>,
     pub user_tags: Vec<String>,
+}
+
+/// Bump when `write` puts something else in files for the same tags
+const WRITER: u32 = 1;
+
+/// The same as long as `write` would do the same
+pub fn hash(tags: &FileTags, cover_asset_id: Option<i64>) -> String {
+    let json = serde_json::to_vec(&(WRITER, tags, cover_asset_id)).expect("tags serialize");
+    crate::db::asset::sha256_hex(&json)
 }
 
 /// Rewrites the file in place, false if the format isn't supported

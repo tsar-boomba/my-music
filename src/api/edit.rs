@@ -50,9 +50,15 @@ async fn artist_ids(names: &[String], conn: &mut Conn) -> Result<Vec<i64>, ApiEr
     Ok(ids)
 }
 
+/// Edits come in bursts, files are only rewritten once they've settled. Ones
+/// already waiting cover what's changed since
+const WRITE_TAGS_AFTER: &str = "+10 minutes";
+
 async fn write_tags_for(track_ids: &[i64], conn: &mut Conn) -> Result<(), ApiError> {
     for &track_id in track_ids {
-        Job::WriteTags { track_id }.enqueue(&mut *conn).await?;
+        Job::WriteTags { track_id }
+            .enqueue_after(WRITE_TAGS_AFTER, &mut *conn)
+            .await?;
     }
     Ok(())
 }

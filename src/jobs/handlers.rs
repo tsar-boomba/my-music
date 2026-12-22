@@ -269,7 +269,10 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
     let output = work_dir.join("out.m4a");
     media::encode_opus_mp4(&input, &output, kbps).await?;
     // The DB may have been edited since upload
-    if let Some(tags) = load_file_tags(ctx, track_id, work_dir).await? {
+    let mut hash = None;
+    if let Some((mut tags, cover_asset_id)) = db_file_tags(&ctx.pool, track_id).await? {
+        hash = Some(file_tags::hash(&tags, cover_asset_id));
+        tags.cover = load_cover(ctx, cover_asset_id, work_dir).await?;
         write_file_tags(output.clone(), tags).await?;
     }
 
@@ -323,6 +326,9 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
         return Ok(format!(
             "discarded, track {track_id} was deleted while encoding"
         ));
+    }
+    if let Some(hash) = &hash {
+        wrote_tags(&ctx.pool, asset.id, asset.rev, hash).await?;
     }
     local::offer(&ctx.config, asset.id, asset.rev, &output).await;
     // From the file here rather than downloading it again
@@ -450,9 +456,11 @@ async fn make_lean(ctx: &Ctx, source: &Asset, input: &Path, work_dir: &Path) -> 
 
 /// Rewrites tags in each of the track's files, uploading changed ones as a new rev
 async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> {
-    let Some(tags) = load_file_tags(ctx, track_id, work_dir).await? else {
+    let Some((mut tags, cover_asset_id)) = db_file_tags(&ctx.pool, track_id).await? else {
         return Ok(format!("skipped, track {track_id} is gone"));
     };
+    let hash = file_tags::hash(&tags, cover_asset_id);
+    let mut cover_loaded = false;
 
     let mut written = Vec::new();
     for rendition in Track::renditions(track_id, &ctx.pool).await? {
@@ -467,25 +475,72 @@ async fn write_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String>
             bail!("asset {} isn't copied to media/ yet", asset.id);
         }
 
+        if has_tags(&ctx.pool, &asset, &hash).await? {
+            written.push(format!("{} already has them", asset.path));
+            continue;
+        }
+        if !cover_loaded {
+            tags.cover = load_cover(ctx, cover_asset_id, work_dir).await?;
+            cover_loaded = true;
+        }
+
         let file = work_dir.join(format!("{}", asset.id));
         download(ctx, &asset, &file).await?;
         let before = media::sha256_file(&file).await?;
         if !write_file_tags(file.clone(), tags.clone()).await? {
+            wrote_tags(&ctx.pool, asset.id, asset.rev, &hash).await?;
             written.push(format!("{} unsupported", asset.path));
             continue;
         }
         if media::sha256_file(&file).await? == before {
+            wrote_tags(&ctx.pool, asset.id, asset.rev, &hash).await?;
             written.push(format!("{} unchanged", asset.path));
             continue;
         }
 
         let new_path = replace_data(ctx, &asset, &file).await?;
         // Its other jobs, like the transcode, read the new one
+        wrote_tags(&ctx.pool, asset.id, asset.rev + 1, &hash).await?;
         local::replace(&ctx.config, &asset, &file).await;
         written.push(format!("{} -> {new_path}", asset.path));
     }
 
     Ok(format!("track {track_id}: {}", written.join(", ")))
+}
+
+/// Whether the file is as `write_tags` left it, for tags with this hash
+async fn has_tags(pool: &sqlx::Pool<sqlx::Sqlite>, asset: &Asset, hash: &str) -> Result<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM written_tags WHERE asset_id = $1 AND rev = $2 AND hash = $3")
+            .bind(asset.id)
+            .bind(asset.rev)
+            .bind(hash)
+            .fetch_optional(pool)
+            .await?
+            .is_some(),
+    )
+}
+
+async fn wrote_tags(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    asset_id: i64,
+    rev: i64,
+    hash: &str,
+) -> Result<()> {
+    // Unless it was deleted meanwhile
+    sqlx::query(
+        r#"
+        INSERT INTO written_tags (asset_id, rev, hash)
+        SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM assets WHERE id = $1)
+        ON CONFLICT (asset_id) DO UPDATE SET rev = excluded.rev, hash = excluded.hash
+        "#,
+    )
+    .bind(asset_id)
+    .bind(rev)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Uploads as the next rev, swaps the row over, then deletes the old file later
@@ -684,23 +739,20 @@ async fn delete_blob(ctx: &Ctx, backend: &str, path: &str) -> Result<String> {
     Ok(format!("deleted {path}"))
 }
 
-/// What the DB says the track's files should be tagged with
-async fn load_file_tags(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<Option<FileTags>> {
-    let Some((mut tags, cover_asset_id)) = db_file_tags(&ctx.pool, track_id).await? else {
+async fn load_cover(
+    ctx: &Ctx,
+    asset_id: Option<i64>,
+    work_dir: &Path,
+) -> Result<Option<(Vec<u8>, String)>> {
+    let Some(asset_id) = asset_id else {
         return Ok(None);
     };
-    tags.cover = match cover_asset_id {
-        Some(id) => match Asset::get_by_id(id, &ctx.pool).await? {
-            Some(asset) => {
-                let file = work_dir.join("cover");
-                download(ctx, &asset, &file).await?;
-                Some((tokio::fs::read(&file).await?, asset.mime_type))
-            }
-            None => None,
-        },
-        None => None,
+    let Some(asset) = Asset::get_by_id(asset_id, &ctx.pool).await? else {
+        return Ok(None);
     };
-    Ok(Some(tags))
+    let file = work_dir.join("cover");
+    download(ctx, &asset, &file).await?;
+    Ok(Some((tokio::fs::read(&file).await?, asset.mime_type)))
 }
 
 /// The track's tags without the cover, and the cover's asset if it has one
@@ -774,4 +826,65 @@ async fn is_original(ctx: &Ctx, asset_id: i64) -> Result<bool> {
     .fetch_optional(&ctx.pool)
     .await?
     .is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn same_tags_dont_download_again() {
+        let tmp = std::env::temp_dir().join(format!("my-music-tags-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("media")).unwrap();
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let config =
+            Config::from_json(&serde_json::json!({ "web_dir": ".", "data_dir": tmp }).to_string())
+                .unwrap();
+        let ctx = Ctx {
+            pool: pool.clone(),
+            config: Arc::new(config),
+        };
+
+        let backend = format!("tags-test-{}", std::process::id());
+        sqlx::query("INSERT INTO storage_backends (name, config) VALUES ($1, $2)")
+            .bind(&backend)
+            .bind(serde_json::json!({ "fs": { "root": tmp } }).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO assets (id, storage_backend_name, path, mime_type) VALUES (1, $1, 'media/1-0.bin', 'audio/flac')")
+            .bind(&backend)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tracks (id, title) VALUES (1, 'one')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO renditions (track_id, asset_id, kind) VALUES (1, 1, 'original')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Not a song, so there's nothing to rewrite, but that's only known after reading it
+        let stored = tmp.join("media/1-0.bin");
+        std::fs::write(&stored, vec![0; 4096]).unwrap();
+        write_tags(&ctx, 1, &tmp).await.unwrap();
+
+        std::fs::remove_file(&stored).unwrap();
+        let outcome = write_tags(&ctx, 1, &tmp).await.unwrap();
+        assert!(outcome.contains("already has them"), "{outcome}");
+
+        // Other tags need the file, which is gone
+        sqlx::query("UPDATE tracks SET title = 'two'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(write_tags(&ctx, 1, &tmp).await.is_err());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
 }
