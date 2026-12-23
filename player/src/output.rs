@@ -19,15 +19,27 @@ use cpal::{
 use moq_radio::resample::Frame;
 use tokio::sync::Notify;
 
+use crate::quiet;
+
 /// Queued before playing, at the start and after running dry
 const PREBUFFER_MS: usize = 300;
 /// Most audio decoded ahead
-const QUEUE_MS: usize = 10_000;
+const QUEUE_MS: usize = 30_000;
 /// Decoding starts again once this little is left, so it runs in bursts and
 /// sleeps in between instead of waking for every callback
-const REFILL_MS: usize = 5_000;
+const REFILL_MS: usize = 10_000;
+/// With this much queued nobody's waiting for the decoder
+const PLENTY_MS: usize = 3_000;
+/// Asked of the device, the fewer times it asks for audio the less it wakes.
+/// Only playing, so the latency doesn't matter. iOS is asked by its session
+const DEVICE_FRAMES: u32 = 4096;
 /// Playing with no callbacks this long means the OS stopped the device
 const STALL: Duration = Duration::from_secs(3);
+/// Looked at this often just after starting, then less
+const WATCH: Duration = Duration::from_secs(1);
+const WATCH_STEADY: Duration = Duration::from_secs(4);
+/// Running this long is steady
+const STEADY: Duration = Duration::from_secs(10);
 /// Restarts of a stalled device before giving up until the next play
 const RESTARTS: u32 = 2;
 /// Errors closer together than this rebuild once
@@ -161,6 +173,12 @@ impl Shared {
         }
     }
 
+    /// Well past when more should have been decoded
+    fn behind(&self) -> bool {
+        let queue = self.queue.lock().unwrap();
+        !queue.ended && queue.frames.len() < self.refill / 5 * 4
+    }
+
     /// The route went away, the engine pauses as soon as it's woken
     fn lose(&self) {
         self.lost.store(true, Ordering::Relaxed);
@@ -179,11 +197,15 @@ impl Shared {
         // Into a new song, so the count starts over
         let mut crossed = false;
         let mut finished = false;
+        // Nothing left to play mid song, which shows as loading
+        let mut dry = false;
         let low;
         {
             let mut queue = self.queue.lock().unwrap();
-            for frame in out.chunks_exact_mut(channels) {
-                if !queue.buffering
+            let mut rest = out;
+            while rest.len() >= channels {
+                // More than one when a song had nothing in it
+                while !queue.buffering
                     && let Some(mark) = queue.marks.front()
                     && mark.at == queue.popped
                 {
@@ -194,38 +216,38 @@ impl Shared {
                     played = 0;
                     crossed = true;
                 }
-                let next = (!queue.buffering)
-                    .then(|| queue.frames.pop_front())
-                    .flatten();
-                if next.is_some() {
-                    queue.popped += 1;
-                }
-                let [left, right] = match next {
-                    Some(frame) => {
-                        played += 1;
-                        frame
-                    }
-                    None => {
-                        if queue.ended {
-                            finished |= !queue.finished;
-                            queue.finished = true;
-                        } else {
-                            // Ran dry mid-song, wait for more
-                            queue.buffering = true;
-                        }
-                        [0.0; 2]
-                    }
+                // Up to the next song, the end of what's queued or of `out`
+                let song = queue.marks.front().map_or(u64::MAX, |m| m.at) - queue.popped;
+                let n = if queue.buffering {
+                    0
+                } else {
+                    (rest.len() / channels)
+                        .min(queue.frames.len())
+                        .min(usize::try_from(song).unwrap_or(usize::MAX))
                 };
-                match frame {
-                    [mono] => *mono = T::from_sample((left + right) / 2.0 * volume),
-                    [l, r, rest @ ..] => {
-                        *l = T::from_sample(left * volume);
-                        *r = T::from_sample(right * volume);
-                        rest.fill(T::EQUILIBRIUM);
+                if n == 0 {
+                    if queue.ended {
+                        finished |= !queue.finished;
+                        queue.finished = true;
+                    } else {
+                        // Ran dry mid-song, wait for more
+                        dry |= !queue.buffering;
+                        queue.buffering = true;
                     }
-                    [] => {}
+                    break;
                 }
+                let (now, later) = std::mem::take(&mut rest).split_at_mut(n * channels);
+                rest = later;
+                let (a, b) = queue.frames.as_slices();
+                let first = a.len().min(n);
+                let (now_a, now_b) = now.split_at_mut(first * channels);
+                write(now_a, &a[..first], channels, volume);
+                write(now_b, &b[..n - first], channels, volume);
+                queue.frames.drain(..n);
+                queue.popped += n as u64;
+                played += n as u64;
             }
+            rest.fill(T::EQUILIBRIUM);
             low = queue.frames.len() <= self.refill;
             // Under the lock, so a flush in between doesn't count old frames
             if crossed {
@@ -237,8 +259,35 @@ impl Shared {
         if low {
             self.space.notify_one();
         }
-        if finished || crossed {
+        if finished || crossed || dry {
             self.finished.notify_one();
+        }
+    }
+}
+
+/// Stereo frames as the device wants them
+fn write<T: SizedSample + FromSample<f32>>(
+    out: &mut [T],
+    frames: &[Frame],
+    channels: usize,
+    volume: f32,
+) {
+    if channels == 2 {
+        for (out, [left, right]) in out.chunks_exact_mut(2).zip(frames) {
+            out[0] = T::from_sample(left * volume);
+            out[1] = T::from_sample(right * volume);
+        }
+        return;
+    }
+    for (out, [left, right]) in out.chunks_exact_mut(channels).zip(frames) {
+        match out {
+            [mono] => *mono = T::from_sample((left + right) / 2.0 * volume),
+            [l, r, rest @ ..] => {
+                *l = T::from_sample(left * volume);
+                *r = T::from_sample(right * volume);
+                rest.fill(T::EQUILIBRIUM);
+            }
+            [] => {}
         }
     }
 }
@@ -434,6 +483,11 @@ impl Output {
         self.shared.played.load(Ordering::Relaxed) as f64 / f64::from(self.rate)
     }
 
+    /// Enough queued that decoding more can take its time
+    pub fn plenty(&self) -> bool {
+        self.shared.queue.lock().unwrap().frames.len() >= self.rate as usize / 1000 * PLENTY_MS
+    }
+
     /// Seconds queued
     pub fn buffered(&self) -> f64 {
         self.shared.queue.lock().unwrap().frames.len() as f64 / f64::from(self.rate)
@@ -508,12 +562,33 @@ impl Device {
         let mut config = self.config;
         if let Ok(default) = device.default_output_config() {
             config.channels = default.channels();
+            if cfg!(target_os = "macos")
+                && let cpal::SupportedBufferSize::Range { min, max } = *default.buffer_size()
+                && min <= max
+            {
+                config.buffer_size = cpal::BufferSize::Fixed(DEVICE_FRAMES.clamp(min, max));
+            }
         }
+        self.build_with(&device, config).or_else(|err| {
+            if let cpal::BufferSize::Default = config.buffer_size {
+                return Err(err);
+            }
+            tracing::debug!("not with a big buffer: {err}");
+            config.buffer_size = cpal::BufferSize::Default;
+            self.build_with(&device, config)
+        })
+    }
+
+    fn build_with(
+        &self,
+        device: &cpal::Device,
+        config: StreamConfig,
+    ) -> Result<cpal::Stream, String> {
         match self.format {
-            SampleFormat::F32 => self.build_as::<f32>(&device, config),
-            SampleFormat::I16 => self.build_as::<i16>(&device, config),
-            SampleFormat::I32 => self.build_as::<i32>(&device, config),
-            SampleFormat::U16 => self.build_as::<u16>(&device, config),
+            SampleFormat::F32 => self.build_as::<f32>(device, config),
+            SampleFormat::I16 => self.build_as::<i16>(device, config),
+            SampleFormat::I32 => self.build_as::<i32>(device, config),
+            SampleFormat::U16 => self.build_as::<u16>(device, config),
             format => Err(format!("unsupported output format {format}")),
         }
     }
@@ -607,15 +682,23 @@ impl Device {
         let mut playing = false;
         let mut seen = self.shared.callbacks.load(Ordering::Relaxed);
         let mut alive_at = Instant::now();
+        let mut told_at = Instant::now();
         let mut restarts = 0;
         let mut rebuilt_at: Option<Instant> = None;
         loop {
             // Only watched while playing, else asleep until told something
             let control = if playing {
-                controls.recv_timeout(Duration::from_secs(1))
+                controls.recv_timeout(if told_at.elapsed() < STEADY {
+                    WATCH
+                } else {
+                    WATCH_STEADY
+                })
             } else {
                 controls.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
+            if !matches!(control, Err(RecvTimeoutError::Timeout)) {
+                told_at = Instant::now();
+            }
             match control {
                 Ok(Control::Play) => {
                     playing = true;
@@ -666,6 +749,9 @@ impl Device {
                 Err(RecvTimeoutError::Timeout) => {}
             }
 
+            if playing {
+                quiet::push(self.shared.behind());
+            }
             let callbacks = self.shared.callbacks.load(Ordering::Relaxed);
             if callbacks != seen {
                 seen = callbacks;

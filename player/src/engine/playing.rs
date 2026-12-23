@@ -158,6 +158,7 @@ struct Player {
     server: Server,
     dir: PathBuf,
     reach: Arc<Reach>,
+    visible: watch::Sender<bool>,
 }
 
 impl Player {
@@ -201,6 +202,8 @@ impl Player {
                 .take()
                 .ok_or_else(|| "opened twice".to_string())
         });
+        let (visible, visible_rx) = watch::channel(true);
+        engine.visible = visible_rx;
         tokio::spawn(engine.run());
         Self {
             commands,
@@ -210,6 +213,7 @@ impl Player {
             server,
             dir,
             reach,
+            visible,
         }
     }
 
@@ -412,7 +416,12 @@ async fn waits_out_a_server_restart() {
     player
         .wait("trying", |s| s.status == PlayerStatus::Loading)
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..400 {
+        if player.server.asked("/songs/1") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     player.server.song("/songs/1", "level25.flac");
     player.playing(1).await;
     assert!(player.server.asked("/songs/1") >= 2);
@@ -611,4 +620,75 @@ async fn offline_plays_only_whats_downloaded() {
     assert_eq!(player.server.asked("/songs/1"), 0);
     assert_eq!(player.server.asked("/songs/3"), 0);
     assert!(player.errors().is_empty());
+}
+
+/// Seconds of `track_id` the server was told were heard, the latest of each span
+fn heard(server: &Server, track_id: i64) -> i64 {
+    let asked = server.asked.lock().unwrap();
+    let mut spans = HashMap::new();
+    for body in asked.iter().filter_map(|a| a.strip_prefix("/api/listens ")) {
+        for listen in serde_json::from_str::<Vec<serde_json::Value>>(body).unwrap() {
+            if listen["trackId"] == track_id {
+                spans.insert(
+                    listen["startedAt"].as_i64(),
+                    listen["heard"].as_i64().unwrap(),
+                );
+            }
+        }
+    }
+    spans.values().sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_counts_all_thats_heard() {
+    let mut player = Player::start("hidden").await;
+    player.visible.send_replace(false);
+    player.server.song("/songs/1", "level25.flac");
+    player.server.song("/songs/2", "level50.flac");
+    player.load(&[1, 2], true);
+    player.playing(1).await;
+    // Into the second, then headphones go
+    player.play_in_time(SONG + 2.5).await;
+    player.playing(2).await;
+    player.device.lose();
+    player
+        .wait("paused", |s| s.status == PlayerStatus::Paused)
+        .await;
+    for _ in 0..200 {
+        if heard(&player.server, 2) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        heard(&player.server, 1) >= 3,
+        "{}",
+        heard(&player.server, 1)
+    );
+    assert_eq!(heard(&player.server, 2), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_plays_wait_for_the_server() {
+    let mut player = Player::start("held").await;
+    player.server.song("/songs/1", "level25.flac");
+    player.load(&[1], true);
+    player.playing(1).await;
+    player.reach.set(false);
+    player.play_in_time(SONG / 2.0 + 0.5).await;
+    player.send(PlayerCommand::Pause);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(player.server.asked("/api/plays"), 0);
+    assert_eq!(player.server.asked("/api/listens"), 0);
+    let kept = std::fs::read_to_string(player.dir.join("plays.json")).unwrap();
+    assert_eq!(kept, "[1]");
+    // Straight away once it's back
+    player.reach.set(true);
+    for _ in 0..100 {
+        if player.server.asked("/api/plays") > 0 && player.server.asked("/api/listens") > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still held");
 }

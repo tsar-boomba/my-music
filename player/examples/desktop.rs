@@ -126,6 +126,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         base,
         None,
         None,
+        tokio::sync::watch::channel(true).1,
     );
     let titles: Vec<String> = queue.iter().map(|q| q.title.clone()).collect();
     player.send(PlayerCommand::Load {

@@ -972,6 +972,7 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
         server.clone(),
         Some(downloads.clone()),
         cache.clone(),
+        app.state::<PageVisible>().0.subscribe(),
     );
 
     // Forward what the player does to the page. Only the latest once it

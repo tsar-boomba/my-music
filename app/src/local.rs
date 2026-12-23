@@ -290,6 +290,10 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
 const CHECK_EVERY: Duration = Duration::from_secs(20);
 /// Offline with a network that just came, this often
 const CHECK_SOON: Duration = Duration::from_secs(2);
+/// Offline with nobody looking, showing the page checks right away
+const CHECK_HIDDEN: Duration = Duration::from_secs(2 * 60);
+/// Hidden with no network, in case the OS never says it's back
+const CHECK_NO_NETWORK: Duration = Duration::from_secs(5 * 60);
 
 /// Checks the server when something failed, and while it's away. Tells the
 /// page when that changes
@@ -310,8 +314,12 @@ async fn watch_reach(app: AppHandle, remote: Weak<Remote>) {
         }
         let wait = if reach.network_just_back() {
             CHECK_SOON
-        } else {
+        } else if *app.state::<crate::PageVisible>().0.borrow() {
             CHECK_EVERY
+        } else if reach.network() {
+            CHECK_HIDDEN
+        } else {
+            CHECK_NO_NETWORK
         };
         tokio::select! {
             _ = reach.checks() => {}

@@ -9,6 +9,7 @@ mod media;
 pub mod net;
 mod output;
 pub mod queue;
+mod quiet;
 mod resample;
 mod source;
 pub mod types;
@@ -33,12 +34,14 @@ pub struct Player {
 impl Player {
     /// `net`'s clients carry the login, relative stream urls resolve against
     /// `base`. Songs in `downloads` play from their files
-    /// Songs streamed in full are kept in `cache`
+    /// Songs streamed in full are kept in `cache`. Not `visible`, the position
+    /// is told less often
     pub fn spawn(
         net: net::Net,
         base: Url,
         downloads: Option<Arc<downloads::Downloads>>,
         cache: Option<Arc<cache::SongCache>>,
+        visible: watch::Receiver<bool>,
     ) -> Self {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());
@@ -46,7 +49,7 @@ impl Player {
         let (view_tx, view) = watch::channel(QueueView::default());
         let (events, _) = broadcast::channel(32);
         let media = media::controls(commands.downgrade());
-        let engine = engine::Engine::new(
+        let mut engine = engine::Engine::new(
             Arc::new(net),
             base,
             downloads,
@@ -58,6 +61,7 @@ impl Player {
             events.clone(),
             media,
         );
+        engine.visible = visible;
         tokio::spawn(engine.run());
         Self {
             commands,

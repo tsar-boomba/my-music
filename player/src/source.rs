@@ -18,7 +18,7 @@ use reqwest::{
     Response, StatusCode, Url,
     header::{CONTENT_RANGE, ETAG, RANGE},
 };
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{runtime::Handle, sync::Notify, task::JoinHandle};
 
 use crate::{
     cache::{Partial, Parts, Ranges, SongCache},
@@ -48,6 +48,8 @@ async fn backoff(tries: u32) {
 /// One song's downloaded bytes
 pub struct Store {
     net: Arc<Net>,
+    /// Where it was opened, readers may be on another
+    runtime: Handle,
     /// As asked for, to start over from when `url` stops working
     origin: Url,
     /// After redirects, e.g. a presigned S3 url, so later requests skip the server
@@ -183,6 +185,7 @@ impl Store {
         let disk = cache.and_then(|c| c.partial(&url, parts)).map(Arc::new);
         let store = Arc::new(Self {
             net,
+            runtime: Handle::current(),
             disk,
             origin: url,
             url: res.url().clone(),
@@ -301,7 +304,7 @@ impl Store {
         state.downloads += 1;
         let id = state.downloads;
         tracing::debug!("downloading {} from byte {from}", self.url);
-        let task = tokio::spawn(download(
+        let task = self.runtime.spawn(download(
             Arc::downgrade(self),
             id,
             self.net.clone(),
@@ -710,6 +713,7 @@ mod tests {
 
     fn fresh(url: Url, ahead: u64, error: Option<FetchError>) -> Arc<Store> {
         Arc::new(Store {
+            runtime: Handle::current(),
             net: Arc::new(Net::new(reqwest::Client::new)),
             origin: url.clone(),
             url,

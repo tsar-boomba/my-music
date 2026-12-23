@@ -55,6 +55,8 @@ struct Span {
     position: i64,
     heard: f64,
     last: f64,
+    /// When `last` was
+    at: Instant,
     sent: f64,
 }
 
@@ -178,10 +180,12 @@ impl Listens {
             if let Some(now) = &now
                 && now.active
                 && now.play_id == span.play_id
-                && (0.0..2.0).contains(&delta)
+                // No more than there was time for, else it's a seek
+                && (0.0..span.at.elapsed().as_secs_f64() + 2.0).contains(&delta)
             {
                 span.heard += delta;
                 span.last = now.position;
+                span.at = Instant::now();
                 if span.heard - span.sent >= SEND_EVERY_SECS {
                     hold(&self.tx, span, false);
                 }
@@ -220,6 +224,7 @@ impl Listens {
                 position: now.position as i64,
                 heard: 0.0,
                 last: now.position,
+                at: Instant::now(),
                 sent: 0.0,
             });
         }
@@ -261,7 +266,10 @@ async fn tell(net: Arc<Net>, url: Url, mut rx: mpsc::UnboundedReceiver<NowPlayin
         while let Ok(newer) = rx.try_recv() {
             now = newer;
         }
-        if quiet_until.is_some_and(|until| Instant::now() < until) || last.as_ref() == Some(&now) {
+        if !net.reach().online()
+            || quiet_until.is_some_and(|until| Instant::now() < until)
+            || last.as_ref() == Some(&now)
+        {
             continue;
         }
         let sent = net.client().post(url.clone()).json(&now).send().await;
@@ -299,6 +307,7 @@ async fn record_plays(
             tracing::warn!("couldn't keep plays: {err}");
         }
     };
+    let mut online = net.reach().subscribe();
     loop {
         if pending.is_empty() {
             match rx.recv().await {
@@ -316,6 +325,17 @@ async fn record_plays(
         let Some(&track_id) = pending.front() else {
             continue;
         };
+        // Offline, nothing's tried until it's back
+        if !*online.borrow_and_update() {
+            tokio::select! {
+                played = rx.recv() => match played {
+                    Some(track_id) => pending.push_back(track_id),
+                    None => return,
+                },
+                Ok(()) = online.changed() => {}
+            }
+            continue;
+        }
         let body = serde_json::json!({ "trackId": track_id });
         let failure = match net.client().post(url.clone()).json(&body).send().await {
             Ok(res) if res.status().is_success() => None,
@@ -342,6 +362,7 @@ async fn record_plays(
             }
             Some((true, err)) => {
                 tracing::debug!("plays not sent, {} held: {err}", pending.len());
+                net.reach().check();
                 tokio::time::sleep(RETRY).await;
             }
             // Like a song since deleted, it won't ever go
@@ -379,15 +400,19 @@ async fn send(
         .collect();
     // Ones from before the app closed are tried right away
     let mut due = (!pending.is_empty()).then(Instant::now);
+    let mut online = net.reach().subscribe();
     loop {
+        // Offline, nothing's tried until it's back
+        let up = *online.borrow_and_update();
         // Nothing to post yet, wait for a listen or until something is due
-        if !due.is_some_and(|due| due <= Instant::now()) {
+        if !up || !due.is_some_and(|due| due <= Instant::now()) {
             tokio::select! {
                 listen = rx.recv() => match listen {
                     Some(listen) => add(&mut pending, &mut due, listen),
                     None => return,
                 },
-                _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {}
+                _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if up && due.is_some() => {}
+                Ok(()) = online.changed() => continue,
             }
         }
         while let Ok(listen) = rx.try_recv() {
@@ -397,7 +422,7 @@ async fn send(
             pending.pop_first();
         }
 
-        if due.is_some_and(|due| due <= Instant::now()) {
+        if up && due.is_some_and(|due| due <= Instant::now()) {
             let batch: Vec<_> = pending.values().collect();
             match net
                 .client()
@@ -413,6 +438,7 @@ async fn send(
                 }
                 Err(err) => {
                     tracing::debug!("listens not sent, {} held: {err}", pending.len());
+                    net.reach().check();
                     due = Some(Instant::now() + RETRY);
                 }
             }

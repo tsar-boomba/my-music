@@ -20,7 +20,7 @@ use moq_radio::{
     symphonia::core::audio::{Audio, AudioBuffer},
     symphonia::core::{
         codecs::audio::{AudioCodecParameters, well_known::CODEC_ID_OPUS},
-        io::{self as sio, FromTokio, MediaSource},
+        io::{self as sio, ErrorType, MediaSource},
         packet::PacketRef,
         units::{Duration as Dur, Timestamp},
     },
@@ -28,6 +28,7 @@ use moq_radio::{
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::{
+    runtime::Handle,
     sync::OnceCell,
     sync::{broadcast, mpsc, watch},
     task::JoinHandle,
@@ -38,6 +39,7 @@ use crate::{
     media::{MediaControls, NowPlaying},
     output::{Halt, Output},
     queue::Queue,
+    quiet,
     resample::Resampler,
     source::{AHEAD, PRELOAD_AHEAD, Store},
     types::{
@@ -49,6 +51,8 @@ use crate::{
 /// Position updates while playing, the page animates between them. Paused
 /// or idle, nothing wakes on a timer
 const TICK: Duration = Duration::from_secs(1);
+/// With nobody looking, only for what's counted and saved
+const HIDDEN_TICK: Duration = Duration::from_secs(10);
 /// While loading, so playing shows as soon as the sound starts. Slower
 /// once it's taking a while, like the connection waited out
 const LOADING_TICK: Duration = Duration::from_millis(50);
@@ -257,6 +261,14 @@ struct Retry {
 
 struct Task(JoinHandle<()>);
 
+struct Opening(JoinHandle<Result<Arc<Store>, FetchError>>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Drop for Task {
     fn drop(&mut self) {
         self.0.abort();
@@ -311,11 +323,23 @@ struct Current {
     decode: Task,
 }
 
-#[derive(Default)]
 struct Listened {
     last: f64,
+    /// When `last` was
+    at: Instant,
     heard: f64,
     sent: bool,
+}
+
+impl Listened {
+    fn new(position: f64) -> Self {
+        Self {
+            last: position,
+            at: Instant::now(),
+            heard: 0.0,
+            sent: false,
+        }
+    }
 }
 
 pub(crate) struct Engine {
@@ -370,6 +394,8 @@ pub(crate) struct Engine {
     saver: Option<Saver>,
     /// Whether the server can be reached. Without it, only songs on the device play
     reach: watch::Receiver<bool>,
+    /// Whether anyone's looking at the position
+    pub visible: watch::Receiver<bool>,
 }
 
 struct Shown {
@@ -427,6 +453,7 @@ impl Engine {
         let reach = net.reach().subscribe();
         let mut engine = Self {
             reach,
+            visible: watch::channel(true).1,
             listens,
             net,
             base,
@@ -448,7 +475,7 @@ impl Engine {
             state: PlayerSnapshot::default(),
             now: Now::Empty,
             playing: false,
-            listened: Listened::default(),
+            listened: Listened::new(0.0),
             started: Instant::now(),
             songs: Vec::new(),
             unplayable: 0,
@@ -576,12 +603,11 @@ impl Engine {
     }
 
     pub async fn run(mut self) {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut loading_since: Option<Instant> = None;
         loop {
             let output = self.output.clone();
             let ticking = self.playing;
+            let tick = self.tick();
             let retry_at = self.retry.as_ref().and_then(|r| r.at);
             // Not while waiting to try again, it'd be a while
             let loading =
@@ -605,9 +631,13 @@ impl Engine {
                 _ = self.opened.notified(), if self.opening.is_some() => Wake::Opened,
                 _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() => Wake::Retry,
                 Ok(()) = self.reach.changed() => Wake::Reach,
-                _ = tick.tick(), if ticking => Wake::Tick,
+                Ok(()) = self.visible.changed() => Wake::Tick,
+                _ = tokio::time::sleep(tick), if ticking => Wake::Tick,
                 _ = tokio::time::sleep(loading_tick), if loading => Wake::Tick,
             };
+            // Up to now, before anything moves it
+            self.promote();
+            self.count_heard(None);
             match wake {
                 Wake::Command(command) => self.handle(command),
                 Wake::Decoded(slot, decoded) => self.on_decoded(slot, decoded),
@@ -633,12 +663,21 @@ impl Engine {
             self.watch_output();
             self.chain();
             self.drop_cached();
-            self.track_listening();
-            self.observe_listens();
+            self.count_heard(None);
             self.preload();
             self.publish();
             self.show();
             self.save();
+        }
+    }
+
+    fn tick(&self) -> Duration {
+        // Preloading soon after the song's download lets the radio sleep sooner
+        let preloading = *self.reach.borrow() && self.preloaded_for != Some(self.preload_key());
+        if *self.visible.borrow() || preloading {
+            TICK
+        } else {
+            HIDDEN_TICK
         }
     }
 
@@ -966,10 +1005,7 @@ impl Engine {
         self.state.queued = self.queue.playing_queued();
         self.state.play_id = self.state.play_id.wrapping_add(1);
         self.started = Instant::now();
-        self.listened = Listened {
-            last: position,
-            ..Default::default()
-        };
+        self.listened = Listened::new(position);
     }
 
     /// A new play of the queue's current song
@@ -1170,7 +1206,7 @@ impl Engine {
         output.set_gain(gain);
         output.set_paused(!play);
         let (input, is_local) = self.input(track_id, kind, url);
-        let task = tokio::spawn(decode(
+        let task = quiet::handle().spawn(decode(
             input,
             position,
             output,
@@ -1231,6 +1267,7 @@ impl Engine {
             cache: self.cache.clone(),
             store,
             url,
+            runtime: Handle::current(),
         };
         (input, false)
     }
@@ -1310,7 +1347,7 @@ impl Engine {
             return;
         };
         let (input, local) = self.input(next.track_id, next.kind, next.url.clone());
-        let task = tokio::spawn(decode(
+        let task = quiet::handle().spawn(decode(
             input,
             0.0,
             output,
@@ -1338,7 +1375,11 @@ impl Engine {
         if output.segment(current.generation) != Some(chained.segment) {
             return;
         }
-        let generation = current.generation;
+        // The last of the song before
+        self.count_heard(current.duration);
+        let Some(generation) = self.now.started().map(|c| c.generation) else {
+            return;
+        };
         let chained = self.chained.take().expect("checked");
         if !chained.next.repeat {
             self.queue.next(self.state.shuffle);
@@ -1651,11 +1692,7 @@ impl Engine {
         if !*self.reach.borrow() {
             return;
         }
-        let key = (
-            self.state.play_id,
-            self.queue_changes,
-            self.state.prefer_original,
-        );
+        let key = self.preload_key();
         if self.preloaded_for == Some(key) {
             return;
         }
@@ -1735,14 +1772,30 @@ impl Engine {
         }
     }
 
-    fn track_listening(&mut self) {
+    fn preload_key(&self) -> (u32, u64, bool) {
+        (
+            self.state.play_id,
+            self.queue_changes,
+            self.state.prefer_original,
+        )
+    }
+
+    /// Counts what played since last time, up to `position` or where it is
+    fn count_heard(&mut self, position: Option<f64>) {
+        let position = position.unwrap_or_else(|| self.position());
+        self.track_listening(position);
+        self.observe_listens(position);
+    }
+
+    fn track_listening(&mut self, position: f64) {
         if !self.playing || self.listened.sent {
             return;
         }
-        let position = self.position();
+        let most = self.listened.at.elapsed().as_secs_f64() + 2.0;
+        self.listened.at = Instant::now();
         let delta = position - self.listened.last;
         self.listened.last = position;
-        if delta > 0.0 && delta < 2.0 {
+        if delta > 0.0 && delta < most {
             self.listened.heard += delta;
         }
         let duration = self.now.started().and_then(|c| c.duration);
@@ -1756,12 +1809,12 @@ impl Engine {
         }
     }
 
-    fn observe_listens(&mut self) {
+    fn observe_listens(&mut self, position: f64) {
         let item = self.queue.current();
         let observed = item.map(|item| Observed {
             track_id: item.track_id,
             play_id: self.state.play_id,
-            position: self.position(),
+            position,
             active: self.playing,
         });
         self.listens.observe(observed);
@@ -1884,8 +1937,47 @@ enum Input {
         cache: Option<Arc<SongCache>>,
         store: Cell,
         url: Url,
+        /// Downloads run here, not on the decoding thread
+        runtime: Handle,
     },
     File(PathBuf),
+}
+
+/// A file read right on the decoding thread, tokio's hops to another for each read
+struct LocalFile(std::fs::File);
+
+impl ErrorType for LocalFile {
+    type Error = sio::Error;
+}
+
+#[async_trait::async_trait]
+impl sio::Read for LocalFile {
+    async fn read(&mut self, out: &mut [u8]) -> Result<usize, sio::Error> {
+        Ok(std::io::Read::read(&mut self.0, out)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl sio::Seek for LocalFile {
+    async fn seek(&mut self, to: sio::SeekFrom) -> Result<u64, sio::Error> {
+        let to = match to {
+            sio::SeekFrom::Start(n) => std::io::SeekFrom::Start(n),
+            sio::SeekFrom::End(n) => std::io::SeekFrom::End(n),
+            sio::SeekFrom::Current(n) => std::io::SeekFrom::Current(n),
+        };
+        Ok(std::io::Seek::seek(&mut self.0, to)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaSource for LocalFile {
+    async fn is_seekable(&self) -> bool {
+        true
+    }
+
+    async fn byte_len(&self) -> Option<u64> {
+        Some(self.0.metadata().ok()?.len())
+    }
 }
 
 /// Streams or reads, decodes and queues one song from `start` seconds
@@ -1978,24 +2070,27 @@ async fn decode_inner(
     slot: Slot,
     tx: &mpsc::UnboundedSender<(Slot, Decoded)>,
 ) -> Result<(), Failed> {
+    // Not for one that's behind another
+    quiet::hurry(!output.plenty());
     let source: Box<dyn MediaSource<Error = sio::Error> + Sync> = match input {
         Input::Stream {
             net,
             cache,
             store,
             url,
+            runtime,
         } => {
-            let store = open(&store, net, url, AHEAD, cache).await?;
+            let opening = async move { open(&store, net, url, AHEAD, cache).await };
+            // Stops with this task
+            let mut opening = Opening(runtime.spawn(opening));
+            let store = (&mut opening.0).await.map_err(|e| e.to_string())??;
             store.set_ahead(AHEAD);
             tx.send((slot, Decoded::Downloading(store.clone()))).ok();
             Box::new(store.reader())
         }
-        Input::File(path) => {
-            let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            Box::new(FromTokio::new(file))
-        }
+        Input::File(path) => Box::new(LocalFile(
+            std::fs::File::open(&path).map_err(|e| e.to_string())?,
+        )),
     };
     let mut demuxer = Demuxer::from_media_source(source)
         .await
@@ -2024,7 +2119,14 @@ async fn decode_inner(
     let mut decoder: Option<Decoder> = None;
     let mut resampler: Option<Resampler> = None;
     let mut frames: Vec<Frame> = Vec::new();
+    let mut packets = 0u32;
     while let Some(packet) = demuxer.next_packet().await.map_err(|e| format!("{e:#}"))? {
+        // Files never wait, so another song gets its turn here
+        packets += 1;
+        if packets.is_multiple_of(32) {
+            quiet::hurry(!output.plenty());
+            tokio::task::yield_now().await;
+        }
         let decoder = match &mut decoder {
             Some(decoder) => decoder,
             None => decoder.insert(
