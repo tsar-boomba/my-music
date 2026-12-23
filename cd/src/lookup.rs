@@ -17,6 +17,9 @@ use crate::{
 const MB: &str = "https://musicbrainz.org/ws/2";
 const CAA: &str = "https://coverartarchive.org";
 const GAP: Duration = Duration::from_millis(1100);
+/// It turns requests away at random when it's busy, so a few in a row is normal
+const ATTEMPTS: u32 = 8;
+const MAX_WAIT: Duration = Duration::from_secs(5);
 /// Everything names need: credits with aliases, tracks, the group, translations
 const RELEASE_INC: &str =
     "artist-credits+labels+recordings+release-groups+aliases+release-rels+discids";
@@ -46,7 +49,7 @@ impl MusicBrainz {
     }
 
     async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<Option<T>> {
-        for attempt in 0..3 {
+        for attempt in 1..=ATTEMPTS {
             {
                 let mut last = self.last.lock().await;
                 if let Some(at) = *last {
@@ -62,9 +65,19 @@ impl MusicBrainz {
                 .await?;
             match res.status() {
                 StatusCode::NOT_FOUND => return Ok(None),
-                // Rate limited, back off
-                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS if attempt < 2 => {
-                    tokio::time::sleep(GAP * (attempt + 2)).await;
+                StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::GATEWAY_TIMEOUT
+                    if attempt < ATTEMPTS =>
+                {
+                    let asked = res
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.parse().ok())
+                        .map_or(Duration::ZERO, Duration::from_secs);
+                    let wait = asked.max(GAP * attempt / 2).min(MAX_WAIT);
+                    tokio::time::sleep(wait).await;
                 }
                 _ => return Ok(Some(res.error_for_status()?.json().await?)),
             }
