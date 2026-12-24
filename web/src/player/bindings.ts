@@ -24,6 +24,8 @@ export const commands = {
 	downloadsPin: (pin: Pin, on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_pin", { pin, on }, options),
 	/**  Originals instead of opus, for everything kept */
 	downloadsOriginals: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_originals", { on }, options),
+	/**  Keeps the most played and newest songs too */
+	downloadsTop: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("downloads_top", { on }, options),
 	/**  Ids of the songs on the device */
 	downloadedTracks: (options?: InvokeOptions) => __TAURI_INVOKE<number[]>("downloaded_tracks", undefined, options),
 	/**  Songs kept from streaming, as the page asks for them: the server's path and query */
@@ -210,7 +212,11 @@ export type DownloadStatus = {
 	pins: Pin[],
 	/**  Originals instead of opus */
 	originals: boolean,
-	/**  Songs the pins cover, as of the last sync */
+	/**  Keeps the most played and newest songs too */
+	top: boolean,
+	/**  Of those, ones that wait for a network that isn't metered */
+	waiting: number,
+	/**  Songs to keep, as of the last sync */
 	wanted: number,
 	/**  Of those, the ones on the device */
 	done: number,

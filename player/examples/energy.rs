@@ -82,7 +82,7 @@ mod macos {
 
         let base = Url::parse("http://127.0.0.1:9/").unwrap();
         let net = || Net::new(Client::new);
-        let downloads = Downloads::open(dir.clone(), Arc::new(net()), base.clone());
+        let downloads = Downloads::open(dir.clone(), Arc::new(net()), base.clone(), None);
         let net = net();
         net.reach().set_network(false);
         // Like with the screen off, SHOWN=1 for a page that's looking

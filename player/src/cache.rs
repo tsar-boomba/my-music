@@ -121,6 +121,30 @@ impl SongCache {
         Some(path)
     }
 
+    /// Copies a song to `to` if it's kept and `len` long, the length says it's
+    /// still the same file. Blocks a little, though the disk may share the bytes
+    pub fn copy(&self, url: &Url, len: u64, to: &Path) -> bool {
+        let from = self.path(url);
+        if !fs::metadata(&from).is_ok_and(|m| m.is_file() && m.len() == len) {
+            return false;
+        }
+        let part = to.with_extension("part");
+        let copied = (|| {
+            if let Some(dir) = to.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            if fs::copy(&from, &part)? != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            fs::rename(&part, to)
+        })();
+        if let Err(err) = &copied {
+            tracing::debug!("couldn't copy {url} from the cache: {err}");
+            fs::remove_file(&part).ok();
+        }
+        copied.is_ok()
+    }
+
     /// The urls of songs kept, saved before urls were kept beside them aren't
     pub fn urls(&self) -> Vec<Url> {
         fs::read_dir(&self.dir)

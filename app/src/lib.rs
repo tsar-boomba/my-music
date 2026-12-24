@@ -37,7 +37,8 @@ const WINDOW: &str = "main";
 /// 2: says whether the server can be reached, and serves what's kept while it can't
 /// 3: lists the songs kept from streaming
 /// 4: told when the device's network comes and goes
-const NATIVE_API: u32 = 5;
+/// 6: keeps top songs
+const NATIVE_API: u32 = 6;
 
 /// What the page asks first. Builds before it have no such command, api 0
 #[derive(Serialize, specta::Type)]
@@ -89,6 +90,7 @@ fn ipc() -> tauri_specta::Builder<tauri::Wry> {
                     downloads_status,
                     downloads_pin,
                     downloads_originals,
+                    downloads_top,
                     downloaded_tracks,
                     cached_songs,
                     song_cache,
@@ -233,6 +235,7 @@ fn allow_remote(app: &AppHandle, server: &Url) {
         .permission("allow-downloads-status")
         .permission("allow-downloads-pin")
         .permission("allow-downloads-originals")
+        .permission("allow-downloads-top")
         .permission("allow-downloaded-tracks")
         .permission("allow-cached-songs")
         .permission("allow-song-cache")
@@ -522,6 +525,20 @@ async fn downloads_originals(
 ) -> Result<(), String> {
     let native = native(&app, &window, &state, true).await?;
     native.downloads.set_originals(on);
+    Ok(())
+}
+
+/// Keeps the most played and newest songs too
+#[tauri::command]
+#[specta::specta]
+async fn downloads_top(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, PlayerState>,
+    on: bool,
+) -> Result<(), String> {
+    let native = native(&app, &window, &state, true).await?;
+    native.downloads.set_top(on);
     Ok(())
 }
 
@@ -955,18 +972,19 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     exclude_from_backup(&dir);
-    // Its own connections, sharing whether the server answers
-    let downloads = Downloads::open(
-        dir,
-        Arc::new(Net::new(make_client.clone()).sharing(remote.reach.clone())),
-        server.clone(),
-    );
     // Urls hold the server, so each server's songs are apart
     let cache = app
         .path()
         .app_cache_dir()
         .ok()
         .map(|dir| Arc::new(SongCache::new(dir.join("songs"), song_cache_max(app))));
+    // Its own connections, sharing whether the server answers
+    let downloads = Downloads::open(
+        dir,
+        Arc::new(Net::new(make_client.clone()).sharing(remote.reach.clone())),
+        server.clone(),
+        cache.clone(),
+    );
     let player = Player::spawn(
         Net::new(make_client).sharing(remote.reach.clone()),
         server.clone(),

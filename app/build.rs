@@ -13,6 +13,7 @@ fn main() {
             "downloads_status",
             "downloads_pin",
             "downloads_originals",
+            "downloads_top",
             "downloaded_tracks",
             "cached_songs",
             "song_cache",

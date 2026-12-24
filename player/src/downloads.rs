@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use reqwest::{Response, Url};
@@ -23,7 +23,9 @@ use tokio::{
 };
 
 use crate::{
+    cache::SongCache,
     net::{Net, is_gateway_error},
+    top,
     types::SourceKind,
 };
 
@@ -35,6 +37,11 @@ const MAX_FAILURES: u32 = 3;
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Covers are kept at one size, the big one
 const COVER_SIZE: u32 = 700;
+
+/// Top songs are picked again this often
+const PICK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Until it's set, phones are what end up offline
+const TOP_BY_DEFAULT: bool = cfg!(any(target_os = "ios", target_os = "android"));
 
 /// Something to keep downloaded
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -53,7 +60,11 @@ pub struct DownloadStatus {
     pub pins: Vec<Pin>,
     /// Originals instead of opus
     pub originals: bool,
-    /// Songs the pins cover, as of the last sync
+    /// Keeps the most played and newest songs too
+    pub top: bool,
+    /// Of those, ones that wait for a network that isn't metered
+    pub waiting: u32,
+    /// Songs to keep, as of the last sync
     pub wanted: u32,
     /// Of those, the ones on the device
     pub done: u32,
@@ -81,11 +92,32 @@ struct Index {
     tracks: BTreeMap<i64, Saved>,
     /// Asset id to bytes
     covers: BTreeMap<i64, u64>,
+    /// Keeps top songs, unset until chosen. Apart from the pins, builds that
+    /// don't know a pin can't read any of this
+    #[serde(default)]
+    top: Option<bool>,
+    /// The top songs, likeliest first
+    #[serde(default)]
+    picks: Vec<i64>,
+    /// When they were picked, unix seconds
+    #[serde(default)]
+    picked_at: u64,
 }
 
 impl Index {
     fn bytes(&self) -> u64 {
         self.tracks.values().map(|t| t.bytes).sum::<u64>() + self.covers.values().sum::<u64>()
+    }
+
+    fn top(&self) -> bool {
+        // The whole library has them
+        self.top.unwrap_or(TOP_BY_DEFAULT) && !self.pins.contains(&Pin::Library)
+    }
+
+    /// Picked a while ago, or by a clock that's since gone back
+    fn picks_old(&self) -> bool {
+        let now = unix_now();
+        now < self.picked_at || now - self.picked_at >= PICK_EVERY.as_secs()
     }
 }
 
@@ -93,6 +125,8 @@ impl Index {
 struct Want {
     kind: SourceKind,
     asset_id: i64,
+    /// As the server has it now, its bytes can change under the same id
+    size: Option<u64>,
 }
 
 pub struct Downloads {
@@ -100,6 +134,8 @@ pub struct Downloads {
     net: Arc<Net>,
     base: Url,
     index: Mutex<Index>,
+    /// Songs streamed before, copied instead of downloaded
+    cache: Option<Arc<SongCache>>,
     status: watch::Sender<DownloadStatus>,
     wake: Notify,
     /// Pins changed mid-sync, so it starts over
@@ -109,7 +145,12 @@ pub struct Downloads {
 impl Downloads {
     /// Loads what's in `dir` and starts syncing in the background on the
     /// current tokio runtime. `net`'s clients carry the login
-    pub fn open(dir: PathBuf, net: Arc<Net>, base: Url) -> Arc<Self> {
+    pub fn open(
+        dir: PathBuf,
+        net: Arc<Net>,
+        base: Url,
+        cache: Option<Arc<SongCache>>,
+    ) -> Arc<Self> {
         let index: Index = std::fs::read(dir.join("index.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -117,6 +158,7 @@ impl Downloads {
         let status = DownloadStatus {
             pins: index.pins.clone(),
             originals: index.originals,
+            top: index.top.unwrap_or(TOP_BY_DEFAULT),
             done: index.tracks.len() as u32,
             wanted: index.tracks.len() as u32,
             bytes: index.bytes(),
@@ -127,6 +169,7 @@ impl Downloads {
             net,
             base,
             index: Mutex::new(index),
+            cache,
             status: watch::channel(status).0,
             wake: Notify::new(),
             changed: AtomicBool::new(false),
@@ -165,12 +208,24 @@ impl Downloads {
         self.changed();
     }
 
+    /// Whether to keep top songs
+    pub fn set_top(&self, on: bool) {
+        {
+            let mut index = self.index.lock().unwrap();
+            index.top = Some(on);
+            index.picks.clear();
+            index.picked_at = 0;
+        }
+        self.changed();
+    }
+
     fn changed(&self) {
         let index = self.index.lock().unwrap();
         self.save(&index);
         self.status.send_modify(|s| {
             s.pins = index.pins.clone();
             s.originals = index.originals;
+            s.top = index.top.unwrap_or(TOP_BY_DEFAULT);
         });
         drop(index);
         self.changed.store(true, Ordering::Relaxed);
@@ -260,10 +315,17 @@ impl Downloads {
 
     async fn run(self: Arc<Self>) {
         let mut online = self.net.reach().subscribe();
+        let mut metered = self.net.reach().metered();
         loop {
             tokio::select! {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(RESYNC) => {}
+                // Songs may have waited for this
+                changed = metered.changed() => {
+                    if changed.is_err() || *metered.borrow_and_update() {
+                        continue;
+                    }
+                }
                 // Back, so whatever failed meanwhile goes again
                 changed = online.changed() => {
                     if changed.is_err() || !*online.borrow_and_update() {
@@ -292,13 +354,22 @@ impl Downloads {
     }
 
     async fn sync_once(&self) -> Result<(), String> {
-        self.changed.store(false, Ordering::Relaxed);
-        let (pins, originals) = {
+        let forced = self.changed.swap(false, Ordering::Relaxed);
+        let (pins, originals, keep_top) = {
             let index = self.index.lock().unwrap();
-            (index.pins.clone(), index.originals)
+            let fine = !index.picks_old()
+                && (*self.net.reach().metered().borrow()
+                    || index.picks.iter().all(|id| index.tracks.contains_key(id)));
+            // With only top songs, there's nothing to ask the server till tomorrow
+            if !forced && index.pins.is_empty() && index.top() && fine {
+                return Ok(());
+            }
+            (index.pins.clone(), index.originals, index.top())
         };
 
-        let (wanted, covers) = if pins.is_empty() {
+        // Top songs, which nobody asked for
+        let mut extra: Vec<i64> = Vec::new();
+        let (wanted, covers) = if pins.is_empty() && !keep_top {
             for file in ["library.json", "playlists.json", "user.json"] {
                 std::fs::remove_file(self.dir.join(file)).ok();
             }
@@ -307,7 +378,17 @@ impl Downloads {
             let library = self.get_json("/api/library").await?;
             let playlists = self.get_json("/api/playlists").await?;
             let user = self.get_json("/api/check-auth").await?;
-            let (wanted, covers) = resolve(&library, &playlists, &pins, originals);
+            let (asked, _) = resolve(&library, &playlists, &pins, originals);
+            if keep_top {
+                extra = self.picks(&library).await;
+                extra.retain(|id| !asked.contains_key(id));
+            }
+            let all: Vec<Pin> = pins
+                .iter()
+                .cloned()
+                .chain(extra.iter().map(|&id| Pin::Track { id }))
+                .collect();
+            let (wanted, covers) = resolve(&library, &playlists, &all, originals);
             let keep = wanted.keys().copied().collect();
             write_json(&self.dir.join("library.json"), &cut_library(library, &keep))?;
             write_json(&self.dir.join("playlists.json"), &playlists)?;
@@ -318,21 +399,30 @@ impl Downloads {
         self.forget(&wanted, &covers);
         let missing: Vec<i64> = {
             let index = self.index.lock().unwrap();
+            let ours: HashSet<i64> = extra.iter().copied().collect();
+            // What was asked for first
             wanted
-                .iter()
-                .filter(|(id, want)| {
-                    index
-                        .tracks
-                        .get(id)
-                        .is_none_or(|t| t.kind != want.kind || t.asset_id != want.asset_id)
+                .keys()
+                .filter(|id| !ours.contains(id))
+                .chain(&extra)
+                .filter(|id| {
+                    wanted.get(id).is_some_and(|want| {
+                        index
+                            .tracks
+                            .get(id)
+                            .is_none_or(|t| t.kind != want.kind || t.asset_id != want.asset_id)
+                    })
                 })
-                .map(|(&id, _)| id)
+                .copied()
                 .collect()
         };
         self.status.send_modify(|s| {
             s.wanted = wanted.len() as u32;
             s.done = (wanted.len() - missing.len()) as u32;
+            s.waiting = 0;
         });
+        let metered = self.net.reach().metered();
+        let extra: HashSet<i64> = extra.into_iter().collect();
 
         let mut failures = 0;
         let mut saved = Instant::now();
@@ -341,7 +431,15 @@ impl Downloads {
                 return Ok(());
             }
             let want = &wanted[&id];
-            match self.download_track(id, want).await {
+            let got = match self.copy_streamed(id, want).await {
+                Some(bytes) => Ok(bytes),
+                None if extra.contains(&id) && *metered.borrow() => {
+                    self.status.send_modify(|s| s.waiting += 1);
+                    continue;
+                }
+                None => self.download_track(id, want).await,
+            };
+            match got {
                 Ok(bytes) => {
                     failures = 0;
                     let mut index = self.index.lock().unwrap();
@@ -465,6 +563,58 @@ impl Downloads {
         self.get(path).await?.json().await.map_err(|e| describe(&e))
     }
 
+    /// The top songs, picked again once a day. The last ones when that fails
+    async fn picks(&self, library: &Value) -> Vec<i64> {
+        let had = {
+            let index = self.index.lock().unwrap();
+            if !index.picks_old() {
+                // Without ones deleted since
+                let there: HashSet<i64> = array(&library["tracks"])
+                    .filter_map(|t| t["id"].as_i64())
+                    .collect();
+                let mut picks = index.picks.clone();
+                drop(index);
+                picks.retain(|id| there.contains(id));
+                self.index.lock().unwrap().picks = picks.clone();
+                return picks;
+            }
+            index.picks.clone()
+        };
+        let lately = format!("/api/listens/stats?days={}", top::DAYS);
+        let stats = async {
+            let lately = self.get_json(&lately).await?;
+            Ok::<_, String>((lately, self.get_json("/api/listens/stats").await?))
+        };
+        let (lately, ever) = match stats.await {
+            Ok(stats) => stats,
+            Err(err) => {
+                tracing::warn!("couldn't pick top songs: {err}");
+                return had;
+            }
+        };
+        let picks = top::pick(library, &lately, &ever, &had);
+        tracing::info!("picked {} top songs", picks.len());
+        let mut index = self.index.lock().unwrap();
+        // Turned off meanwhile
+        if index.top() {
+            index.picks = picks.clone();
+            index.picked_at = unix_now();
+            self.save(&index);
+        }
+        picks
+    }
+
+    /// Its bytes, when it was streamed in full before and is still the same file
+    async fn copy_streamed(&self, id: i64, want: &Want) -> Option<u64> {
+        let (cache, size) = (self.cache.clone()?, want.size?);
+        // As the page asks for it
+        let (kind, asset_id) = (kind_name(want.kind), want.asset_id);
+        let path = format!("/api/tracks/{id}/stream?prefer={kind}&v={asset_id}");
+        let (url, to) = (self.base.join(&path).ok()?, self.track_path(id, want.kind));
+        let copied = tokio::task::spawn_blocking(move || cache.copy(&url, size, &to)).await;
+        copied.is_ok_and(|copied| copied).then_some(size)
+    }
+
     async fn download_track(&self, id: i64, want: &Want) -> Result<u64, String> {
         let prefer = kind_name(want.kind);
         let path = format!("/api/tracks/{id}/stream?prefer={prefer}");
@@ -551,7 +701,7 @@ fn resolve(
         let rendition = |kind: &str| {
             array(&track["renditions"])
                 .find(|r| r["kind"] == kind)
-                .and_then(|r| r["assetId"].as_i64())
+                .and_then(|r| Some((r["assetId"].as_i64()?, r["size"].as_u64())))
         };
         let (opus, original) = (rendition("opus"), rendition("original"));
         let pick = if originals {
@@ -562,10 +712,17 @@ fn resolve(
             opus.map(|a| (SourceKind::Opus, a))
                 .or(original.map(|a| (SourceKind::Original, a)))
         };
-        let Some((kind, asset_id)) = pick else {
+        let Some((kind, (asset_id, size))) = pick else {
             continue;
         };
-        wanted.insert(id, Want { kind, asset_id });
+        wanted.insert(
+            id,
+            Want {
+                kind,
+                asset_id,
+                size,
+            },
+        );
         let album = track["albumId"].as_i64().and_then(|id| albums.get(&id));
         let cover = track["coverAssetId"]
             .as_i64()
@@ -575,6 +732,12 @@ fn resolve(
         covers.extend(album.and_then(|a| a["coverAssetId"].as_i64()));
     }
     (wanted, covers)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// reqwest's own message leaves out why, like the connection being reset
@@ -738,5 +901,192 @@ mod tests {
             cut["tracks"][0]["renditions"],
             json!([{ "kind": "opus", "assetId": 6 }])
         );
+    }
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use crate::cache::{Parts, Ranges};
+
+    /// Songs 1 to 4, `heard` lately. Every song is 4 bytes, "song"
+    struct Server {
+        base: Url,
+        asked: Arc<Mutex<Vec<String>>>,
+        /// Answers stats with a 500
+        broken: Arc<AtomicBool>,
+        heard: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl Server {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/", listener.local_addr().unwrap());
+            let server = Self {
+                base: Url::parse(&base).unwrap(),
+                asked: Arc::default(),
+                broken: Arc::default(),
+                heard: Arc::new(Mutex::new(vec![1, 2])),
+            };
+            let (asked, broken) = (server.asked.clone(), server.broken.clone());
+            let heard = server.heard.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = vec![0; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or("/").to_string();
+                    asked.lock().unwrap().push(path.clone());
+                    let mut status = "200 OK";
+                    let body = if path == "/api/library" {
+                        let tracks: Vec<Value> = (1..=4)
+                            .map(|id| {
+                                json!({ "id": id, "durationMs": 1000, "artistIds": [],
+                                    "createdAt": "2026-01-01",
+                                    "renditions": [{ "kind": "opus", "assetId": id * 10, "size": 4 }] })
+                            })
+                            .collect();
+                        json!({ "tracks": tracks, "albums": [], "artists": [] }).to_string()
+                    } else if path.starts_with("/api/listens/stats") {
+                        if broken.load(Ordering::Relaxed) {
+                            status = "500 Broken";
+                        }
+                        let heard = heard.lock().unwrap();
+                        let tracks: Vec<Value> = heard
+                            .iter()
+                            .map(|id| json!({ "trackId": id, "seconds": 100 }))
+                            .collect();
+                        json!({ "tracks": tracks }).to_string()
+                    } else if path.contains("/stream") {
+                        "song".into()
+                    } else {
+                        "[]".into()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all((head + &body).as_bytes()).await.ok();
+                }
+            });
+            server
+        }
+
+        fn asked(&self, part: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|a| a.contains(part)).count()
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("downloads-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open(dir: &Path, server: &Server, metered: bool) -> (Arc<Downloads>, Arc<SongCache>) {
+        let net = Net::new(reqwest::Client::new);
+        net.reach().set_metered(metered);
+        let cache = Arc::new(SongCache::new(dir.join("cache"), 1000));
+        let downloads = Downloads::open(
+            dir.join("downloads"),
+            Arc::new(net),
+            server.base.clone(),
+            Some(cache.clone()),
+        );
+        (downloads, cache)
+    }
+
+    /// As if it was streamed in full
+    fn stream(server: &Server, cache: &Arc<SongCache>, id: i64, bytes: &[u8]) {
+        let path = format!("/api/tracks/{id}/stream?prefer=opus&v={}", id * 10);
+        let parts = Parts {
+            len: bytes.len() as u64,
+            etag: None,
+            ranges: Ranges::default(),
+        };
+        let song = cache.partial(&server.base.join(&path).unwrap(), parts);
+        let song = song.unwrap();
+        assert!(song.write(0, bytes));
+        song.finish();
+    }
+
+    async fn until(downloads: &Downloads, what: &str, ready: impl Fn(&DownloadStatus) -> bool) {
+        let mut status = downloads.status();
+        let waited =
+            tokio::time::timeout(Duration::from_secs(5), status.wait_for(|s| ready(s))).await;
+        if waited.is_err() {
+            panic!("waited for {what}, have {:?}", downloads.status().borrow());
+        }
+    }
+
+    #[tokio::test]
+    async fn top_songs_wait_for_wifi_except_streamed_ones() {
+        let (server, dir) = (Server::start().await, temp("top"));
+        let (downloads, cache) = open(&dir, &server, true);
+        stream(&server, &cache, 1, b"same");
+        // Changed on the server since
+        stream(&server, &cache, 2, b"older");
+        // Asked for, so it's downloaded whatever the network
+        downloads.set_pin(Pin::Track { id: 3 }, true);
+        downloads.set_top(true);
+        until(&downloads, "the others to wait", |s| {
+            !s.syncing && s.waiting == 2
+        })
+        .await;
+        assert_eq!(downloads.tracks(), [1, 3]);
+        assert_eq!(server.asked("/stream"), 1);
+        let file = downloads.file(1, SourceKind::Opus).unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"same");
+
+        downloads.net.reach().set_metered(false);
+        until(&downloads, "all of them", |s| !s.syncing && s.done == 4).await;
+        assert_eq!(downloads.status().borrow().waiting, 0);
+        let file = downloads.file(2, SourceKind::Opus).unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"song");
+
+        // Off, only what was asked for stays
+        downloads.set_top(false);
+        until(&downloads, "them to go", |s| !s.syncing && s.wanted == 1).await;
+        assert_eq!(downloads.tracks(), [3]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn top_songs_are_picked_once_a_day() {
+        let (server, dir) = (Server::start().await, temp("daily"));
+        let (downloads, _) = open(&dir, &server, false);
+        downloads.set_top(true);
+        until(&downloads, "all of them", |s| !s.syncing && s.done == 4).await;
+        let asked = server.asked("");
+        downloads.sync();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(server.asked(""), asked, "nothing to ask till tomorrow");
+
+        // Tomorrow the stats don't come, so what's there stays
+        downloads.index.lock().unwrap().picked_at = 1;
+        server.broken.store(true, Ordering::Relaxed);
+        downloads.sync();
+        for _ in 0..100 {
+            if server.asked("/api/listens/stats") > 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(server.asked("/api/listens/stats") > 2);
+        assert_eq!(downloads.tracks(), [1, 2, 3, 4]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reads_what_older_builds_kept() {
+        let index: Index = serde_json::from_str(
+            r#"{"pins":[{"type":"track","id":1}],"originals":true,"tracks":{},"covers":{}}"#,
+        )
+        .unwrap();
+        assert_eq!((index.pins.len(), index.top), (1, None));
     }
 }

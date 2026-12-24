@@ -176,6 +176,7 @@ impl Player {
             dir.clone(),
             Arc::new(Net::new(reqwest::Client::new)),
             base.clone(),
+            None,
         );
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, snapshots) = watch::channel(PlayerSnapshot::default());

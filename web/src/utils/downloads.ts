@@ -122,6 +122,12 @@ export const setOriginals = async (on: boolean) => {
 	await commands.downloadsOriginals(on);
 };
 
+/** Keeps the most played and newest songs too */
+export const setTop = async (on: boolean) => {
+	const { commands } = await bindings();
+	await commands.downloadsTop(on);
+};
+
 /** Checks the server for changes to what's kept */
 export const syncDownloads = async () => {
 	const { commands } = await bindings();

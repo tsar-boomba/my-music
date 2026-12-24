@@ -2215,6 +2215,7 @@ mod tests {
             dir.to_path_buf(),
             Arc::new(Net::new(reqwest::Client::new)),
             base.clone(),
+            None,
         );
         Engine::new(
             Arc::new(Net::new(reqwest::Client::new)),

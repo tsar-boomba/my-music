@@ -260,6 +260,7 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
             .map(|d| d.join("sessions").join(format!("{key}.json"))),
     ));
     let reach = Arc::new(Reach::default());
+    reach.set_metered(crate::network::metered());
     let net = Arc::new(Net::new(Remote::client_maker(&server, &session)).sharing(reach.clone()));
     let covers = app.path().app_data_dir().ok().map(|d| d.join("covers"));
     #[cfg(target_os = "ios")]

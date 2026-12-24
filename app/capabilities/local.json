@@ -18,6 +18,7 @@
 		"allow-downloads-status",
 		"allow-downloads-pin",
 		"allow-downloads-originals",
+		"allow-downloads-top",
 		"allow-downloaded-tracks",
 		"allow-cached-songs",
 		"allow-song-cache",

@@ -6,7 +6,7 @@ import { useLibrary } from '../../utils/maps';
 import { useOnline } from '../../utils/online';
 import { usePlaylists } from '../../utils/playlists';
 import { confirmRemoveDownload } from '../DownloadButton';
-import { Pin, downloadSize, formatSize, isPinned, setOriginals, setPinned, syncDownloads, useDownloads } from '../../utils/downloads';
+import { Pin, downloadSize, formatSize, isPinned, setOriginals, setPinned, setTop, syncDownloads, useDownloads } from '../../utils/downloads';
 
 /** How much of what's streamed is kept. Nothing in apps from before it could change */
 const StreamedSongs = () => {
@@ -62,6 +62,29 @@ const StreamedSongs = () => {
 				</Text>
 			)}
 		</Stack>
+	);
+};
+
+/** The most played and newest songs, for when it's offline unexpectedly. Not in apps from before it */
+const TopSongs = ({ on, waiting }: { on: boolean; waiting: number }) => {
+	const [knows, setKnows] = useState(false);
+	useEffect(() => void NATIVE_API.then((api) => setKnows(api >= 6)), []);
+	if (!knows) return null;
+	return (
+		<Switch
+			label='Always keep my top songs on this device'
+			description={
+				on && waiting
+					? `${waiting} ${waiting === 1 ? 'song is' : 'songs are'} waiting for Wi-Fi`
+					: 'Your 100 most played and the 50 newest, downloaded on Wi-Fi'
+			}
+			checked={on}
+			onChange={(e) =>
+				e.currentTarget.checked
+					? setTop(true).catch(console.error)
+					: confirmRemoveDownload('your top songs', () => setTop(false))
+			}
+		/>
 	);
 };
 
@@ -144,6 +167,7 @@ export const Downloads = () => {
 						: confirmRemoveDownload('the whole library', () => setPinned({ type: 'library' }, false))
 				}
 			/>
+			{!wholeLibrary && <TopSongs on={status.top} waiting={status.waiting} />}
 			<Text mt='sm'>Download songs as</Text>
 			<SegmentedControl
 				value={status.originals ? 'original' : 'opus'}

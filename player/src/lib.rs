@@ -12,6 +12,7 @@ pub mod queue;
 mod quiet;
 mod resample;
 mod source;
+mod top;
 pub mod types;
 
 use std::sync::Arc;

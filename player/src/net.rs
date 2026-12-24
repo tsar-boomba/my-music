@@ -95,6 +95,8 @@ pub struct Reach {
     check: Notify,
     /// As the device sees it, which can't tell whether the server answers
     network: AtomicBool,
+    /// On cellular or low data mode, where only what's asked for is downloaded
+    metered: watch::Sender<bool>,
     /// When it last got one, it may take a moment to carry anything
     network_since: Mutex<Option<Instant>>,
 }
@@ -105,6 +107,7 @@ impl Default for Reach {
             online: watch::channel(true).0,
             check: Notify::new(),
             network: AtomicBool::new(true),
+            metered: watch::channel(false).0,
             network_since: Mutex::default(),
         }
     }
@@ -131,6 +134,15 @@ impl Reach {
         } else {
             self.set(false);
         }
+    }
+
+    pub fn set_metered(&self, metered: bool) {
+        self.metered
+            .send_if_modified(|was| std::mem::replace(was, metered) != metered);
+    }
+
+    pub fn metered(&self) -> watch::Receiver<bool> {
+        self.metered.subscribe()
     }
 
     /// Got a network lately, so checks that fail may soon work
