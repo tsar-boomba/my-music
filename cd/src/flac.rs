@@ -26,6 +26,8 @@ const BLOCK_BYTES: usize = BLOCK * CHANNELS * 2;
 const PADDING: usize = 16 * 1024;
 /// Metadata block lengths are 24 bits
 const MAX_BLOCK_LEN: usize = (1 << 24) - 1;
+/// A cover's data, with room for what describes it
+pub const MAX_PICTURE: usize = MAX_BLOCK_LEN - 1024;
 
 /// A front cover for the PICTURE block
 #[derive(Debug, Clone)]

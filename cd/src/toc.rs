@@ -69,28 +69,28 @@ impl Toc {
         self.tracks.iter().filter(|t| t.is_audio)
     }
 
-    /// The audio session as MusicBrainz sees it: first and last audio track
-    /// and the lead-out, which for CD-Extra is the data track minus the gap
-    pub fn audio_session(&self) -> Option<(u8, u8, u32)> {
-        let first = self.tracks.iter().find(|t| t.is_audio)?;
+    /// The audio session as MusicBrainz sees it: its tracks, up to the last
+    /// audio one, and the lead-out, which for CD-Extra is the data track minus
+    /// the gap. Data tracks before that count, releases start with track 1
+    pub fn audio_session(&self) -> Option<(&[TocTrack], u32)> {
         let last_idx = self.tracks.iter().rposition(|t| t.is_audio)?;
-        let last = &self.tracks[last_idx];
         let leadout = match self.tracks.get(last_idx + 1) {
             Some(data) => data.start_lba.saturating_sub(SESSION_GAP),
             None => self.leadout_lba,
         };
-        Some((first.number, last.number, leadout))
+        Some((&self.tracks[..=last_idx], leadout))
     }
 
     /// MusicBrainz disc id, as libdiscid computes it
     pub fn musicbrainz_id(&self) -> Option<String> {
-        let (first, last, leadout) = self.audio_session()?;
+        let (tracks, leadout) = self.audio_session()?;
+        let (first, last) = (tracks[0].number, tracks[tracks.len() - 1].number);
         if last > 99 {
             return None;
         }
         let mut offsets = [0u32; 100];
         offsets[0] = leadout + PREGAP;
-        for t in self.audio_tracks().filter(|t| t.number <= last) {
+        for t in tracks {
             offsets[t.number as usize] = t.start_lba + PREGAP;
         }
 
@@ -105,17 +105,13 @@ impl Toc {
     /// `toc` param for MusicBrainz fuzzy lookups:
     /// first, last, lead-out, then each track's offset
     pub fn musicbrainz_toc(&self) -> Option<String> {
-        let (first, last, leadout) = self.audio_session()?;
+        let (tracks, leadout) = self.audio_session()?;
         let mut parts = vec![
-            first.to_string(),
-            last.to_string(),
+            tracks[0].number.to_string(),
+            tracks[tracks.len() - 1].number.to_string(),
             (leadout + PREGAP).to_string(),
         ];
-        parts.extend(
-            self.audio_tracks()
-                .filter(|t| t.number <= last)
-                .map(|t| (t.start_lba + PREGAP).to_string()),
-        );
+        parts.extend(tracks.iter().map(|t| (t.start_lba + PREGAP).to_string()));
         Some(parts.join("+"))
     }
 
@@ -147,9 +143,9 @@ impl From<&cd_da_reader::Toc> for Toc {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                // CD-Extra: the audio track before a data track ends at the session gap
+                // CD-Extra: the last audio track ends at the session gap
                 let end = match toc.tracks.get(i + 1) {
-                    Some(next) if t.is_audio && !next.is_audio => {
+                    Some(next) if t.is_audio && !toc.tracks[i + 1..].iter().any(|t| t.is_audio) => {
                         next.start_lba.saturating_sub(SESSION_GAP)
                     }
                     Some(next) => next.start_lba,
@@ -249,6 +245,20 @@ mod tests {
     fn cd_extra_uses_audio_session() {
         let mut toc = Toc::from_lbas(1, &[0, 10_000, 40_000], 60_000);
         toc.tracks[2].is_audio = false;
-        assert_eq!(toc.audio_session(), Some((1, 2, 40_000 - SESSION_GAP)));
+        assert_eq!(
+            toc.audio_session(),
+            Some((&toc.tracks[..2], 40_000 - SESSION_GAP))
+        );
+    }
+
+    /// Like libdiscid, which keeps data tracks at the front
+    #[test]
+    fn data_track_first() {
+        let mut toc = Toc::from_lbas(1, &[0, 20_000, 40_000, 60_000], 80_000);
+        toc.tracks[0].is_audio = false;
+        assert_eq!(
+            toc.musicbrainz_id().unwrap(),
+            "1.gsOZ5qyZ5fc.ndDamWCFHJ368-"
+        );
     }
 }

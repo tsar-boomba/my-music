@@ -47,6 +47,11 @@ const pickedList = (names: CdName[], latin: boolean): PickedList => ({
 	latin,
 	value: names.map((n) => pick(n, latin)),
 });
+// Edited ones stay
+const switched = (p: Picked, latin: boolean): Picked =>
+	p.value === pick(p.name, p.latin) ? picked(p.name, latin) : { ...p, latin };
+const switchedList = (p: PickedList, latin: boolean): PickedList =>
+	p.value.join('\n') === pickedList(p.names, p.latin).value.join('\n') ? pickedList(p.names, latin) : { ...p, latin };
 const plain = (original: string): CdName => ({ original, latin: null, guess: false, source: null });
 
 const fromRelease = (album: CdAlbum, latin: boolean): Form => ({
@@ -221,9 +226,10 @@ export const ImportCd = () => {
 		};
 	}, []);
 
+	const importing = !!status;
 	// Waits for a disc
 	useEffect(() => {
-		if (drive) return;
+		if (drive || importing) return;
 		let stopped = false;
 		const look = async () => {
 			try {
@@ -241,7 +247,7 @@ export const ImportCd = () => {
 			stopped = true;
 			clearInterval(timer);
 		};
-	}, [drive]);
+	}, [drive, importing]);
 
 	const run = async (what: string, f: () => Promise<void>) => {
 		setBusy(what);
@@ -268,8 +274,9 @@ export const ImportCd = () => {
 		run('Reading the disc and looking it up…', async () => {
 			const read = await commands.cdDisc(drive);
 			setDisc(read);
+			if (read.lookupError) setError(`Couldn't ask MusicBrainz: ${read.lookupError}`);
 			if (!read.releases.length) setForm(blank(read));
-			else if (read.releases.length === 1) {
+			else if (read.releases.length === 1 && read.releases[0].exact) {
 				const album = await commands.cdRelease(read.releases[0].id);
 				setRelease(album);
 				setForm(fromRelease(album, latin));
@@ -302,12 +309,12 @@ export const ImportCd = () => {
 		if (!form) return;
 		setForm({
 			...form,
-			title: picked(form.title.name, on),
-			artists: pickedList(form.artists.names, on),
+			title: switched(form.title, on),
+			artists: switchedList(form.artists, on),
 			tracks: form.tracks.map((t) => ({
 				...t,
-				title: picked(t.title.name, on),
-				artists: pickedList(t.artists.names, on),
+				title: switched(t.title, on),
+				artists: switchedList(t.artists, on),
 			})),
 		});
 	};
@@ -331,7 +338,7 @@ export const ImportCd = () => {
 	const header = (
 		<Group justify='space-between'>
 			{!mobile && <Title order={2}>Import CD</Title>}
-			{(disc || status) && !status?.running && (
+			{(drive || status) && !status?.running && (
 				<Button size='xs' variant='light' color='gray' onClick={status ? another : reset} loading={busy === 'Ejecting…'}>
 					{status ? 'Import Another' : 'Read Again'}
 				</Button>
@@ -433,7 +440,7 @@ export const ImportCd = () => {
 						</Group>
 					) : (
 						<Text size='sm' c='dimmed'>
-							{disc.releases.length ? 'Filling it in yourself. ' : "MusicBrainz doesn't know this disc, fill in what it is. "}
+							{disc.releases.length ? 'Filling it in yourself. ' : `${disc.lookupError ? '' : "MusicBrainz doesn't know this disc, "}fill in what it is. `}
 							{!!disc.releases.length && (
 								<Anchor component='button' size='sm' onClick={() => setForm(null)}>
 									Back to MusicBrainz's
@@ -496,6 +503,7 @@ export const ImportCd = () => {
 							/>
 							<Group align='flex-end' gap='xs' wrap='nowrap'>
 								<TagsInput
+									splitChars={[]}
 									flex={1}
 									label='Album Artists'
 									value={form.artists.value}
@@ -545,6 +553,7 @@ export const ImportCd = () => {
 										/>
 										<Group gap='xs' wrap='nowrap'>
 											<TagsInput
+												splitChars={[]}
 												size='xs'
 												flex={1}
 												placeholder='Artists'

@@ -123,6 +123,9 @@ pub struct CdDisc {
     disc_id: Option<String>,
     tracks: Vec<CdTocTrack>,
     releases: Vec<CdRelease>,
+    /// Why MusicBrainz couldn't be asked. Older apps fail instead
+    #[specta(optional)]
+    lookup_error: Option<String>,
     /// Adds the disc to MusicBrainz, for when it isn't there
     submit_url: Option<String>,
 }
@@ -298,6 +301,10 @@ pub async fn cd_eject(state: tauri::State<'_, CdState>, drive: String) -> Result
     if state.status.lock().unwrap().running {
         return Err("a disc is being imported".into());
     }
+    // Nothing else, like another disk
+    if !cd_drives().await?.iter().any(|d| d.path == drive) {
+        return Err("that isn't a CD drive".into());
+    }
     blocking(move || my_music_cd::eject(&drive)).await?;
     *state.disc.lock().unwrap() = None;
     Ok(())
@@ -313,12 +320,11 @@ pub async fn cd_disc(
 ) -> Result<CdDisc, String> {
     let path = drive.clone();
     let toc = blocking(move || Drive::open(&path)?.read_toc()).await?;
-    let releases = state
-        .mb(&app)
-        .await?
-        .candidates(&toc)
-        .await
-        .map_err(|e| e.to_string())?;
+    // It can still be filled in by hand
+    let (releases, lookup_error) = match state.mb(&app).await?.candidates(&toc).await {
+        Ok(releases) => (releases, None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
     let disc = CdDisc {
         drive: drive.clone(),
         disc_id: toc.musicbrainz_id(),
@@ -344,6 +350,7 @@ pub async fn cd_disc(
                 exact: r.exact,
             })
             .collect(),
+        lookup_error,
         submit_url: submit_url(&toc),
     };
     *state.disc.lock().unwrap() = Some((drive, toc));
@@ -354,7 +361,7 @@ pub async fn cd_disc(
 fn submit_url(toc: &Toc) -> Option<String> {
     let id = toc.musicbrainz_id()?;
     let toc_param = toc.musicbrainz_toc()?;
-    let tracks = toc.audio_tracks().count();
+    let tracks = toc.audio_session()?.0.len();
     Some(format!(
         "https://musicbrainz.org/cdtoc/attach?id={id}&tracks={tracks}&toc={toc_param}"
     ))
@@ -551,8 +558,11 @@ async fn prepare_import(
         .unwrap()
         .clone()
         .filter(|m| Some(&m.release_id) == request.release_id.as_ref());
-    if request.title.trim().is_empty() || request.tracks.is_empty() {
-        return Err("pick some songs and give the album a title".into());
+    if request.title.trim().is_empty()
+        || request.tracks.is_empty()
+        || request.tracks.iter().any(|t| t.title.trim().is_empty())
+    {
+        return Err("pick some songs and give them and the album a title".into());
     }
     let server = {
         let native = crate::native(app, window, player, true).await?;
@@ -603,6 +613,14 @@ impl Job {
             }),
             _ => None,
         };
+        // It may have been swapped since
+        let drive = self.drive.clone();
+        if blocking(move || Drive::open(&drive)?.read_toc()).await? != self.toc {
+            return Err("this isn't the disc that was read, read it again".into());
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let (album_id, existed) = self.server.create_album(&self.import).await?;
         state.update(&self.app, |s| {
             s.album_id = Some(album_id);
@@ -683,7 +701,15 @@ impl Job {
         };
         let differs = |chosen: &str, original: &str| (chosen != original).then(|| original.into());
         let title = track.title.trim().to_string();
-        let artist = track.artists.join(", ");
+        // As credited, like "A feat. B", unless they were changed
+        let credit = |chosen: &[String], names: &[String], credit: &str| {
+            if chosen == names {
+                credit.to_string()
+            } else {
+                chosen.join(", ")
+            }
+        };
+        let artist = credit(&track.artists, &tags.artists, &tags.artist);
         let album = self.import.title.trim().to_string();
         tags.original_title = differs(&title, &tags.title).filter(|o: &String| !o.is_empty());
         tags.original_artist = differs(&artist, &tags.artist).filter(|o: &String| !o.is_empty());
@@ -692,13 +718,16 @@ impl Job {
         tags.artist = artist;
         tags.artists = track.artists.clone();
         tags.album = album;
-        tags.album_artist = self.import.artists.join(", ");
+        tags.album_artist = credit(
+            &self.import.artists,
+            &tags.album_artists,
+            &tags.album_artist,
+        );
         tags.album_artists = self.import.artists.clone();
-        if let Some(year) = self.import.year {
-            // A full date stays when it's the same year
-            if tags.date.as_deref().and_then(|d| d.get(..4)) != Some(&year.to_string()) {
-                tags.date = Some(year.to_string());
-            }
+        // A full date stays when it's the same year
+        let year = self.import.year.map(|y| y.to_string());
+        if tags.date.as_deref().and_then(|d| d.get(..4)) != year.as_deref() {
+            tags.date = year;
         }
         tags
     }
@@ -901,7 +930,8 @@ impl Server {
             .map(|_| ())
     }
 
-    /// One upload per song, added straight into the album
+    /// One upload per song, added straight into the album. Discarded if it
+    /// can't be
     async fn add_song(
         &self,
         album_id: i64,
@@ -926,6 +956,24 @@ impl Server {
             .json()
             .await
             .map_err(|e| e.to_string())?;
+        let added = self
+            .add_upload(&session, album_id, song, import, data)
+            .await;
+        if added.is_err() {
+            let session = self.url(&format!("/uploads/{}", session.id))?;
+            self.send(|c| c.delete(session.clone())).await.ok();
+        }
+        added
+    }
+
+    async fn add_upload(
+        &self,
+        session: &Session,
+        album_id: i64,
+        song: &Ripped,
+        import: &CdImport,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
         let file_id = session.files.first().ok_or("the upload has no file")?.id;
         let url = self.url(&format!("/uploads/{}/files/{file_id}", session.id))?;
         let landed: Session = self
@@ -936,8 +984,6 @@ impl Server {
             .map_err(|e| e.to_string())?;
         let file = landed.files.first().ok_or("the upload has no file")?;
         if file.status != "ready" {
-            let session = self.url(&format!("/uploads/{}", session.id))?;
-            self.send(|c| c.delete(session.clone())).await.ok();
             return Err(match file.status.as_str() {
                 "duplicate" => {
                     std::fs::remove_file(&song.path).ok();

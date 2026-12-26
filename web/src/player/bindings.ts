@@ -35,7 +35,7 @@ export const commands = {
 	setSongCache: (gb: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_song_cache", { gb }, options),
 	/**  What's saved for offline: library, playlists or user, as JSON */
 	offlineData: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("offline_data", { name }, options),
-	/**  Back to the server's page, if it can be reached */
+	/**  Back to the server's page, which works offline too */
 	goOnline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_online", undefined, options),
 	/**  To the bundled page, playing what's downloaded */
 	goOffline: (options?: InvokeOptions) => __TAURI_INVOKE<null>("go_offline", undefined, options),
@@ -54,8 +54,8 @@ export const commands = {
 	/**  Whether the server can be reached now, `ServerReachable` says when it changes */
 	serverReachable: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("server_reachable", undefined, options),
 	/**
-	 *  The device's network as the page sees it. Gone is offline for sure,
-	 *  back is checked right away
+	 *  The device's network as the page sees it, for where the OS isn't asked.
+	 *  Gone is offline for sure, back is checked right away
 	 */
 	networkChanged: (up: boolean, options?: InvokeOptions) => __TAURI_INVOKE<void>("network_changed", { up }, options),
 	cdDrives: (options?: InvokeOptions) => __TAURI_INVOKE<CdDrive[]>("cd_drives", undefined, options),
@@ -110,6 +110,8 @@ export type CdDisc = {
 	discId: string | null,
 	tracks: CdTocTrack[],
 	releases: CdRelease[],
+	/**  Why MusicBrainz couldn't be asked. Older apps fail instead */
+	lookupError?: string | null,
 	/**  Adds the disc to MusicBrainz, for when it isn't there */
 	submitUrl: string | null,
 };

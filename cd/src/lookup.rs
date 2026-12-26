@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     Result,
-    flac::Picture,
+    flac::{MAX_PICTURE, Picture},
     metadata::{DiscMetadata, MbDiscLookup, MbRelease, ReleaseCandidate},
     toc::Toc,
 };
@@ -194,7 +194,9 @@ impl MusicBrainz {
             urls.push(format!("{CAA}/release-group/{rg}/front"));
         }
         for url in urls {
-            let res = self.http.get(&url).send().await?;
+            let Ok(res) = self.http.get(&url).send().await else {
+                continue;
+            };
             if !res.status().is_success() {
                 continue;
             }
@@ -204,8 +206,13 @@ impl MusicBrainz {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("image/jpeg")
                 .to_owned();
-            let data = res.bytes().await?.to_vec();
-            return Ok(Some(Picture { mime, data }));
+            match res.bytes().await {
+                Ok(data) if data.len() <= MAX_PICTURE => {
+                    let data = data.to_vec();
+                    return Ok(Some(Picture { mime, data }));
+                }
+                _ => continue,
+            }
         }
         Ok(None)
     }

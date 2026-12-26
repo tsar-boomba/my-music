@@ -100,13 +100,13 @@ pub struct Alias {
 }
 
 /// Best English alias: en locale and primary, then any en locale.
-/// Search hints are misspellings, never used
+/// Search hints are misspellings and legal names aren't on records, never used
 pub fn english_alias(aliases: &[Alias]) -> Option<&str> {
     let en = |a: &&Alias| {
         a.locale
             .as_deref()
             .is_some_and(|l| l == "en" || l.starts_with("en_") || l.starts_with("en-"))
-            && a.kind.as_deref() != Some("Search hint")
+            && !matches!(a.kind.as_deref(), Some("Search hint" | "Legal name"))
             && is_latin(&a.name)
     };
     let mut en = aliases.iter().filter(en);

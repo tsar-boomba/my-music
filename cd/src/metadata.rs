@@ -183,17 +183,24 @@ impl MbRelease {
             .filter_map(|r| r.release.as_ref().map(|r| r.id.as_str()))
     }
 
-    /// The medium this disc is: by disc id, else by track count
+    /// The medium this disc is: by disc id, else by track count and lengths
     pub fn medium_for(&self, toc: &Toc) -> Option<&MbMedium> {
         let id = toc.musicbrainz_id();
-        let tracks = toc.audio_tracks().count() as u32;
+        let (tracks, _) = toc.audio_session()?;
+        let count = tracks.len();
+        let off_by = |m: &MbMedium| -> u64 {
+            let lengths = m.tracks.iter().map(|t| t.length.unwrap_or_default());
+            let ms = tracks.iter().map(|t| (t.seconds() * 1000.0) as u64);
+            lengths.zip(ms).map(|(a, b)| a.abs_diff(b)).sum()
+        };
         self.media
             .iter()
             .find(|m| id.is_some() && m.discs.iter().any(|d| Some(&d.id) == id.as_ref()))
             .or_else(|| {
                 self.media
                     .iter()
-                    .find(|m| m.track_count == tracks || m.tracks.len() as u32 == tracks)
+                    .filter(|m| m.track_count as usize == count || m.tracks.len() == count)
+                    .min_by_key(|m| off_by(m))
             })
     }
 }
@@ -391,11 +398,6 @@ impl DiscMetadata {
             p.media
                 .iter()
                 .find(|m| m.position == medium.position && m.tracks.len() == medium.tracks.len())
-                .or_else(|| {
-                    p.media
-                        .iter()
-                        .find(|m| m.tracks.len() == medium.tracks.len())
-                })
         });
 
         let album_latin = names::title_latin(&release.title, pseudo.map(|p| p.title.as_str()))
@@ -409,12 +411,13 @@ impl DiscMetadata {
             });
 
         // Disc tracks line up with the medium's by order
-        let disc_tracks: Vec<u8> = toc.audio_tracks().map(|t| t.number).collect();
         let tracks = medium
             .tracks
             .iter()
+            .zip(&toc.tracks)
             .enumerate()
-            .map(|(i, t)| {
+            .filter(|(_, (_, disc))| disc.is_audio)
+            .map(|(i, (t, disc))| {
                 // Same recording, else same place
                 let pt = pseudo_medium.and_then(|m| {
                     let rec = t.recording.as_ref().map(|r| &r.id);
@@ -432,7 +435,7 @@ impl DiscMetadata {
                     .map(|pt| pt.artist_credit.as_slice())
                     .filter(|c| !c.is_empty());
                 TrackMetadata {
-                    number: disc_tracks.get(i).copied().unwrap_or(i as u8 + 1),
+                    number: disc.number,
                     title: Name {
                         original: t.title.clone(),
                         latin: names::title_latin(&t.title, pt.map(|p| p.title.as_str())),
@@ -493,7 +496,7 @@ impl DiscMetadata {
                 .map(|a| a.sort_name.as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
-            track_number: index as u32 + 1,
+            track_number: u32::from(t.number),
             track_total: self.tracks.len() as u32,
             disc_number: self.disc_number,
             disc_total: self.disc_count,

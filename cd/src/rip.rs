@@ -88,7 +88,7 @@ impl Drive {
         mut sink: impl FnMut(&[u8]) -> Result<()>,
         mut progress: impl FnMut(RipProgress) -> bool,
     ) -> Result<RipReport> {
-        if !track.is_audio {
+        if !track.is_audio || track.sectors == 0 {
             return Err(Error::NoTrack(track.number));
         }
         let started = Instant::now();
