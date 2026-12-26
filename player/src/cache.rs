@@ -113,6 +113,11 @@ impl SongCache {
         self.path(url).is_file()
     }
 
+    /// Like when it doesn't play
+    pub fn remove(&self, url: &Url) {
+        fs::remove_file(self.path(url)).ok();
+    }
+
     /// The song's file, marked as just played
     pub fn get(&self, url: &Url) -> Option<PathBuf> {
         let path = self.path(url);
@@ -354,7 +359,7 @@ impl Partial {
 }
 
 /// Never half written
-fn replace(to: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(to: &Path, bytes: &[u8]) -> io::Result<()> {
     let new = to.with_extension("part");
     fs::write(&new, bytes)?;
     fs::rename(new, to)

@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,11 +20,12 @@ use specta::Type;
 use tokio::{
     io::AsyncWriteExt,
     sync::{Notify, watch},
+    task::AbortHandle,
 };
 
 use crate::{
-    cache::SongCache,
-    net::{Net, is_gateway_error},
+    cache::{SongCache, replace},
+    net::{Failure, FetchError, Net, is_gateway_error, is_page},
     top,
     types::SourceKind,
 };
@@ -140,6 +141,7 @@ pub struct Downloads {
     wake: Notify,
     /// Pins changed mid-sync, so it starts over
     changed: AtomicBool,
+    task: OnceLock<AbortHandle>,
 }
 
 impl Downloads {
@@ -173,9 +175,18 @@ impl Downloads {
             status: watch::channel(status).0,
             wake: Notify::new(),
             changed: AtomicBool::new(false),
+            task: OnceLock::new(),
         });
-        tokio::spawn(downloads.clone().run());
+        let task = tokio::spawn(downloads.clone().run());
+        downloads.task.set(task.abort_handle()).ok();
         downloads
+    }
+
+    /// Stops syncing, before another one opens `dir`
+    pub fn stop(&self) {
+        if let Some(task) = self.task.get() {
+            task.abort();
+        }
     }
 
     /// Where everything's kept, other offline state can go here too
@@ -252,6 +263,16 @@ impl Downloads {
         (self.kind(track_id) == Some(kind)).then(|| self.track_path(track_id, kind))
     }
 
+    /// Its file doesn't play, the next sync downloads it again
+    pub fn drop_file(&self, track_id: i64, kind: SourceKind) {
+        if let Some(path) = self.file(track_id, kind) {
+            std::fs::remove_file(path).ok();
+            let mut index = self.index.lock().unwrap();
+            index.tracks.remove(&track_id);
+            self.save(&index);
+        }
+    }
+
     pub fn cover(&self, asset_id: i64) -> Option<PathBuf> {
         let has = self.index.lock().unwrap().covers.contains_key(&asset_id);
         has.then(|| self.cover_path(asset_id))
@@ -304,9 +325,7 @@ impl Downloads {
     fn save(&self, index: &Index) {
         let write = || {
             std::fs::create_dir_all(&self.dir)?;
-            let tmp = self.dir.join("index.json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec(index)?)?;
-            std::fs::rename(tmp, self.dir.join("index.json"))
+            replace(&self.dir.join("index.json"), &serde_json::to_vec(index)?)
         };
         if let Err(err) = write() {
             tracing::warn!("couldn't save downloads: {err}");
@@ -425,6 +444,7 @@ impl Downloads {
         let extra: HashSet<i64> = extra.into_iter().collect();
 
         let mut failures = 0;
+        let mut refused = None;
         let mut saved = Instant::now();
         for id in missing {
             if self.changed.load(Ordering::Relaxed) {
@@ -468,12 +488,17 @@ impl Downloads {
                 }
                 Err(err) => {
                     tracing::warn!("downloading track {id} failed: {err}");
+                    // Only this one, the rest may be fine
+                    if !err.transient() {
+                        refused = Some(err.message);
+                        continue;
+                    }
                     // Cut off midway, the next one starts on new connections
                     self.net.fresh();
                     failures += 1;
                     if failures >= MAX_FAILURES {
                         self.save(&self.index.lock().unwrap());
-                        return Err(err);
+                        return Err(err.message);
                     }
                 }
             }
@@ -494,11 +519,17 @@ impl Downloads {
                     drop(index);
                     self.status.send_modify(|s| s.bytes = total);
                 }
-                Err(err) => tracing::warn!("downloading cover {id} failed: {err}"),
+                Err(err) => {
+                    tracing::warn!("downloading cover {id} failed: {err}");
+                    if err.transient() {
+                        refused = Some(err.message);
+                        break;
+                    }
+                }
             }
         }
         self.save(&self.index.lock().unwrap());
-        Ok(())
+        refused.map_or(Ok(()), Err)
     }
 
     /// Deletes what isn't wanted anymore. Ones wanted in another form stay
@@ -539,22 +570,24 @@ impl Downloads {
 
     /// A dead connection, like after the phone slept or changed networks,
     /// gets one more try on new ones
-    async fn get(&self, path: &str) -> Result<Response, String> {
+    async fn get(&self, path: &str) -> Result<Response, FetchError> {
         let url = self.base.join(path).map_err(|e| e.to_string())?;
         let res = match self.net.client().get(url.clone()).send().await {
             Ok(res) => Ok(res),
             Err(_) => self.net.fresh().get(url).send().await,
         };
         match res {
+            Ok(res) if is_page(&res) || is_gateway_error(res.status()) => {
+                Err(transient(format!("{} not from the server", res.status())))
+            }
             Ok(res) => {
-                if !is_gateway_error(res.status()) {
-                    self.net.reach().answered();
-                }
-                res.error_for_status().map_err(|e| describe(&e))
+                self.net.reach().answered();
+                Ok(res.error_for_status().map_err(|e| describe(&e))?)
             }
             Err(err) => {
                 self.net.reach().check();
-                Err(format!("couldn't reach the server: {}", describe(&err)))
+                let err = describe(&err);
+                Err(transient(format!("couldn't reach the server: {err}")))
             }
         }
     }
@@ -615,19 +648,19 @@ impl Downloads {
         copied.is_ok_and(|copied| copied).then_some(size)
     }
 
-    async fn download_track(&self, id: i64, want: &Want) -> Result<u64, String> {
+    async fn download_track(&self, id: i64, want: &Want) -> Result<u64, FetchError> {
         let prefer = kind_name(want.kind);
         let path = format!("/api/tracks/{id}/stream?prefer={prefer}");
         self.download(&path, &self.track_path(id, want.kind)).await
     }
 
-    async fn download_cover(&self, id: i64) -> Result<u64, String> {
+    async fn download_cover(&self, id: i64) -> Result<u64, FetchError> {
         let path = format!("/api/assets/{id}?size={COVER_SIZE}");
         self.download(&path, &self.cover_path(id)).await
     }
 
     /// Into a temporary file first, so a cut off download is never taken for a whole one
-    async fn download(&self, path: &str, to: &Path) -> Result<u64, String> {
+    async fn download(&self, path: &str, to: &Path) -> Result<u64, FetchError> {
         let mut res = self.get(path).await?;
         let dir = to.parent().expect("files are in a folder");
         tokio::fs::create_dir_all(dir)
@@ -639,11 +672,12 @@ impl Downloads {
             .map_err(|e| e.to_string())?;
         let mut bytes = 0;
         let written = async {
-            while let Some(chunk) = res.chunk().await.map_err(|e| describe(&e))? {
+            while let Some(chunk) = res.chunk().await.map_err(|e| transient(describe(&e)))? {
                 file.write_all(&chunk).await.map_err(|e| e.to_string())?;
                 bytes += chunk.len() as u64;
             }
-            file.flush().await.map_err(|e| e.to_string())
+            file.flush().await.map_err(|e| e.to_string())?;
+            Ok::<_, FetchError>(())
         };
         if let Err(err) = written.await {
             tokio::fs::remove_file(&tmp).await.ok();
@@ -741,6 +775,10 @@ fn unix_now() -> u64 {
 }
 
 /// reqwest's own message leaves out why, like the connection being reset
+fn transient(message: String) -> FetchError {
+    FetchError::new(Failure::Transient, message)
+}
+
 fn describe(err: &reqwest::Error) -> String {
     let mut message = err.to_string();
     let mut source = std::error::Error::source(err);

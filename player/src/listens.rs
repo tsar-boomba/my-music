@@ -17,6 +17,7 @@ use tokio::{
 };
 
 use crate::{
+    cache::replace,
     net::{Failure, Net},
     types::PlayerEvent,
 };
@@ -302,7 +303,7 @@ async fn record_plays(
         if let Some(file) = &file
             && let Err(err) = serde_json::to_vec(pending)
                 .map_err(std::io::Error::other)
-                .and_then(|bytes| std::fs::write(file, bytes))
+                .and_then(|bytes| replace(file, &bytes))
         {
             tracing::warn!("couldn't keep plays: {err}");
         }
@@ -447,7 +448,7 @@ async fn send(
             let batch: Vec<_> = pending.values().collect();
             let written = serde_json::to_vec(&batch)
                 .map_err(std::io::Error::other)
-                .and_then(|bytes| std::fs::write(file, bytes));
+                .and_then(|bytes| replace(file, &bytes));
             if let Err(err) = written {
                 tracing::warn!("couldn't keep listens: {err}");
             }

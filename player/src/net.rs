@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode, header::CONTENT_TYPE};
 use tokio::sync::{Notify, watch};
 
 /// Wall time, which keeps counting while the phone sleeps
@@ -183,6 +183,12 @@ impl Reach {
 /// A network that just came may take this long to carry anything
 const NETWORK_SETTLES: Duration = Duration::from_secs(15);
 
+/// A web page instead of what was asked for, like a Wi-Fi's login page
+pub fn is_page(res: &Response) -> bool {
+    let kind = res.headers().get(CONTENT_TYPE);
+    kind.is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"))
+}
+
 /// What a proxy in front of the server says when the server's down
 pub fn is_gateway_error(status: StatusCode) -> bool {
     matches!(status.as_u16(), 502 | 504 | 520..=530)
@@ -197,12 +203,16 @@ pub enum Failure {
     Gone,
     /// Turned down, trying again won't change that
     Refused,
+    /// The song's file is another one now, it has to start over
+    Changed,
 }
 
 impl Failure {
     pub fn of_status(status: StatusCode) -> Self {
         match status.as_u16() {
             404 | 410 => Self::Gone,
+            // Past its end, it was longer
+            416 => Self::Changed,
             408 | 429 | 500..=599 => Self::Transient,
             _ => Self::Refused,
         }
@@ -225,6 +235,18 @@ impl FetchError {
 
     pub fn transient(&self) -> bool {
         self.failure == Failure::Transient
+    }
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::new(Failure::Refused, message)
+    }
+}
+
+impl From<FetchError> for String {
+    fn from(err: FetchError) -> Self {
+        err.message
     }
 }
 
