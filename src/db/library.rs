@@ -67,8 +67,12 @@ impl Library {
             r#"
             SELECT r.track_id, r.asset_id, r.kind, a.mime_type, a.codec, a.container,
                 COALESCE(r.bitrate_kbps, a.bitrate / 1000) AS bitrate_kbps,
-                a.sample_rate, a.bit_depth, a.size
+                a.sample_rate, a.bit_depth,
+                -- Of the file that's streamed
+                COALESCE(lean.size, a.size) AS "size: i64"
             FROM renditions r JOIN assets a ON a.id = r.asset_id
+            LEFT JOIN lean_copies l ON l.source_asset_id = a.id
+            LEFT JOIN assets lean ON lean.id = l.asset_id
             "#
         )
         .fetch_all(executor)

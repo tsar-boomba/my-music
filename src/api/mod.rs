@@ -271,7 +271,13 @@ async fn serve_asset(
     }
 
     let operator = asset.operator(&state.sqlite).await?;
-    let meta = operator.stat(&asset.path).await?;
+    let meta = match operator.stat(&asset.path).await {
+        Ok(meta) => meta,
+        Err(err) => match err.kind() {
+            opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
+            _ => return Err(err.into()),
+        },
+    };
     let len = meta.content_length();
     // So clients can go on with a file they have part of
     let etag = format!("\"{}-{}\"", asset.id, asset.rev);
@@ -286,13 +292,7 @@ async fn serve_asset(
             .unwrap());
     }
 
-    let reader = match operator.reader(&asset.path).await {
-        Ok(reader) => reader,
-        Err(err) => match err.kind() {
-            opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
-            _ => return Err(err.into()),
-        },
-    };
+    let reader = operator.reader(&asset.path).await?;
 
     // Read as the response goes out, after the handler's done
     let body = Body::from_stream(storage_reads::tag_stream(
