@@ -554,11 +554,15 @@ async fn prepare_import(
     if request.title.trim().is_empty() || request.tracks.is_empty() {
         return Err("pick some songs and give the album a title".into());
     }
-    let (net, server) = {
+    let server = {
         let native = crate::native(app, window, player, true).await?;
-        (native.remote.net.clone(), native.remote.server.clone())
+        let remote = &native.remote;
+        Server {
+            net: remote.net.clone(),
+            changes: remote.changes.clone(),
+            base: remote.server.clone(),
+        }
     };
-    let server = Server { net, base: server };
     let dir = app
         .path()
         .app_cache_dir()
@@ -646,6 +650,9 @@ impl Job {
             let number = ripped.number;
             state.track(&self.app, number, |t| t.stage = CdStage::Uploading);
             let added = self.server.add_song(album_id, &ripped, &self.import).await;
+            if added.is_ok() {
+                std::fs::remove_file(&ripped.path).ok();
+            }
             state.track(&self.app, number, |t| match added {
                 Ok(()) => t.stage = CdStage::Added,
                 Err(err) => {
@@ -653,7 +660,6 @@ impl Job {
                     t.error = Some(err);
                 }
             });
-            std::fs::remove_file(&ripped.path).ok();
         }
         ripping.await.map_err(|e| e.to_string())?
     }
@@ -794,6 +800,7 @@ fn rip_all(
 /// The server's api, logged in as the page is
 struct Server {
     net: Arc<Net>,
+    changes: Client,
     base: Url,
 }
 
@@ -841,22 +848,21 @@ impl Server {
             .map_err(|e| e.to_string())
     }
 
-    /// The server's message when it says no. Connecting again on a new pool
-    /// while it fails, through a dead pooled connection or a server
-    /// restarting. Never when the request may have reached the server, so
-    /// nothing's made twice
+    /// The server's message when it says no. Connecting again while it fails,
+    /// like through a server restarting. Never when the request may have
+    /// reached the server, so nothing's made twice
     async fn send(
         &self,
         req: impl Fn(&Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, String> {
-        let mut res = req(&self.net.client()).send().await;
+        let mut res = req(&self.changes).send().await;
         // About half a minute
         for wait in [0, 1, 2, 4, 8, 15] {
             match &res {
                 Err(err) if err.is_connect() => {
                     tracing::debug!("connecting failed, again in {wait}s: {}", describe(err));
                     tokio::time::sleep(Duration::from_secs(wait)).await;
-                    res = req(&self.net.fresh()).send().await;
+                    res = req(&self.changes).send().await;
                 }
                 _ => break,
             }
@@ -933,7 +939,10 @@ impl Server {
             let session = self.url(&format!("/uploads/{}", session.id))?;
             self.send(|c| c.delete(session.clone())).await.ok();
             return Err(match file.status.as_str() {
-                "duplicate" => "already in the library".into(),
+                "duplicate" => {
+                    std::fs::remove_file(&song.path).ok();
+                    "already in the library".into()
+                }
                 _ => file.error.clone().unwrap_or(file.status.clone()),
             });
         }

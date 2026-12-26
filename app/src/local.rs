@@ -198,6 +198,8 @@ pub struct Remote {
     pub server: Url,
     pub session: Arc<Session>,
     pub net: Arc<Net>,
+    /// For anything but GET, see `change_client`
+    pub changes: Client,
     /// Whether the server answers, shared with the player
     pub reach: Arc<Reach>,
     cache: Cache,
@@ -215,17 +217,34 @@ impl Remote {
         });
         // Phones drop connections switching networks or asleep, notice soon
         move || {
-            Client::builder()
-                .cookie_provider(cookies.clone())
-                .connect_timeout(Duration::from_secs(10))
+            Self::builder(cookies.clone())
                 .read_timeout(Duration::from_secs(20))
-                // Only while a response is coming, pinging idle ones wakes the radio
-                .http2_keep_alive_interval(Duration::from_secs(15))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
                 .pool_idle_timeout(Duration::from_secs(60))
                 .build()
                 .expect("a client with fixed settings")
         }
+    }
+
+    /// For uploads and slow work. A read timeout counts sending the body and
+    /// waiting for the answer too, so there's none. Connections aren't
+    /// reused, a dead one would hang
+    fn change_client(server: &Url, session: &Arc<Session>) -> Client {
+        Self::builder(Arc::new(ServerCookies {
+            server: server.clone(),
+            session: session.clone(),
+        }))
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("a client with fixed settings")
+    }
+
+    fn builder(cookies: Arc<ServerCookies>) -> reqwest::ClientBuilder {
+        Client::builder()
+            .cookie_provider(cookies)
+            .connect_timeout(Duration::from_secs(10))
+            // Only while a response is coming, pinging idle ones wakes the radio
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
     }
 }
 
@@ -275,8 +294,10 @@ pub fn remote(app: &AppHandle) -> Option<Arc<Remote>> {
             .map(|d| d.join("http").join(&key)),
         covers.map(|d| d.join(&key)),
     );
+    let changes = Remote::change_client(&server, &session);
     let made = Arc::new(Remote {
         server,
+        changes,
         session,
         net,
         reach,
@@ -743,7 +764,11 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
     let first_check = parts.uri.path() == "/api/check-auth";
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(if first_check { 4 } else { 60 * 60 });
-    let mut client = remote.net.client();
+    let mut client = if get {
+        remote.net.client()
+    } else {
+        remote.changes.clone()
+    };
     let mut tries = 0;
     let res = loop {
         tries += 1;
@@ -755,7 +780,9 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
                 if tries > 1 {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                client = remote.net.fresh();
+                if get {
+                    client = remote.net.fresh();
+                }
             }
             Ok(Err(err)) => return unreachable(app, &remote, &path, get, cached, &describe(&err)),
             Err(_) => {
