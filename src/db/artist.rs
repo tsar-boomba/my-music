@@ -65,7 +65,7 @@ pub fn split_names(raw: &str) -> Vec<String> {
 
 /// Artists credited in a title like "Song feat. A" or "Song (ft. A & B)"
 pub fn featured_in_title(title: &str) -> Vec<String> {
-    let lower = title.to_lowercase();
+    let lower = title.to_ascii_lowercase();
     let Some(start) = ["feat. ", "ft. ", "featuring "]
         .iter()
         .filter_map(|marker| {
@@ -114,11 +114,7 @@ fn normalize(name: &str) -> String {
 
 /// Splits on any of the separators, ignoring case
 fn split_words<'a>(s: &'a str, separators: &[&str]) -> Vec<&'a str> {
-    let lower = s.to_lowercase();
-    // Lowercasing can change byte lengths, don't split then
-    if lower.len() != s.len() {
-        return vec![s];
-    }
+    let lower = s.to_ascii_lowercase();
     let mut parts = Vec::new();
     let mut start = 0;
     let mut i = 0;
@@ -161,6 +157,7 @@ mod tests {
             ["Rakuichi"]
         );
         assert_eq!(featured_in_title("Song (ft. A & B) [Remix]"), ["A", "B"]);
+        assert_eq!(featured_in_title("İstanbul feat. Şebnem"), ["Şebnem"]);
         assert!(featured_in_title("Software").is_empty());
         assert!(featured_in_title("Garden of Hopes and Dreams").is_empty());
     }

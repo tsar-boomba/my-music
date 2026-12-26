@@ -319,12 +319,14 @@ impl LibraryProvider {
 
         // Skip the last half of the station's songs
         let mut recent = self.recent.lock().unwrap();
+        // Playlists can have a song twice
+        let ids: HashSet<_> = ids.iter().copied().collect();
         let keep = ids.len() / 2;
         while recent.len() > keep {
             recent.pop_front();
         }
-        let fresh: Vec<_> = ids.iter().filter(|id| !recent.contains(id)).collect();
-        let id = *fresh[getrandom::u32().unwrap() as usize % fresh.len()];
+        let fresh: Vec<_> = ids.into_iter().filter(|id| !recent.contains(id)).collect();
+        let id = fresh[getrandom::u32().unwrap() as usize % fresh.len()];
         if keep > 0 {
             recent.push_back(id);
         }
