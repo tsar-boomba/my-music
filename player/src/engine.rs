@@ -657,7 +657,7 @@ impl Engine {
                 }
                 Wake::Retry => self.try_again(),
                 Wake::Reach => self.on_reach(),
-                Wake::Tick => {}
+                Wake::Tick => self.leave_stuck(),
                 Wake::Closed => break,
             }
             self.watch_output();
@@ -694,6 +694,7 @@ impl Engine {
             } => {
                 self.queue_tx.send_replace(Arc::new(queue.clone()));
                 self.load = fastrand::u64(..);
+                self.unplayable = 0;
                 self.queue.load(queue, index, self.state.shuffle);
                 self.queue_changed();
                 if self.queue.current().is_none() {
@@ -706,7 +707,9 @@ impl Engine {
             PlayerCommand::Pause => self.set_playing(false),
             PlayerCommand::Toggle => self.set_playing(!self.playing),
             PlayerCommand::Next => {
-                self.next();
+                if !self.next() && !*self.reach.borrow() {
+                    self.error("no other song is downloaded".into());
+                }
             }
             PlayerCommand::Prev => {
                 let restart = self
@@ -930,16 +933,12 @@ impl Engine {
     }
 
     fn advance(&mut self, play: bool) -> bool {
-        if !self.queue.next(self.state.shuffle) {
-            return false;
-        }
         // Offline, on past songs that aren't on the device
-        for _ in 0..self.queue.songs() {
-            if self.queue.current().is_none_or(|i| self.available(i))
-                || !self.queue.next(self.state.shuffle)
-            {
-                break;
-            }
+        let mut queue = std::mem::take(&mut self.queue);
+        let moved = queue.next_that(self.state.shuffle, |item| self.available(item));
+        self.queue = queue;
+        if !moved {
+            return false;
         }
         self.queue_changed();
         self.start(0.0, play);
@@ -967,7 +966,9 @@ impl Engine {
             self.retry = None;
         }
         // Paused, a dropped connection isn't waited out
-        if let Some(store) = self.now.started().and_then(|c| c.store.as_ref()) {
+        let store = self.now.started().and_then(|c| c.store.as_ref());
+        let chained = self.chained.as_ref().and_then(|c| c.store.as_ref());
+        for store in store.into_iter().chain(chained) {
             store.set_wanted(playing);
         }
         // Nor one still connecting, it connects again on play
@@ -1054,12 +1055,17 @@ impl Engine {
             }
             return;
         }
-        let stuck = self
-            .now
-            .started()
-            .is_some_and(|c| !c.local && (c.failed || self.retry.is_some()));
-        if stuck && self.playing {
-            self.retry = None;
+        self.leave_stuck();
+    }
+
+    /// Offline with nothing more of the song to play
+    fn leave_stuck(&mut self) {
+        let buffering = self.output.as_ref().is_some_and(|o| o.buffering());
+        let stuck = self.now.started().filter(|c| !c.local).is_some_and(|c| {
+            let starved = c.store.as_ref().is_none_or(|s| s.starved());
+            c.failed || (buffering && starved)
+        });
+        if stuck && self.playing && !*self.reach.borrow() {
             self.next();
         }
     }
@@ -1246,6 +1252,9 @@ impl Engine {
         if let Some(path) = self.cache.as_ref().and_then(|c| c.get(&url)) {
             return (Input::File(path), true);
         }
+        // Its file changed, what's downloaded is of the old one
+        self.songs
+            .retain(|s| s.store.get().and_then(|s| s.failure()) != Some(Failure::Changed));
         let store = match self.songs.iter_mut().find(|s| s.url == url) {
             Some(song) => {
                 song.prepared = false;
@@ -1486,7 +1495,7 @@ impl Engine {
             Decoded::Ended => current.ended = true,
             Decoded::Failed(err) => {
                 current.failed = true;
-                let (play_id, local) = (current.play_id, current.local);
+                let (play_id, kind, local) = (current.play_id, current.kind, current.local);
                 // Mid song the store knows why its reading gave up
                 let failure = err
                     .failure
@@ -1495,12 +1504,19 @@ impl Engine {
                 if failure == Some(Failure::Transient) && !local {
                     self.net.reach().check();
                     // Offline, on to what's on the device
-                    if !*self.reach.borrow() && !paused {
-                        self.next();
+                    if !*self.reach.borrow() && !paused && self.next() {
                         return;
                     }
                 }
+                if local {
+                    self.drop_file(kind);
+                }
                 match failure {
+                    // Streamed instead, or started over
+                    _ if local || failure == Some(Failure::Changed) => {
+                        tracing::warn!("starting this song's file over: {err}");
+                        return self.play_from(kind, self.position(), self.playing);
+                    }
                     // Played again from here, nothing to say
                     Some(Failure::Transient) if !local && paused => {
                         return tracing::info!("stopped while paused: {err}");
@@ -1526,7 +1542,26 @@ impl Engine {
                 }
                 self.set_playing(false);
                 self.error(format!("couldn't play this song: {err}"));
+                if !paused && failure != Some(Failure::Transient) {
+                    self.skip_unplayable();
+                }
             }
+        }
+    }
+
+    /// The current song's file on the device doesn't play
+    fn drop_file(&self, kind: SourceKind) {
+        let Some(item) = self.queue.current() else {
+            return;
+        };
+        if let Some(downloads) = &self.downloads {
+            downloads.drop_file(item.track_id, kind);
+        }
+        if let Some(cache) = &self.cache
+            && let Some(url) = item.sources.get(kind)
+            && let Ok(url) = self.base.join(url)
+        {
+            cache.remove(&url);
         }
     }
 
@@ -1586,7 +1621,10 @@ impl Engine {
         };
         match decoded {
             Decoded::Duration(duration) => chained.duration = Some(duration),
-            Decoded::Downloading(store) => chained.store = Some(store),
+            Decoded::Downloading(store) => {
+                store.set_wanted(self.playing);
+                chained.store = Some(store);
+            }
             Decoded::Ended => chained.ended = true,
             Decoded::Failed(err) => {
                 // The current song plays out, then the next starts on its own and says what's wrong

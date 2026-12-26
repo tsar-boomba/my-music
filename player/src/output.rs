@@ -793,7 +793,7 @@ fn on_speakers() -> bool {
                 // Like "Speakers (Realtek(R) Audio)"
                 return name.starts_with("Speakers");
             }
-            name.ends_with("Speakers") || name == "Built-in Output"
+            (name.contains("Mac") && name.ends_with("Speakers")) || name == "Built-in Output"
         })
 }
 

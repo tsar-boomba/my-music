@@ -107,23 +107,32 @@ impl Queue {
     /// The user's next song, else the next loaded one. Past the end, the
     /// loaded songs go back to how they were. False when there's nothing
     pub fn next(&mut self, shuffle: bool) -> bool {
-        if !self.user.is_empty() {
-            self.playing = Some(self.user.remove(0));
+        self.next_that(shuffle, |_| true)
+    }
+
+    /// `next`, past songs that aren't `ok`. The user's stay for later
+    pub fn next_that(&mut self, shuffle: bool, ok: impl Fn(&QueueItem) -> bool) -> bool {
+        if let Some(at) = self.user.iter().position(|q| ok(&q.item)) {
+            self.playing = Some(self.user.remove(at));
             return true;
         }
-        if self.order.is_empty() {
+        if self.order.is_empty() || !self.items.iter().any(&ok) {
             return false;
         }
         self.playing = None;
-        self.position += 1;
-        if self.position >= self.order.len() {
-            self.order = self.original(shuffle);
-            self.position = 0;
-            if shuffle {
-                self.reshuffle();
+        loop {
+            self.position += 1;
+            if self.position >= self.order.len() {
+                self.order = self.original(shuffle);
+                self.position = 0;
+                if shuffle {
+                    self.reshuffle();
+                }
+            }
+            if self.current().is_some_and(&ok) {
+                return true;
             }
         }
-        true
     }
 
     /// What `next` would play

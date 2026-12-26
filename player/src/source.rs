@@ -22,7 +22,7 @@ use tokio::{runtime::Handle, sync::Notify, task::JoinHandle};
 
 use crate::{
     cache::{Partial, Parts, Ranges, SongCache},
-    net::{Backoff, Failure, FetchError, Net},
+    net::{Backoff, Failure, FetchError, Net, is_gateway_error, is_page},
 };
 
 /// Most downloaded past the reader. A whole lossy song, minutes of flac
@@ -55,6 +55,7 @@ pub struct Store {
     /// After redirects, e.g. a presigned S3 url, so later requests skip the server
     url: Url,
     pub len: u64,
+    etag: Option<String>,
     /// Everything downloaded, on disk
     disk: Option<Arc<Partial>>,
     ahead: AtomicU64,
@@ -142,7 +143,7 @@ impl Store {
                 .map_or(0, |p| p.ranges.end_of(0).min(p.len - 1));
             // Enough is there to start, just look
             let to = if from >= ahead { from + 1 } else { ahead };
-            match request(&net, &url, from, Some(to), tries > 1).await {
+            match request(&net, &url, from, Some(to), tries > 1, true).await {
                 Ok(res) => {
                     let same = parts
                         .as_ref()
@@ -182,6 +183,7 @@ impl Store {
             etag: etag(&res),
             ranges: Ranges::default(),
         });
+        let etag = etag(&res);
         let disk = cache.and_then(|c| c.partial(&url, parts)).map(Arc::new);
         let store = Arc::new(Self {
             net,
@@ -190,6 +192,7 @@ impl Store {
             origin: url,
             url: res.url().clone(),
             len,
+            etag,
             ahead: AtomicU64::new(ahead),
             state: Mutex::default(),
             arrived: Arc::default(),
@@ -225,6 +228,12 @@ impl Store {
     pub fn set_ahead(&self, ahead: u64) {
         self.ahead.store(ahead, Ordering::Relaxed);
         self.taken.notify_one();
+    }
+
+    /// The next byte to read isn't here
+    pub fn starved(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.reader < self.len && self.run_end(&state, state.reader) <= state.reader
     }
 
     /// Downloaded past the reader, up to here
@@ -319,13 +328,14 @@ impl Store {
 
 /// Bytes `from..to`, `to` within the song since servers may not cut it
 /// short. `retry` after one failed, a new pool then in case it was a dead
-/// connection
+/// connection. `server` when it's asked, not the storage behind it
 async fn request(
     net: &Net,
     url: &Url,
     from: u64,
     to: Option<u64>,
     retry: bool,
+    server: bool,
 ) -> Result<Response, FetchError> {
     let client = if retry { net.fresh() } else { net.client() };
     let last = to.map(|to| (to.max(from + 1) - 1).to_string());
@@ -336,15 +346,21 @@ async fn request(
     let res = tokio::time::timeout(ANSWER, send)
         .await
         .map_err(|_| FetchError::new(Failure::Transient, "no answer"))?
-        .map_err(|e| FetchError::new(Failure::Transient, e.to_string()))?;
+        .map_err(|e| FetchError::new(Failure::Transient, e.without_url().to_string()))?;
     let status = res.status();
-    if !crate::net::is_gateway_error(status) {
+    if is_page(&res) {
+        return Err(FetchError::new(
+            Failure::Transient,
+            "a web page came instead",
+        ));
+    }
+    if server && !is_gateway_error(status) {
         net.reach().answered();
     }
     if !status.is_success() {
         return Err(FetchError::new(
             Failure::of_status(status),
-            format!("{status} from {url}"),
+            format!("{status} from {}", url.path()),
         ));
     }
     Ok(res)
@@ -375,12 +391,15 @@ async fn download(
     store: Weak<Store>,
     id: u64,
     net: Arc<Net>,
-    [url, origin]: [Url; 2],
+    [mut url, origin]: [Url; 2],
     taken: Arc<Notify>,
     from: u64,
     mut res: Option<Response>,
 ) {
     let fail = |err: FetchError| {
+        if err.transient() {
+            net.reach().check();
+        }
         if let Some(store) = store.upgrade() {
             let mut state = store.state.lock().unwrap();
             if state.download.as_ref().is_some_and(|d| d.id == id) {
@@ -392,7 +411,7 @@ async fn download(
             store.arrived.notify_one();
         }
     };
-    let Some(len) = store.upgrade().map(|s| s.len) else {
+    let Some((len, version)) = store.upgrade().map(|s| (s.len, s.etag.clone())) else {
         return;
     };
     let mut at = from;
@@ -420,12 +439,17 @@ async fn download(
                     drop(store);
                     room.await;
                 };
-                let url = if tries == 0 { &url } else { &origin };
-                match request(&net, url, at, Some(to), tries > 0).await {
+                let from = if tries == 0 { &url } else { &origin };
+                match request(&net, from, at, Some(to), tries > 0, *from == origin).await {
+                    Ok(res) if etag(&res) != version || total(&res).is_some_and(|t| t != len) => {
+                        let message = "it changed on the server";
+                        return fail(FetchError::new(Failure::Changed, message));
+                    }
                     Ok(res)
                         if res.status() == StatusCode::PARTIAL_CONTENT
                             || (at == 0 && res.status() == StatusCode::OK) =>
                     {
+                        url = res.url().clone();
                         res
                     }
                     Ok(res) => {
@@ -434,11 +458,12 @@ async fn download(
                         return fail(FetchError::new(Failure::of_status(status), message));
                     }
                     Err(err) => {
+                        let expired = *from != origin;
                         tries += 1;
-                        if !err.transient() || tries >= TRIES {
+                        if !(err.transient() || expired) || tries >= TRIES {
                             return fail(err);
                         }
-                        tracing::debug!("downloading {url} failed, try {tries}: {err}");
+                        tracing::debug!("downloading {from} failed, try {tries}: {err}");
                         backoff(tries).await;
                         continue;
                     }
@@ -718,6 +743,7 @@ mod tests {
             origin: url.clone(),
             url,
             len: BODY.len() as u64,
+            etag: None,
             disk: None,
             ahead: AtomicU64::new(ahead),
             state: Mutex::new(State {
