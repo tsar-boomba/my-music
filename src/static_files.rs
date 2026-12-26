@@ -25,7 +25,7 @@ pub async fn handle_static(
     path: &str,
 ) -> Result<Response<BoxBody<Bytes, io::Error>>, crate::ApiError> {
     let root_path = &config.web_dir;
-    let raw_file_path = root_path.join(&path[1..]);
+    let raw_file_path = root_path.join(path.trim_start_matches('/'));
     let raw_file_path = if raw_file_path.extension().is_none() {
         // Convenience for serving SPA sites, remap non-resource paths to serve index.html
         let new_file_path = root_path.join("index.html");

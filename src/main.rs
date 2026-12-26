@@ -2,11 +2,11 @@ use std::{io::IsTerminal, net::SocketAddr, sync::Arc, time::Duration};
 
 use api::api_router;
 use axum::{Router, extract};
-use color_eyre::eyre::{Context, eyre};
+use color_eyre::eyre::Context;
 use config::Config;
 use db::{StorageBackend, User};
 pub use error::ApiError;
-use http::{HeaderValue, Method, header::SET_COOKIE};
+use http::{Method, header::SET_COOKIE};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use static_files::handle_static;
 use tokio::{net::TcpListener, signal};
@@ -56,22 +56,15 @@ fn main() -> color_eyre::Result<()> {
 }
 
 async fn server(config: Config) -> color_eyre::Result<()> {
-    tracing::debug!("{config:#?}");
     let config = Arc::new(config);
     let cors_layer = if cfg!(debug_assertions) {
         CorsLayer::very_permissive().expose_headers([SET_COOKIE])
     } else {
-        let own = HeaderValue::try_from(
-            config
-                .domain
-                .host()
-                .ok_or(eyre!("config.domain must have a host"))?,
-        )?;
         // What users share is for any site, like a portfolio's now playing
         let public = format!("{}/api/public/", config.domain.path().trim_end_matches('/'));
         CorsLayer::new()
-            .allow_origin(AllowOrigin::predicate(move |origin, request| {
-                *origin == own || request.uri.path().starts_with(&public)
+            .allow_origin(AllowOrigin::predicate(move |_, request| {
+                request.uri.path().starts_with(&public)
             }))
             .expose_headers([SET_COOKIE])
             .allow_headers(AllowHeaders::mirror_request())

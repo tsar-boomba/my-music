@@ -190,9 +190,16 @@ pub async fn login(
 ) -> Result<Response, ApiError> {
     let ip = client_ip(&headers).unwrap_or(addr.ip());
     let key = (ip, username.clone());
-    if throttled(&FAILURES.lock().unwrap(), &key, Instant::now()) {
-        tracing::warn!("Too many failed logins for {username} from {ip}");
-        return Ok((StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a bit").into_response());
+    {
+        let mut failures = FAILURES.lock().unwrap();
+        if throttled(&failures, &key, Instant::now()) {
+            tracing::warn!("Too many failed logins for {username} from {ip}");
+            return Ok(
+                (StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a bit").into_response(),
+            );
+        }
+        // Until it's right, so guesses sent at once all count
+        record_failure(&mut failures, key.clone(), Instant::now());
     }
 
     let user = User::get_by_username(&username, &state.sqlite).await?;
@@ -207,7 +214,6 @@ pub async fn login(
     let verified = User::verify_password(&password, hash).await;
     let Some(user) = user.filter(|_| verified) else {
         tracing::debug!("Failed login for {username}");
-        record_failure(&mut FAILURES.lock().unwrap(), key, Instant::now());
         return Err(ApiError::Unauthorized);
     };
     FAILURES.lock().unwrap().remove(&key);

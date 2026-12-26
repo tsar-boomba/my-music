@@ -53,8 +53,9 @@ impl User {
         let hashed_pass = Self::hash_password(password).await;
         sqlx::query!(
             r#"
-		INSERT INTO users(username, hashed_pass, admin)
-		VALUES (?1, ?2, ?3)
+		-- A deleted user's cookies don't sign in as a new one with their name
+		INSERT INTO users(username, hashed_pass, admin, signed_out_at)
+		VALUES (?1, ?2, ?3, unixepoch() * 1000)
 		"#,
             username,
             hashed_pass,
