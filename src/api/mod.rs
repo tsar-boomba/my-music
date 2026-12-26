@@ -14,7 +14,7 @@ mod yt_dlp;
 
 use std::{
     io,
-    ops::{Bound, RangeBounds},
+    ops::{Bound, Range},
     sync::Arc,
     time::Duration,
 };
@@ -32,7 +32,7 @@ use axum_extra::extract::CookieJar;
 use headers::HeaderMapExt;
 use http::{
     HeaderMap, StatusCode,
-    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG, LOCATION},
+    header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LOCATION},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
@@ -272,21 +272,19 @@ async fn serve_asset(
 
     let operator = asset.operator(&state.sqlite).await?;
     let meta = operator.stat(&asset.path).await?;
-    let mut status = StatusCode::OK;
-    let range = match headers
-        .typed_get::<headers::Range>()
-        .and_then(|range| range.satisfiable_ranges(meta.content_length()).next())
-        // An end past the file means up to its end
-        .map(|(start, end)| match end {
-            Bound::Included(end) if end >= meta.content_length() => (start, Bound::Unbounded),
-            end => (start, end),
-        }) {
-        Some(range) => {
-            status = StatusCode::PARTIAL_CONTENT;
-            range
-        }
-        None => (Bound::Included(0), Bound::Unbounded),
-    };
+    let len = meta.content_length();
+    // So clients can go on with a file they have part of
+    let etag = format!("\"{}-{}\"", asset.id, asset.rev);
+    // The whole file if theirs is another one
+    let same = headers.get(IF_RANGE).is_none_or(|v| *v == etag);
+    let range = asked_range(headers, len).filter(|_| same);
+    if range.as_ref().is_some_and(Range::is_empty) {
+        return Ok(Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{len}"))
+            .body(Body::empty())
+            .unwrap());
+    }
 
     let reader = match operator.reader(&asset.path).await {
         Ok(reader) => reader,
@@ -298,20 +296,19 @@ async fn serve_asset(
 
     // Read as the response goes out, after the handler's done
     let body = Body::from_stream(storage_reads::tag_stream(
-        reader.into_bytes_stream(range).await?,
+        reader
+            .into_bytes_stream(range.clone().unwrap_or(0..len))
+            .await?,
     ));
     let mut builder = Response::builder()
-        .status(status)
         .header(CONTENT_TYPE, &asset.mime_type)
-        // So clients can go on with a file they have part of
-        .header(ETAG, format!("\"{}-{}\"", asset.id, asset.rev))
+        .header(ETAG, etag)
         .header(ACCEPT_RANGES, "bytes");
 
-    if status == StatusCode::PARTIAL_CONTENT {
-        builder = builder.header(
-            CONTENT_RANGE,
-            format_content_range_header(range, meta.content_length()),
-        )
+    if let Some(Range { start, end }) = range {
+        builder = builder
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_RANGE, format!("bytes {start}-{}/{len}", end - 1))
     }
 
     let mut res = builder.body(body).unwrap();
@@ -325,26 +322,25 @@ async fn serve_asset(
     Ok(res)
 }
 
+/// The first range asked for, up to the end of the file. Empty when it's past that
+fn asked_range(headers: &HeaderMap, len: u64) -> Option<Range<u64>> {
+    let range = headers.typed_get::<headers::Range>()?;
+    let (start, end) = range.satisfiable_ranges(len).next()?;
+    let start = match start {
+        Bound::Included(start) => start,
+        _ => 0,
+    };
+    let end = match end {
+        Bound::Included(end) => len.min(end.saturating_add(1)),
+        _ => len,
+    };
+    Some(start..end)
+}
+
 /// What a client sent to storage asks for: the range, else the whole file
 fn count_redirect(asset: &Asset, headers: &HeaderMap) {
     let size = asset.size.unwrap_or_default().max(0) as u64;
-    let bytes = headers
-        .typed_get::<headers::Range>()
-        .and_then(|range| range.satisfiable_ranges(size).next())
-        .map(|(start, end)| {
-            let start = match start {
-                Bound::Included(s) => s,
-                Bound::Excluded(s) => s + 1,
-                Bound::Unbounded => 0,
-            };
-            let end = match end {
-                Bound::Included(e) => (e + 1).min(size),
-                Bound::Excluded(e) => e.min(size),
-                Bound::Unbounded => size,
-            };
-            end.saturating_sub(start)
-        })
-        .unwrap_or(size);
+    let bytes = asked_range(headers, size).map_or(size, |r| r.end.saturating_sub(r.start));
     let what = match asset.mime_type.split('/').next() {
         Some("audio") => "song",
         Some("image") => "cover",
@@ -369,15 +365,4 @@ async fn storage_reads(
         .await
         .map_err(|e| crate::db::Error::Select("storage_reads", e))?;
     Ok(Json(rows))
-}
-
-fn format_content_range_header(bounds: impl RangeBounds<u64>, size: u64) -> String {
-    match (bounds.start_bound(), bounds.end_bound()) {
-        (Bound::Included(start), Bound::Included(end)) => format!("bytes {start}-{end}/{size}"),
-        (Bound::Included(start), Bound::Excluded(end)) => {
-            format!("bytes {start}-{}/{size}", *end - 1)
-        }
-        (Bound::Included(start), Bound::Unbounded) => format!("bytes {start}-{}/{size}", size - 1),
-        _ => unreachable!("invalid range for content-range header"),
-    }
 }
