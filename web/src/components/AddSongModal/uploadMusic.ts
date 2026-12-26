@@ -55,6 +55,9 @@ const putFile = (url: string, body: Blob | ArrayBuffer, onProgress: (loaded: num
 		xhr.send(body);
 	});
 
+/** Uploads this page is still sending files of, the server only sees them waiting */
+const sending = new Set<number>();
+
 /** Stages files, zips of them and links, calling onUpdate as files finish.
  * The server works out what each is */
 export const handleUpload = async (
@@ -124,7 +127,9 @@ export const handleUpload = async (
 		}
 	};
 	const uploaded = queue.length;
+	sending.add(session.id);
 	await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker));
+	sending.delete(session.id);
 	// Answers can come back out of order, so the last may be stale
 	if (uploaded) update(await apiSend<UploadSession>(`/uploads/${session.id}`, 'GET'));
 
@@ -140,7 +145,7 @@ export const waitForDownloads = async (
 	session: UploadSession,
 	onUpdate: (session: UploadSession) => void,
 ): Promise<UploadSession> => {
-	while (session.files.some(isBusy)) {
+	while (sending.has(session.id) || session.files.some(isBusy)) {
 		await new Promise((resolve) => setTimeout(resolve, 1000));
 		session = await apiSend<UploadSession>(`/uploads/${session.id}`, 'GET');
 		onUpdate(session);
@@ -213,7 +218,9 @@ export const commitUpload = async (
 	while (session.adding) {
 		onProgress(session.adding);
 		await new Promise((resolve) => setTimeout(resolve, COMMIT_POLL_MS));
-		const res = await fetch(apiUrl(`/uploads/${sessionId}`), { credentials: 'include' });
+		const res = await fetch(apiUrl(`/uploads/${sessionId}`), { credentials: 'include' }).catch(() => null);
+		// Only asking, it's still being added
+		if (!res || res.status >= 500) continue;
 		if (res.status === 404) return;
 		if (!res.ok) throw new Error((await res.text()) || `Bad response ${res.status}`);
 		session = await res.json();

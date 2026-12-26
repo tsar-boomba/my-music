@@ -219,7 +219,9 @@ export class WebBackend implements PlayerBackend {
 			else this.next();
 			return;
 		}
-		if (playing) this.play();
+		// It failed to load, try again
+		if (playing && this.audio.error) this.playFrom(this.state.source!, this.audio.currentTime, true);
+		else if (playing) this.play();
 		else this.audio.pause();
 	}
 
@@ -270,9 +272,8 @@ export class WebBackend implements PlayerBackend {
 		this.gain = this.songGain();
 		this.applyVolume();
 		audio.src = url;
-		if (position > 0) {
-			audio.addEventListener('loadedmetadata', () => (audio.currentTime = position), { once: true });
-		}
+		// Replaces the last song's, which may not have loaded
+		audio.onloadedmetadata = position > 0 ? () => (audio.currentTime = position) : null;
 		if (play) {
 			this.play();
 		} else {

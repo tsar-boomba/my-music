@@ -193,7 +193,8 @@ const EditForm = ({
 							title: title.trim(),
 							trackNo,
 							discNo,
-							album: albumTitle.trim() || null,
+							// Unchanged isn't sent, another album may have the same title
+							album: albumTitle.trim() === (album?.title ?? '') ? undefined : albumTitle.trim() || null,
 							artists,
 						})
 					}

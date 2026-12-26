@@ -154,6 +154,11 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	const snapshot = usePlayerSnapshot();
 	const playable = usePlayableIds();
 	const restored = useRef(false);
+	/** Read before the effects below save over them */
+	const [before] = useState(() => ({
+		volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1),
+		queued: JSON.parse(localStorage.getItem(QUEUED_KEY) ?? '[]') as SessionTrack[],
+	}));
 	/** A song was picked, the saved session mustn't replace it */
 	const started = useRef(false);
 	/** Saved by the page, in the browser and older apps */
@@ -210,8 +215,8 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 				}
 				return;
 			}
-			player.send({ type: 'setVolume', volume: Number(localStorage.getItem(VOLUME_KEY) ?? 1) });
-			const queued: SessionTrack[] = JSON.parse(localStorage.getItem(QUEUED_KEY) ?? '[]');
+			player.send({ type: 'setVolume', volume: before.volume });
+			const { queued } = before;
 			if (queued.length) player.send({ type: 'enqueue', items: queued.map((song) => queueItem(library, song)) });
 			const saved: SessionTrack[] = JSON.parse(localStorage.getItem(SONGS_KEY) ?? '[]');
 			if (!saved.length) return;
@@ -252,6 +257,7 @@ export const PlaybackManager = ({ ref }: { ref: RefObject<PlayingManagerContext>
 	useEffect(
 		() =>
 			player.onEvent((event) => {
+				if (event.type === 'error') notifications.show({ message: event.message, color: 'red' });
 				if (event.type !== 'listened') return;
 				if (event.recorded) mutate('/plays/recent');
 				else recordPlay(event.trackId).catch(console.error);
