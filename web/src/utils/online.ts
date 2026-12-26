@@ -29,6 +29,9 @@ const networkChanged = async () => {
 	if (await NETWORK_TOLD) {
 		const { commands } = await import('../player/bindings');
 		await commands.networkChanged(network);
+		// The app says when it changes, but not to a page that's asleep
+		reachable = await commands.serverReachable();
+		update();
 	}
 };
 window.addEventListener('online', () => void networkChanged().catch(console.error));

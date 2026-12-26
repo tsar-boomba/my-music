@@ -164,7 +164,11 @@ impl Session {
         let written = file
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(file, serde_json::to_vec(cookies).unwrap_or_default()));
+            .and_then(|_| {
+                let part = file.with_extension("part");
+                std::fs::write(&part, serde_json::to_vec(cookies).unwrap_or_default())?;
+                std::fs::rename(part, file)
+            });
         if let Err(err) = written {
             tracing::warn!("couldn't save the login: {err}");
         }
@@ -438,6 +442,7 @@ pub fn server_changed(app: &AppHandle) {
     let state = app.state::<Local>();
     *state.remote.lock().unwrap() = None;
     *state.web.lock().unwrap() = None;
+    *state.checked.lock().unwrap() = None;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -579,6 +584,8 @@ pub fn use_newest_web(app: &AppHandle) {
 /// Whether there's a newer copy than the one served
 async fn copy_web(app: &AppHandle) -> Result<bool, String> {
     let remote = remote(app).ok_or("no server")?;
+    // This server's, another may be picked meanwhile
+    let base = web_builds(app).ok_or("no data dir")?;
     let get = |path: &str| {
         let url = remote.server.join(path);
         let client = remote.net.client();
@@ -611,7 +618,6 @@ async fn copy_web(app: &AppHandle) -> Result<bool, String> {
     index.hash(&mut hasher);
     let id = format!("{:016x}", hasher.finish());
 
-    let base = web_builds(app).ok_or("no data dir")?;
     // Copied already, waiting for a reload
     let newest: Option<Current> = std::fs::read(base.join("current.json"))
         .ok()
@@ -842,8 +848,12 @@ async fn proxy(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
             .any(|(name, v)| name == "cache-control" && v.contains("immutable")),
         headers,
     };
-    // Not a part of one
-    if get && status == reqwest::StatusCode::OK && (meta.immutable || meta.etag.is_some()) {
+    // Not a part of one, nor another login's
+    if get
+        && status == reqwest::StatusCode::OK
+        && (meta.immutable || meta.etag.is_some())
+        && remote.session.generation() == generation
+    {
         remote.cache.put(&path, &meta, &body).await;
     }
     meta.response(body)
@@ -1011,6 +1021,7 @@ impl Cache {
         let (meta_file, body_file) = kept_files(dir, key);
         let written = async {
             tokio::fs::create_dir_all(dir).await?;
+            tokio::fs::remove_file(&meta_file).await.ok();
             tokio::fs::write(&body_file, body).await?;
             tokio::fs::write(&meta_file, serde_json::to_vec(meta).unwrap_or_default()).await
         };

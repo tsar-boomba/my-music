@@ -294,6 +294,16 @@ fn window(app: &AppHandle, url: WebviewUrl) -> Result<(), String> {
     #[cfg(desktop)]
     let builder = builder
         .title("My Music")
+        // Links to other sites, macOS drops them otherwise
+        .on_new_window(|url, _| {
+            if cfg!(target_os = "macos") && matches!(url.scheme(), "http" | "https") {
+                let open = std::process::Command::new("open").arg(url.as_str()).spawn();
+                open.inspect_err(|err| tracing::warn!("couldn't open {url}: {err}"))
+                    .ok();
+                return tauri::webview::NewWindowResponse::Deny;
+            }
+            tauri::webview::NewWindowResponse::Allow
+        })
         .inner_size(1100.0, 800.0)
         .min_inner_size(360.0, 500.0);
     #[cfg(mobile)]
@@ -361,7 +371,10 @@ async fn set_server(
     if !matches!(server.scheme(), "http" | "https") {
         return Err("use an http or https address".into());
     }
-    let changed = load_saved(&app).server.map(|s| s.origin()) != Some(server.origin());
+    let changed = load_saved(&app).server.as_ref() != Some(&server);
+    if changed && !reachable(&server).await {
+        return Err(format!("couldn't reach {server}"));
+    }
     save(
         &app,
         &Saved {
@@ -370,8 +383,15 @@ async fn set_server(
     )?;
     if changed {
         // Stops what's playing, the next command starts over with this server
-        state.0.lock().await.take();
+        if let Some(old) = state.0.lock().await.take() {
+            old.downloads.stop();
+        }
         local::server_changed(&app);
+        // The page's library and settings are the old server's
+        if let Some(window) = app.get_webview_window(WINDOW) {
+            window.clear_all_browsing_data().ok();
+        }
+        check_web(&app, Duration::from_secs(5));
     }
     open_server(&app, &server)
 }
@@ -736,12 +756,14 @@ fn check_web(app: &AppHandle, wait: Duration) {
     }
 }
 
-/// The device's network as the page sees it. Gone is offline for sure,
-/// back is checked right away
+/// The device's network as the page sees it, for where the OS isn't asked.
+/// Gone is offline for sure, back is checked right away
 #[tauri::command]
 #[specta::specta]
 fn network_changed(app: AppHandle, up: bool) {
-    if let Some(remote) = local::remote(&app) {
+    if cfg!(not(target_vendor = "apple"))
+        && let Some(remote) = local::remote(&app)
+    {
         remote.reach.set_network(up);
     }
 }
@@ -906,15 +928,11 @@ async fn offline_data(
     Ok(data.map(|data| data.to_string()))
 }
 
-/// Back to the server's page, if it can be reached
+/// Back to the server's page, which works offline too
 #[tauri::command]
 #[specta::specta]
 async fn go_online(app: AppHandle) -> Result<(), String> {
-    let server = server(&app).ok_or("no server set")?;
-    if !reachable(&server).await {
-        return Err("can't reach the server".into());
-    }
-    open_server(&app, &server)
+    open_server(&app, &server(&app).ok_or("no server set")?)
 }
 
 /// To the bundled page, playing what's downloaded
@@ -1017,10 +1035,8 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     let mut visible = app.state::<PageVisible>().0.subscribe();
     tauri::async_runtime::spawn(async move {
         while views.changed().await.is_ok() {
-            while !*visible.borrow_and_update() {
-                if visible.changed().await.is_err() {
-                    return;
-                }
+            if visible.wait_for(|v| *v).await.is_err() {
+                return;
             }
             let view = views.borrow_and_update().clone();
             QueueUpdate(view).emit(&app_views).ok();
@@ -1042,8 +1058,9 @@ fn spawn_native(app: &AppHandle) -> Result<Native, String> {
     // Many changes a second while downloading, the page needs a few
     let app_downloads = app.clone();
     let mut status = downloads.status();
+    let mut visible = app.state::<PageVisible>().0.subscribe();
     tauri::async_runtime::spawn(async move {
-        while status.changed().await.is_ok() {
+        while status.changed().await.is_ok() && visible.wait_for(|v| *v).await.is_ok() {
             let now = status.borrow_and_update().clone();
             DownloadsUpdate(now).emit(&app_downloads).ok();
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1117,12 +1134,16 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building the app")
-        .run(|app, event| {
+        .run(|_app, _event| {
             // Back from the background, even if the page didn't say it shows
-            if let tauri::RunEvent::Resumed = event
-                && !app.state::<PageVisible>().0.send_replace(true)
+            #[cfg(mobile)]
+            if let tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Resumed,
+                ..
+            } = _event
+                && !_app.state::<PageVisible>().0.send_replace(true)
             {
-                check_web(app, Duration::from_secs(2));
+                check_web(_app, Duration::from_secs(2));
             }
         });
 }
