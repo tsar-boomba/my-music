@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 use tokio::{io::AsyncWriteExt, sync::Semaphore};
 
 use super::{
+    sql,
     staging::{Staged, finish, mime_for_name, stage},
     staging_path,
 };
@@ -107,7 +108,9 @@ pub(super) async fn url_download(
     url: &url::Url,
 ) -> Result<(String, Option<String>), ApiError> {
     let fail = |e: reqwest::Error| ApiError::BadRequest(format!("download failed: {e}"));
-    let res = reqwest::get(url.clone())
+    let res = ranged::CLIENT
+        .get(url.clone())
+        .send()
         .await
         .and_then(|r| r.error_for_status())
         .map_err(fail)?;
@@ -142,7 +145,9 @@ pub(super) async fn url_download(
             Err(ranged::Error::NotRanged) => {
                 tracing::info!("{url} doesn't take ranges after all, downloading it whole");
                 transfer.done.store(0, Ordering::Relaxed);
-                let res = reqwest::get(url)
+                let res = ranged::CLIENT
+                    .get(url)
+                    .send()
                     .await
                     .and_then(|r| r.error_for_status())
                     .map_err(fail)?;
@@ -236,20 +241,16 @@ pub(super) async fn unzip(state: &State, session_id: i64, zip_id: i64) -> Result
         .await
         .map_err(|e| db::Error::Delete("upload_files", e))?;
 
-    let mut discarded = false;
     for (index, file_id, name, mime, size) in staged {
         let out_path = staging_path(&state.config, file_id);
-        if discarded {
-            continue;
-        }
         let tracked = Tracked::start(file_id, Some(size));
         let transfer = Arc::clone(&tracked.1);
-        let (zip_path, out) = (zip_path.clone(), out_path.clone());
+        let zip_path = zip_path.clone();
         let extracted = tokio::task::spawn_blocking(move || {
             let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?).map_err(bad)?;
             let mut entry = archive.by_index(index).map_err(bad)?;
             let mut out = Counted {
-                out: std::fs::File::create(out)?,
+                out: std::fs::File::create(out_path)?,
                 transfer: &transfer,
             };
             std::io::copy(&mut entry, &mut out)?;
@@ -257,18 +258,15 @@ pub(super) async fn unzip(state: &State, session_id: i64, zip_id: i64) -> Result
         })
         .await
         .map_err(std::io::Error::other)?;
-        if tracked.1.cancelled.load(Ordering::Relaxed) {
-            // The rest of the zip isn't wanted either
-            discarded = true;
-            tokio::fs::remove_file(&out_path).await.ok();
-            continue;
-        }
         drop(tracked);
         let res = match extracted {
             Ok(()) => stage(state, file_id, &name, Some(mime)).await,
             Err(err) => Err(err),
         };
-        finish(state, file_id, res).await;
+        if !finish(state, file_id, res).await {
+            // The rest of the zip isn't wanted either
+            break;
+        }
     }
     Ok(())
 }
@@ -307,6 +305,13 @@ pub(super) async fn yt_download(
     album: Option<&FromPlaylist>,
 ) -> Result<Staged, ApiError> {
     let _permit = YT_DOWNLOADS.acquire().await.unwrap();
+    let wanted = sqlx::query_scalar!("SELECT 1 FROM upload_files WHERE id = $1", file_id)
+        .fetch_optional(&state.sqlite)
+        .await
+        .map_err(sql("upload_files"))?;
+    if wanted.is_none() {
+        return Err(ApiError::BadRequest("discarded".into()));
+    }
     let staging = state.config.staging_dir();
     let opus = staging.join(format!("{file_id}.yt.opus"));
 

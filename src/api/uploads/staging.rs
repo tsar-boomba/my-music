@@ -29,7 +29,8 @@ pub(super) async fn land(
 ) {
     let res = stage(state, file_id, name, mime).await;
     if !matches!(res, Ok(Staged::Zip)) {
-        return finish(state, file_id, res).await;
+        finish(state, file_id, res).await;
+        return;
     }
     let res = sqlx::query!(
         "UPDATE upload_files SET status = 'unpacking' WHERE id = $1",
@@ -109,8 +110,8 @@ pub(super) async fn stage(
     Ok(Staged::Song(read_tags(state, file_id, name, mime).await?))
 }
 
-/// Records how staging went
-pub(super) async fn finish(state: &State, file_id: i64, res: Result<Staged, ApiError>) {
+/// Records how staging went, false if it was discarded meanwhile
+pub(super) async fn finish(state: &State, file_id: i64, res: Result<Staged, ApiError>) -> bool {
     let (status, error, meta, duplicate) = match res {
         Ok(Staged::Song(meta)) => ("ready", None, Some(serde_json::to_string(&meta)), None),
         Ok(Staged::Image) => ("ready", None, None, None),
@@ -144,9 +145,19 @@ pub(super) async fn finish(state: &State, file_id: i64, res: Result<Staged, ApiE
     )
     .execute(&state.sqlite)
     .await;
-    if let Err(err) = res {
-        tracing::error!("error updating upload file {file_id}: {err:?}");
+    match res {
+        Ok(done) if done.rows_affected() == 0 => {
+            for path in [staging_path, cover_path] {
+                tokio::fs::remove_file(path(&state.config, file_id))
+                    .await
+                    .ok();
+            }
+            return false;
+        }
+        Ok(_) => {}
+        Err(err) => tracing::error!("error updating upload file {file_id}: {err:?}"),
     }
+    true
 }
 
 /// Reads tags from a staged file, keeping its cover next to it

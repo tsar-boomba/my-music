@@ -420,7 +420,10 @@ async fn store_covers(
             .flatten()
             .find(|c| c.album.trim().eq_ignore_ascii_case(&album.title));
         let data = match chosen {
-            Some(choice) => Some(image_file(state, session_id, choice.file_id).await?),
+            Some(choice) => image_file(state, session_id, choice.file_id)
+                .await
+                .inspect_err(|err| tracing::error!("error reading a cover: {err:?}"))
+                .ok(),
             None => most_common(
                 album_ids
                     .iter()
@@ -735,6 +738,15 @@ async fn insert_tracks(
         .await
         .map_err(|e| db::Error::Update("tracks", e))?;
         Track::add_rendition(track_id, asset.id, track::ORIGINAL, None, &mut tx).await?;
+        // So it isn't added again if a restart keeps the session around
+        sqlx::query!(
+            "UPDATE upload_files SET status = 'duplicate', duplicate_of_track_id = $1 WHERE id = $2",
+            track_id,
+            track.file_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Update("upload_files", e))?;
 
         let mut artist_ids = Vec::new();
         for name in &track.artists {

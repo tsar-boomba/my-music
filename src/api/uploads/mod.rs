@@ -273,7 +273,9 @@ pub async fn create(
         tokio::spawn(async move {
             match url_download(&state, file_id, &url).await {
                 Ok((name, mime)) => land(&state, session_id, file_id, &name, mime.as_deref()).await,
-                Err(err) => finish(&state, file_id, Err(err)).await,
+                Err(err) => {
+                    finish(&state, file_id, Err(err)).await;
+                }
             }
         });
     }
@@ -349,7 +351,9 @@ pub async fn put_file(
     let mime = file.mime_type.as_deref();
     match written {
         Ok(()) => land(&state, session_id, file_id, &file.name, mime).await,
-        Err(err) => finish(&state, file_id, Err(err)).await,
+        Err(err) => {
+            finish(&state, file_id, Err(err)).await;
+        }
     }
     Ok(Json(load_session(session_id, &state.sqlite).await?))
 }
@@ -478,25 +482,32 @@ async fn delete_session(
     .fetch_all(pool)
     .await
     .map_err(sql("upload_files"))?;
-    for &id in &ids {
-        if let Some(transfer) = TRANSFERS.lock().unwrap().get(&id) {
-            transfer.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-    for id in ids {
-        tokio::fs::remove_file(staging_path(config, id)).await.ok();
-        tokio::fs::remove_file(cover_path(config, id)).await.ok();
-    }
+    // First, so what's still landing sees it's gone
     sqlx::query!("DELETE FROM upload_sessions WHERE id = $1", session_id)
         .execute(pool)
         .await
         .map_err(|e| db::Error::Delete("upload_sessions", e))?;
+    for id in ids {
+        if let Some(transfer) = TRANSFERS.lock().unwrap().get(&id) {
+            transfer.cancelled.store(true, Ordering::Relaxed);
+        }
+        tokio::fs::remove_file(staging_path(config, id)).await.ok();
+        tokio::fs::remove_file(cover_path(config, id)).await.ok();
+    }
     Ok(())
 }
 
 /// Drops sessions untouched for a day, hourly
 pub fn spawn_cleanup(config: Arc<Config>, pool: Pool<Sqlite>) {
     tokio::spawn(async move {
+        let cut_off = sqlx::query!(
+            "UPDATE upload_files SET status = 'error', error = 'cut off by a restart' WHERE status IN ('downloading', 'unpacking')"
+        )
+        .execute(&pool)
+        .await;
+        if let Err(err) = cut_off {
+            tracing::error!("error finding cut off uploads: {err:?}");
+        }
         loop {
             let expired = sqlx::query_scalar!(
                 r#"

@@ -32,7 +32,7 @@ const ATTEMPTS: u32 = 5;
 const STALL: Duration = Duration::from_secs(30);
 
 /// HTTP/1 so each request gets its own connection, not a stream of a shared one
-static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+pub static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .http1_only()
         .read_timeout(STALL)
@@ -87,6 +87,7 @@ pub async fn download(
         let mut file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
         loop {
             let Some(piece) = plan.lock().unwrap().take() else {
+                file.flush().await?;
                 return Ok::<_, Error>(());
             };
             fetch(&mut file, url, &piece, done, &check).await?;
