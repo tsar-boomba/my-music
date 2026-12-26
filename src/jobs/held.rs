@@ -80,13 +80,13 @@ fn split(jobs: Vec<(Job, u64)>, limit: u64) -> (Vec<Job>, Vec<HeldJobs>) {
 }
 
 /// What each job would download, nothing for files on disk. Ones already
-/// queued are left out
+/// queued, or failed for good, are left out
 async fn jobs_with_bytes(ctx: &Ctx, jobs: Vec<Job>) -> Result<Vec<(Job, u64)>> {
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
     let queued: FxHashSet<String> = sqlx::query_scalar(
-        "SELECT dedupe_key FROM jobs WHERE status IN ('pending', 'running') AND dedupe_key IS NOT NULL",
+        "SELECT dedupe_key FROM jobs WHERE status != 'done' AND dedupe_key IS NOT NULL",
     )
     .fetch_all(&ctx.pool)
     .await?

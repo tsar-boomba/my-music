@@ -1,6 +1,10 @@
 //! Library edits, each queues `write_tags` for the tracks whose files change
 
-use axum::{Json, body::Bytes, extract};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{self, FromRequest},
+};
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -353,7 +357,7 @@ pub async fn delete_album(
         .map_err(|e| db::Error::Delete("albums", e))?;
 
     if let Some(cover_id) = album.cover_asset_id {
-        forget_unused_cover(cover_id, &mut tx).await?;
+        Asset::forget_unused_cover(cover_id, &mut tx).await?;
     }
     write_tags_for(&track_ids, &mut tx).await?;
     tx.commit()
@@ -562,9 +566,13 @@ pub async fn upload_album_cover(
     extract::State(state): extract::State<State>,
     extract::Path(album_id): extract::Path<i64>,
     cookies: CookieJar,
-    body: Bytes,
+    req: extract::Request,
 ) -> Result<(), ApiError> {
+    // Before taking in the whole image
     authenticate_admin(&state, &cookies).await?;
+    let body = Bytes::from_request(req, &state)
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let Some(album) = Album::get_by_id(album_id, &state.sqlite).await? else {
         return Err(ApiError::NotFound);
     };
@@ -603,6 +611,8 @@ async fn set_album_cover(
     let mut tx = db::begin_write(&state.sqlite)
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
+    // Read again, it may have changed while storing
+    let old = Album::get_by_id(album_id, &mut *tx).await?;
     Album::set_cover(album_id, cover.id, &mut *tx).await?;
     // Songs with this art show the album's now
     sqlx::query!(
@@ -613,56 +623,13 @@ async fn set_album_cover(
     .execute(&mut *tx)
     .await
     .map_err(update("tracks"))?;
-    if let Some(old) = album.cover_asset_id {
-        forget_unused_cover(old, &mut tx).await?;
+    if let Some(old) = old.and_then(|a| a.cover_asset_id) {
+        Asset::forget_unused_cover(old, &mut tx).await?;
     }
     write_tags_for(&track_ids, &mut tx).await?;
     tx.commit()
         .await
         .map_err(|e| db::Error::Transaction("albums", e))?;
-    Ok(())
-}
-
-/// Deletes a cover and its sizes once nothing shows it
-async fn forget_unused_cover(cover_id: i64, conn: &mut Conn) -> Result<(), ApiError> {
-    let in_use = sqlx::query_scalar!(
-        r#"SELECT EXISTS (
-            SELECT 1 FROM albums WHERE cover_asset_id = $1
-            UNION ALL SELECT 1 FROM tracks WHERE cover_asset_id = $1
-        ) AS "in_use!: bool""#,
-        cover_id
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(select("assets"))?;
-    if in_use {
-        return Ok(());
-    }
-
-    let files = sqlx::query!(
-        r#"
-        SELECT id, storage_backend_name, path FROM assets
-        WHERE id = $1 OR id IN (SELECT asset_id FROM asset_variants WHERE source_asset_id = $1)
-        "#,
-        cover_id
-    )
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(select("assets"))?;
-    for file in &files {
-        crate::jobs::delete_blob_later(&file.storage_backend_name, &file.path, &mut *conn).await?;
-    }
-    // Variants first, they reference the cover
-    for file in files
-        .iter()
-        .filter(|f| f.id != cover_id)
-        .chain(files.iter().filter(|f| f.id == cover_id))
-    {
-        sqlx::query!("DELETE FROM assets WHERE id = $1", file.id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| db::Error::Delete("assets", e))?;
-    }
     Ok(())
 }
 

@@ -269,14 +269,13 @@ async fn has_soxr() -> bool {
     .await
 }
 
-/// Encodes anything ffmpeg can decode to Opus in MP4 in one pass, keeping the cover
+/// Encodes anything ffmpeg can decode to Opus in MP4 in one pass. Without
+/// its art, mp4 can't hold every kind
 pub async fn encode_opus_mp4(input: &Path, output: &Path, kbps: u32) -> Result<()> {
     let mut command = low_priority("ffmpeg");
     command.args(["-y", "-v", "error", "-i"]).arg(input).args([
         "-map",
         "0:a:0",
-        "-map",
-        "0:v?",
         "-map_metadata",
         "0",
     ]);
@@ -285,7 +284,6 @@ pub async fn encode_opus_mp4(input: &Path, output: &Path, kbps: u32) -> Result<(
     }
     run(command
         .args(["-c:a", "libopus", "-b:a", &format!("{kbps}k"), "-vbr", "on"])
-        .args(["-c:v", "copy", "-disposition:v", "attached_pic"])
         // -f mp4 is required, ffmpeg picks ipod for .m4a which can't hold opus
         .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(output))

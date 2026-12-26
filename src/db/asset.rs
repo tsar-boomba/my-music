@@ -72,6 +72,50 @@ impl Asset {
             .map_err(|e| Error::Select("assets", e))
     }
 
+    /// Deletes a cover and its sizes once nothing shows it
+    pub async fn forget_unused_cover(cover_id: i64, conn: &mut super::Conn) -> Result<(), Error> {
+        let in_use = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                SELECT 1 FROM albums WHERE cover_asset_id = $1
+                UNION ALL SELECT 1 FROM tracks WHERE cover_asset_id = $1
+            ) AS "in_use!: bool""#,
+            cover_id
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| Error::Select("assets", e))?;
+        if in_use {
+            return Ok(());
+        }
+
+        let files = sqlx::query!(
+            r#"
+            SELECT id, storage_backend_name, path FROM assets
+            WHERE id = $1 OR id IN (SELECT asset_id FROM asset_variants WHERE source_asset_id = $1)
+            "#,
+            cover_id
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| Error::Select("assets", e))?;
+        for file in &files {
+            crate::jobs::delete_blob_later(&file.storage_backend_name, &file.path, &mut *conn)
+                .await?;
+        }
+        // Variants first, they reference the cover
+        for file in files
+            .iter()
+            .filter(|f| f.id != cover_id)
+            .chain(files.iter().filter(|f| f.id == cover_id))
+        {
+            sqlx::query!("DELETE FROM assets WHERE id = $1", file.id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| Error::Delete("assets", e))?;
+        }
+        Ok(())
+    }
+
     /// Writes data to `media/` in the backend and inserts a row for it
     pub async fn store_new(
         backend: &StorageBackend,

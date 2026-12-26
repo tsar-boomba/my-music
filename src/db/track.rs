@@ -2,6 +2,7 @@ use serde::Serialize;
 use sqlx::{Pool, prelude::*};
 
 use super::{Asset, Error};
+use crate::jobs::delete_blob_later;
 
 #[derive(Debug, FromRow, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../web/src/types/Track.ts")]
@@ -154,40 +155,47 @@ impl Track {
         .map_err(|e| Error::Select("assets", e))
     }
 
+    /// Deletes the assets of its renditions, of one kind or all, and their files later
+    pub async fn delete_files(
+        id: i64,
+        kind: Option<&str>,
+        conn: &mut super::Conn,
+    ) -> Result<(), Error> {
+        let files = sqlx::query!(
+            r#"
+            DELETE FROM assets WHERE id IN
+                (SELECT asset_id FROM renditions WHERE track_id = $1 AND kind = COALESCE($2, kind))
+            RETURNING storage_backend_name, path
+            "#,
+            id,
+            kind
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| Error::Delete("assets", e))?;
+        for file in files {
+            delete_blob_later(&file.storage_backend_name, &file.path, &mut *conn).await?;
+        }
+        Ok(())
+    }
+
     /// Deletes the track and its asset rows, files in `media/` get deleted later
     pub async fn delete_w_assets(id: i64, executor: &Pool<super::DB>) -> Result<(), Error> {
         let mut transaction = super::begin_write(executor)
             .await
             .map_err(|e| Error::Transaction("tracks", e))?;
 
-        let files = sqlx::query!(
-            "SELECT a.storage_backend_name, a.path FROM renditions r JOIN assets a ON a.id = r.asset_id WHERE r.track_id = $1",
+        Self::delete_files(id, None, &mut transaction).await?;
+        let cover_id = sqlx::query_scalar!(
+            "DELETE FROM tracks WHERE id = $1 RETURNING cover_asset_id",
             id
         )
-        .fetch_all(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await
-        .map_err(|e| Error::Select("assets", e))?;
-        for file in files {
-            crate::jobs::delete_blob_later(
-                &file.storage_backend_name,
-                &file.path,
-                &mut *transaction,
-            )
-            .await?;
+        .map_err(|e| Error::Delete("tracks", e))?;
+        if let Some(cover_id) = cover_id.flatten() {
+            Asset::forget_unused_cover(cover_id, &mut transaction).await?;
         }
-
-        sqlx::query!(
-            "DELETE FROM assets WHERE id IN (SELECT asset_id FROM renditions WHERE track_id = $1)",
-            id
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(|e| Error::Delete("assets", e))?;
-
-        sqlx::query!("DELETE FROM tracks WHERE id = $1", id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| Error::Delete("tracks", e))?;
 
         transaction
             .commit()

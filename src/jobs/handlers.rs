@@ -186,7 +186,9 @@ async fn probe(ctx: &Ctx, asset_id: i64, work_dir: &Path) -> Result<String> {
     }
     tx.commit().await?;
 
-    Job::Transcode { track_id }.enqueue(&ctx.pool).await?;
+    if info.codec.as_deref().is_some_and(media::is_lossless) {
+        Job::Transcode { track_id }.enqueue(&ctx.pool).await?;
+    }
     Job::Loudness { track_id }.enqueue(&ctx.pool).await?;
     Ok(format!(
         "probed {} for track {track_id}: {} {}kbps {}Hz, {}ms",
@@ -300,12 +302,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
         .is_some();
     if track_exists {
         // Replace opus made at another bitrate
-        sqlx::query!(
-            "DELETE FROM assets WHERE id IN (SELECT asset_id FROM renditions WHERE track_id = $1 AND kind = 'opus')",
-            track_id
-        )
-        .execute(&mut *tx)
-        .await?;
+        Track::delete_files(track_id, Some(track::OPUS), &mut tx).await?;
         Track::add_rendition(
             track_id,
             asset.id,
@@ -316,6 +313,7 @@ async fn transcode(ctx: &Ctx, track_id: i64, work_dir: &Path) -> Result<String> 
         .await?;
     } else {
         // Deleted while encoding
+        delete_blob_later(&asset.storage_backend_name, &asset.path, &mut *tx).await?;
         sqlx::query!("DELETE FROM assets WHERE id = $1", asset.id)
             .execute(&mut *tx)
             .await?;

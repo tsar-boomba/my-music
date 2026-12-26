@@ -10,12 +10,14 @@ pub mod local;
 pub mod media;
 
 use std::{
+    panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Result, eyre};
+use futures::FutureExt;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, Pool, Sqlite};
@@ -157,9 +159,13 @@ pub async fn start(pool: Pool<Sqlite>, config: Arc<Config>) -> Result<()> {
 
     // Leftovers from a previous run
     tokio::fs::remove_dir_all(ctx.config.work_dir()).await.ok();
-    sqlx::query!("UPDATE OR IGNORE jobs SET status = 'pending' WHERE status = 'running'")
-        .execute(&ctx.pool)
-        .await?;
+    // One that was running on its last try may be what stopped the server
+    sqlx::query!(
+        "UPDATE OR IGNORE jobs SET status = IIF(attempts < $1, 'pending', 'failed') WHERE status = 'running'",
+        MAX_ATTEMPTS
+    )
+    .execute(&ctx.pool)
+    .await?;
     // Ones that clashed with an identical pending job
     sqlx::query!("DELETE FROM jobs WHERE status = 'running'")
         .execute(&ctx.pool)
@@ -487,8 +493,11 @@ async fn run_job(ctx: &Ctx, Claimed { id, job, attempts }: Claimed) {
 
     let res = match tokio::fs::create_dir_all(&work_dir).await {
         Ok(()) => {
-            db::storage_reads::tagged(format!("job {kind}"), handlers::run(ctx, &job, &work_dir))
+            let run = handlers::run(ctx, &job, &work_dir);
+            AssertUnwindSafe(db::storage_reads::tagged(format!("job {kind}"), run))
+                .catch_unwind()
                 .await
+                .unwrap_or_else(|_| Err(eyre!("it panicked")))
         }
         Err(err) => Err(err.into()),
     };
