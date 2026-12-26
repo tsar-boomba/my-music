@@ -1,8 +1,11 @@
 //! Adding reviewed files to the library as tracks, in the background
 
-use std::sync::{
-    Arc, LazyLock, Mutex as StdMutex,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    collections::hash_map::Entry,
+    sync::{
+        Arc, LazyLock, Mutex as StdMutex,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use axum::{Json, body::Bytes, extract};
@@ -11,6 +14,7 @@ use futures::StreamExt;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use sqlx::{Pool, Sqlite};
+use tokio::sync::Mutex;
 
 use super::{
     CommitTrack, CommitUpload, DEFAULT_BACKEND, IMAGE_MIME_TYPES, UploadMeta, UploadSession,
@@ -67,6 +71,31 @@ static COMMITS: LazyLock<StdMutex<FxHashMap<i64, Arc<Committing>>>> =
 pub(super) fn committing(session_id: i64) -> Option<Arc<Committing>> {
     COMMITS.lock().unwrap().get(&session_id).cloned()
 }
+
+/// Its place in `COMMITS`, given up when dropped
+struct Running(i64);
+
+impl Running {
+    /// None when it's already being added
+    fn start(session_id: i64, progress: Arc<Committing>) -> Option<Self> {
+        match COMMITS.lock().unwrap().entry(session_id) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(entry) => {
+                entry.insert(progress);
+                Some(Self(session_id))
+            }
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        COMMITS.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Hashes of the files running commits are adding, by session
+static ADDING: LazyLock<Mutex<Vec<(i64, String)>>> = LazyLock::new(Default::default);
 
 /// A checked file ready to store
 struct Checked {
@@ -162,14 +191,14 @@ pub async fn commit(
         bytes_done: Default::default(),
         bytes_total,
     });
-    COMMITS
-        .lock()
-        .unwrap()
-        .insert(session_id, Arc::clone(&progress));
+    let Some(running) = Running::start(session_id, Arc::clone(&progress)) else {
+        return Err(ApiError::BadRequest("it's already being added".into()));
+    };
     set_commit_error(session_id, None, &state.sqlite).await;
 
     let session = load_session(session_id, &state.sqlite).await?;
     tokio::spawn(async move {
+        let _running = running;
         tracing::info!(
             "commit {session_id}: storing {} files, {} MB",
             progress.files_total,
@@ -177,6 +206,7 @@ pub async fn commit(
         );
         let started = std::time::Instant::now();
         let res = commit_tracks(&state, &backend, session_id, &commit, checked, &progress).await;
+        ADDING.lock().await.retain(|(id, _)| *id != session_id);
         if res.is_ok() {
             tracing::info!("commit {session_id}: done in {:.1?}", started.elapsed());
         }
@@ -187,7 +217,6 @@ pub async fn commit(
         if let Err(err) = res {
             set_commit_error(session_id, Some(&err.describe()), &state.sqlite).await;
         }
-        COMMITS.lock().unwrap().remove(&session_id);
     });
     Ok(Json(session))
 }
@@ -249,11 +278,6 @@ async fn commit_tracks(
         .collect();
     let results: Vec<Result<(Asset, bool), ApiError>> = futures::stream::iter(files)
         .map(|(path, name, mime, sha256, tags)| async move {
-            if let Some(asset) = stored_before(sha256.as_deref(), &state.sqlite).await? {
-                tracing::info!("commit {session_id}: {name} was stored before, using it");
-                progress.files_done.fetch_add(1, Ordering::Relaxed);
-                return Ok((asset, false));
-            }
             // Older sessions may not have the server's hash
             let sha256 = match sha256 {
                 Some(sha256) => sha256,
@@ -261,6 +285,11 @@ async fn commit_tracks(
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?,
             };
+            if let Some(asset) = left_over(session_id, &sha256, &state.sqlite).await? {
+                tracing::info!("commit {session_id}: {name} was stored before, using it");
+                progress.files_done.fetch_add(1, Ordering::Relaxed);
+                return Ok((asset, false));
+            }
             // The hash stays the uploaded file's, so uploading it again is still caught
             let tagged = match tags {
                 Some(tags) => match jobs::write_file_tags(path.clone(), tags).await {
@@ -501,6 +530,23 @@ async fn stored_before(
     .map_err(sql("assets"))?)
 }
 
+/// `stored_before`, unless a running commit has the same file. What that one
+/// stored isn't left over, it just has no song yet
+async fn left_over(
+    session_id: i64,
+    sha256: &str,
+    pool: &Pool<Sqlite>,
+) -> Result<Option<Asset>, ApiError> {
+    // Held while looking, so another can't store it meanwhile
+    let mut adding = ADDING.lock().await;
+    let taken = adding.iter().any(|(_, sha)| sha == sha256);
+    adding.push((session_id, sha256.to_string()));
+    if taken {
+        return Ok(None);
+    }
+    stored_before(Some(sha256), pool).await
+}
+
 /// Files only change when the review did
 fn edited(track: &CommitTrack, meta: &UploadMeta) -> bool {
     let album = track
@@ -729,15 +775,145 @@ async fn insert_tracks(
     Ok((track_ids, album_ids))
 }
 
-/// Undoes stored assets after a failed commit
+/// Undoes stored assets after a failed commit, never ones a song uses
 async fn forget_assets(assets: &[Asset], pool: &Pool<Sqlite>) {
     for asset in assets {
-        sqlx::query!("DELETE FROM assets WHERE id = $1", asset.id)
-            .execute(pool)
+        let deleted = sqlx::query!(
+            "DELETE FROM assets WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM renditions WHERE asset_id = $1)",
+            asset.id
+        )
+        .execute(pool)
+        .await;
+        if deleted.is_ok_and(|res| res.rows_affected() > 0) {
+            jobs::delete_blob_later(&asset.storage_backend_name, &asset.path, pool)
+                .await
+                .ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// Sessions 1 and 2 with the same file, as files 1 and 2
+    async fn setup(name: &str) -> (State, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("my-music-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("staging")).unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(tmp.join("db"))
+                    .create_if_missing(true),
+            )
             .await
-            .ok();
-        jobs::delete_blob_later(&asset.storage_backend_name, &asset.path, pool)
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let config =
+            Config::from_json(&serde_json::json!({ "web_dir": ".", "data_dir": tmp }).to_string())
+                .unwrap();
+        sqlx::query("INSERT INTO storage_backends (name, config) VALUES ($1, $2)")
+            .bind(name)
+            .bind(serde_json::json!({ "fs": { "root": tmp } }).to_string())
+            .execute(&pool)
             .await
-            .ok();
+            .unwrap();
+        for id in [1, 2] {
+            sqlx::query("INSERT INTO upload_sessions (id) VALUES ($1)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            std::fs::write(staging_path(&config, id), "a song").unwrap();
+        }
+        let state = State {
+            config: Arc::new(config),
+            sqlite: pool,
+        };
+        (state, tmp)
+    }
+
+    fn track(file_id: i64) -> CommitTrack {
+        serde_json::from_value(serde_json::json!({
+            "fileId": file_id, "title": "one", "album": null, "albumArtists": [],
+            "artists": [], "trackNo": null, "discNo": null, "year": null, "tagIds": [],
+        }))
+        .unwrap()
+    }
+
+    async fn store(state: &State, backend: &StorageBackend, file_id: i64) -> Asset {
+        let path = staging_path(&state.config, file_id);
+        let sent = Default::default();
+        Asset::store_file(backend, "audio/flac", &path, "sha", sent, &state.sqlite)
+            .await
+            .unwrap()
+    }
+
+    async fn count(state: &State, query: &'static str) -> i64 {
+        sqlx::query_scalar(query)
+            .fetch_one(&state.sqlite)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn files_of_running_commits_arent_reused() {
+        let (state, tmp) = setup("commit-reuse").await;
+        let pool = &state.sqlite;
+        let backend = StorageBackend::get_by_name("commit-reuse", pool)
+            .await
+            .unwrap()
+            .unwrap();
+        // Cut off by a restart, so it's used once
+        let old = store(&state, &backend, 1).await;
+        let reused = left_over(1, "sha", pool).await.unwrap();
+        assert_eq!(reused.map(|a| a.id), Some(old.id));
+        assert!(left_over(2, "sha", pool).await.unwrap().is_none());
+        // The same file again in one upload
+        assert!(left_over(1, "sha", pool).await.unwrap().is_none());
+        ADDING.lock().await.clear();
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_commits_keep_files_songs_use() {
+        let (state, tmp) = setup("commit-forget").await;
+        let pool = &state.sqlite;
+        let backend = StorageBackend::get_by_name("commit-forget", pool)
+            .await
+            .unwrap()
+            .unwrap();
+        let used = store(&state, &backend, 1).await;
+        let unused = store(&state, &backend, 2).await;
+        let track = track(1);
+        let staged = [(&track, "audio/flac".to_string(), UploadMeta::default())];
+        insert_tracks(&staged, std::slice::from_ref(&used), pool)
+            .await
+            .unwrap();
+
+        forget_assets(&[used, unused], pool).await;
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM renditions").await, 1);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM assets").await, 1);
+        let deletes = "SELECT COUNT(*) FROM jobs WHERE kind = 'delete_blob'";
+        assert_eq!(count(&state, deletes).await, 1);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn a_session_is_added_once_at_a_time() {
+        let progress = || {
+            Arc::new(Committing {
+                title: String::new(),
+                files_done: AtomicI64::new(0),
+                files_total: 0,
+                bytes_done: Default::default(),
+                bytes_total: 0,
+            })
+        };
+        let running = Running::start(-1, progress()).unwrap();
+        assert!(Running::start(-1, progress()).is_none());
+        drop(running);
+        assert!(Running::start(-1, progress()).is_some());
     }
 }
