@@ -15,7 +15,8 @@ import { TrackPatch } from '../../types/TrackPatch';
 import { useLibrary } from '../../utils/maps';
 import { useAuth } from '../../utils/useAuth';
 import { plainTag, Tag } from '../Tag';
-import { TagIdsSelect } from '../TagInputs';
+import { resolveTags } from '../../utils/tags';
+import { TagNamesInput } from '../TagInputs';
 import { closeAllModals, openModal } from '@mantine/modals';
 import { useNavigate } from 'react-router';
 import { AlbumCover } from '../Playback/AlbumCover';
@@ -60,20 +61,25 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 	};
 
 	/** Picked but not saved yet, so the next tag doesn't wait for the last */
-	const [pickedTags, setPickedTags] = useState<number[] | null>(null);
-	const unsent = useRef<number[] | null>(null);
+	const [pickedTags, setPickedTags] = useState<string[] | null>(null);
+	const unsent = useRef<string[] | null>(null);
 	const sending = useRef(false);
-	const tagIds = pickedTags ?? live.tagIds;
-	const saveTags = async (ids: number[]) => {
-		setPickedTags(ids);
-		unsent.current = ids;
+	const tagNames = pickedTags ?? live.tagIds.flatMap((id) => library?.tags.get(id)?.name ?? []);
+	const saveTags = async (names: string[]) => {
+		setPickedTags(names);
+		unsent.current = names;
 		if (sending.current) return;
 		sending.current = true;
 		setError('');
+		// Ones made here aren't in this render's library
+		let known: { id: number; name: string }[] = library?.tagsArray ?? [];
 		try {
 			while (unsent.current) {
-				const tagIds = unsent.current;
+				const names = unsent.current;
 				unsent.current = null;
+				const ids = await resolveTags(names, known);
+				known = [...ids].map(([name, id]) => ({ id, name }));
+				const tagIds = names.map((name) => ids.get(name.toLowerCase())!);
 				await apiSend(`/tracks/${track.id}`, 'PATCH', { tagIds });
 				if (!unsent.current) await mutate();
 			}
@@ -115,9 +121,15 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 									<Tag key={`artist-${id}`} tag={plainTag(artist.name)} onClick={goTo(`/artists/${id}`)} />
 								) : null;
 							})}
-							{tagIds.map((id) => {
-								const tag = library.tags.get(id);
-								return tag ? <Tag key={`tag-${id}`} tag={tag} onClick={goTo(`/tags/${id}`)} /> : null;
+							{tagNames.map((name) => {
+								const tag = library.tagsArray.find((t) => t.name.toLowerCase() === name.toLowerCase());
+								return (
+									<Tag
+										key={`tag-${name}`}
+										tag={tag ?? plainTag(name)}
+										onClick={tag && goTo(`/tags/${tag.id}`)}
+									/>
+								);
 							})}
 						</>
 					) : (
@@ -147,15 +159,16 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 					}}
 				/>
 			)}
-			{user?.admin && library && library.tagsArray.length > 0 && (
-				<TagIdsSelect
+			{user?.admin && library && (
+				<TagNamesInput
 					w='100%'
 					label='Tags'
 					placeholder='Add tags'
-					searchable
+					// Saved right away, so half a name shouldn't become one
+					acceptValueOnBlur={false}
 					disabled={saving}
-					value={tagIds.map(String)}
-					onChange={(ids) => saveTags(ids.map(Number))}
+					value={tagNames}
+					onChange={saveTags}
 				/>
 			)}
 			{error && <Text c='red'>{error}</Text>}

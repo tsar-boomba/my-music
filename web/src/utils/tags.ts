@@ -3,7 +3,7 @@ import { apiSend } from '../api';
 import { Tag } from '../types/Tag';
 
 /** Tag names to ids by lowercased name, creating new ones */
-export const resolveTags = async (names: string[], existing: Tag[]) => {
+export const resolveTags = async (names: string[], existing: Pick<Tag, 'id' | 'name'>[]) => {
 	const ids = new Map(existing.map((tag) => [tag.name.toLowerCase(), tag.id]));
 	let created = false;
 	for (const name of names) {
