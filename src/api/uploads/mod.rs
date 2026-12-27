@@ -92,6 +92,8 @@ pub struct UploadFile {
     status: String,
     error: Option<String>,
     duplicate_of_track_id: Option<i64>,
+    /// Goes in this playlist once added
+    playlist: Option<String>,
     /// For album covers, has no meta
     is_image: bool,
     meta: Option<UploadMeta>,
@@ -207,21 +209,22 @@ pub async fn create(
             .await
             .map_err(ApiError::BadRequest)?;
         let Some(list) = yt_dlp::playlist_url(&url) else {
-            downloads.push((url.to_string(), None));
+            downloads.push((url.to_string(), None, None));
             continue;
         };
         let playlist = yt_dlp::playlist(&state.config, &list)
             .await
             .map_err(ApiError::BadRequest)?;
         for (i, video) in playlist.videos.iter().enumerate() {
-            let album = playlist.title.clone().map(|title| {
+            let album = playlist.is_album.then(|| {
                 Arc::new(FromPlaylist {
-                    title,
+                    title: playlist.title.clone(),
                     artist: playlist.artist.clone(),
                     track_no: i as i64 + 1,
                 })
             });
-            downloads.push((video.clone(), album));
+            let name = playlist.is_playlist.then(|| playlist.title.clone());
+            downloads.push((video.clone(), album, name));
         }
     }
 
@@ -245,11 +248,12 @@ pub async fn create(
         .map_err(|e| db::Error::Insert("upload_files", e))?;
     }
 
-    for (url, album) in downloads {
+    for (url, album, playlist) in downloads {
         let file_id = sqlx::query!(
-            "INSERT INTO upload_files (session_id, name, yt_url, status) VALUES ($1, $2, $2, 'downloading')",
+            "INSERT INTO upload_files (session_id, name, yt_url, playlist, status) VALUES ($1, $2, $2, $3, 'downloading')",
             session_id,
-            url
+            url,
+            playlist
         )
         .execute(&state.sqlite)
         .await
@@ -435,6 +439,7 @@ struct FileRow {
     status: String,
     error: Option<String>,
     duplicate_of_track_id: Option<i64>,
+    playlist: Option<String>,
     mime_type: Option<String>,
     meta: Option<String>,
 }
@@ -460,6 +465,7 @@ impl FileRow {
             status: self.status,
             error: self.error,
             duplicate_of_track_id: self.duplicate_of_track_id,
+            playlist: self.playlist,
         })
     }
 }
@@ -467,7 +473,7 @@ impl FileRow {
 async fn load_session(session_id: i64, pool: &Pool<Sqlite>) -> Result<UploadSession, ApiError> {
     let files = sqlx::query_as!(
         FileRow,
-        "SELECT id, name, status, error, duplicate_of_track_id, mime_type, meta FROM upload_files WHERE session_id = $1 ORDER BY id",
+        "SELECT id, name, status, error, duplicate_of_track_id, playlist, mime_type, meta FROM upload_files WHERE session_id = $1 ORDER BY id",
         session_id
     )
     .fetch_all(pool)

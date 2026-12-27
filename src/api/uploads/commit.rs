@@ -113,7 +113,7 @@ pub async fn commit(
     cookies: CookieJar,
     Json(commit): Json<CommitUpload>,
 ) -> Result<Json<UploadSession>, ApiError> {
-    authenticate_admin(&state, &cookies).await?;
+    let user = authenticate_admin(&state, &cookies).await?;
     let backend = StorageBackend::get_by_name(DEFAULT_BACKEND, &state.sqlite)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -205,7 +205,12 @@ pub async fn commit(
             progress.bytes_total / 1_000_000
         );
         let started = std::time::Instant::now();
-        let res = commit_tracks(&state, &backend, session_id, &commit, checked, &progress).await;
+        let res = async {
+            commit_tracks(&state, &backend, session_id, &commit, checked, &progress).await?;
+            fill_playlists(session_id, &user.username, &state.sqlite).await?;
+            delete_session(&state.config, session_id, &state.sqlite).await
+        }
+        .await;
         ADDING.lock().await.retain(|(id, _)| *id != session_id);
         if res.is_ok() {
             tracing::info!("commit {session_id}: done in {:.1?}", started.elapsed());
@@ -234,7 +239,7 @@ async fn set_commit_error(session_id: i64, error: Option<&str>, pool: &Pool<Sqli
     }
 }
 
-/// Stores files concurrently, then creates tracks in one transaction and drops the session
+/// Stores files concurrently, then creates tracks in one transaction
 async fn commit_tracks(
     state: &State,
     backend: &StorageBackend,
@@ -242,7 +247,7 @@ async fn commit_tracks(
     commit: &CommitUpload,
     checked: Vec<Checked>,
     progress: &Committing,
-) -> Result<Vec<i64>, ApiError> {
+) -> Result<(), ApiError> {
     let shas: Vec<_> = checked
         .iter()
         .map(|c| (c.name.clone(), c.sha256.clone()))
@@ -377,8 +382,82 @@ async fn commit_tracks(
         }
     }
 
-    delete_session(&state.config, session_id, &state.sqlite).await?;
-    Ok(track_ids)
+    Ok(())
+}
+
+/// Playlists the session's links were, with the songs just added and ones the
+/// library had. Goes on the end of one with the same name, so importing likes
+/// again adds the new ones
+async fn fill_playlists(
+    session_id: i64,
+    username: &str,
+    pool: &Pool<Sqlite>,
+) -> Result<(), ApiError> {
+    let mut tx = db::begin_write(pool)
+        .await
+        .map_err(|e| db::Error::Transaction("playlists", e))?;
+    let names = sqlx::query_scalar!(
+        r#"
+        SELECT playlist AS "playlist!" FROM upload_files
+        WHERE session_id = $1 AND playlist IS NOT NULL AND duplicate_of_track_id IS NOT NULL
+        GROUP BY playlist ORDER BY MIN(id)
+        "#,
+        session_id
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(sql("upload_files"))?;
+    for name in names {
+        let existing = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM playlists WHERE username = $1 AND name = $2 ORDER BY id LIMIT 1"#,
+            username,
+            name
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(sql("playlists"))?;
+        let id = match existing {
+            Some(id) => id,
+            None => sqlx::query!(
+                "INSERT INTO playlists (username, name) VALUES ($1, $2)",
+                username,
+                name
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Insert("playlists", e))?
+            .last_insert_rowid(),
+        };
+        // Added files point at their new track too by now
+        sqlx::query!(
+            r#"
+            INSERT INTO playlist_tracks (playlist_id, position, track_id)
+            SELECT $1,
+                (SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = $1)
+                    + ROW_NUMBER() OVER (ORDER BY MIN(f.id)),
+                t.id
+            FROM upload_files f JOIN tracks t ON t.id = f.duplicate_of_track_id
+            WHERE f.session_id = $2 AND f.playlist = $3
+            AND t.id NOT IN (SELECT track_id FROM playlist_tracks WHERE playlist_id = $1)
+            GROUP BY t.id
+            "#,
+            id,
+            session_id,
+            name
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db::Error::Insert("playlist_tracks", e))?;
+        // Its updated_at
+        sqlx::query!("UPDATE playlists SET name = name WHERE id = $1", id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db::Error::Update("playlists", e))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| db::Error::Transaction("playlists", e))?;
+    Ok(())
 }
 
 /// Album covers come from a chosen image, else the art most of its tracks share.

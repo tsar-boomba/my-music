@@ -222,9 +222,13 @@ pub fn playlist_url(url: &Url) -> Option<Url> {
 }
 
 pub struct Playlist {
-    /// Without YouTube Music's "Album - ". None when it isn't an album, like
-    /// someone's likes
-    pub title: Option<String>,
+    /// Without YouTube Music's "Album - "
+    pub title: String,
+    /// Its songs get it as their album
+    pub is_album: bool,
+    /// It becomes a playlist. YouTube's can be both, it doesn't say when one
+    /// is an album outside of Music
+    pub is_playlist: bool,
     /// The channel, without " - Topic"
     pub artist: Option<String>,
     pub videos: Vec<String>,
@@ -235,6 +239,8 @@ struct FlatPlaylist {
     title: Option<String>,
     channel: Option<String>,
     uploader: Option<String>,
+    /// SoundCloud's: playlist, album, ep, single or compilation
+    album_type: Option<String>,
     #[serde(default)]
     entries: Vec<FlatEntry>,
 }
@@ -328,9 +334,12 @@ pub async fn playlist(config: &Config, url: &Url) -> Result<Playlist, String> {
         ));
     }
     let title = flat.title.unwrap_or_else(|| "Untitled playlist".into());
-    let is_album = !soundcloud || url.path().contains("/sets/");
+    let album_title = title.strip_prefix("Album - ");
+    let sc_album = flat.album_type.is_some_and(|kind| kind != "playlist");
     Ok(Playlist {
-        title: is_album.then(|| title.strip_prefix("Album - ").unwrap_or(&title).to_string()),
+        title: album_title.unwrap_or(&title).to_string(),
+        is_album: !soundcloud || sc_album,
+        is_playlist: album_title.is_none() && !sc_album,
         artist: flat
             .channel
             .or(flat.uploader)

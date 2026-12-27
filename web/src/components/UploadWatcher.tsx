@@ -93,6 +93,7 @@ export const UploadWatcher = () => {
 			if (!upload) {
 				mutate('/library');
 				mutate('/assets');
+				mutate('/playlists');
 				notify({
 					id: commitId(uploadId),
 					title: progress.title,

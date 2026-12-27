@@ -4,9 +4,14 @@ import { ProgressBar, formatMb, statusText } from './parts';
 import { AddSongs } from './useAddSongs';
 
 export const ReviewStep = ({ add }: { add: AddSongs }) => {
-	const { drafts, groups, skipped, commitProgress, error, loading, cancel, submit } = add;
+	const { drafts, groups, skipped, playlists, commitProgress, error, loading, cancel, submit } = add;
 	return (
 		<Stack align='stretch'>
+			{!!playlists.length && (
+				<Text size='sm' c='dimmed'>
+					Also goes in {playlists.length === 1 ? 'the playlist' : 'the playlists'} {playlists.join(', ')}
+				</Text>
+			)}
 			{groups.map((group) => (
 				<AlbumCard key={group} add={add} group={group} />
 			))}

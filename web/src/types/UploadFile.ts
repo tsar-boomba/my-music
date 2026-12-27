@@ -8,6 +8,10 @@ export type UploadFile = { id: number, name: string,
  */
 status: string, error: string | null, duplicateOfTrackId: number | null, 
 /**
+ * Goes in this playlist once added
+ */
+playlist: string | null, 
+/**
  * For album covers, has no meta
  */
 isImage: boolean, meta: UploadMeta | null, 

@@ -156,6 +156,15 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 			setSession(null);
 			return;
 		}
+		// Nothing to review, but the playlist still wants the songs already here
+		if (!ready.length && done.files.some((f) => f.playlist && f.status === 'duplicate')) {
+			await commitUpload(done.id, [], []);
+			mutate('/playlists');
+			refreshUploads();
+			setSession(null);
+			if (open.current) closeAllModals();
+			return;
+		}
 		if (!ready.length) {
 			// The list goes with the upload, so say why
 			const dupes = done.files.filter((f) => f.status === 'duplicate').length;
@@ -247,6 +256,7 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 			);
 			mutate('/library');
 			mutate('/assets');
+			mutate('/playlists');
 			if (open.current) closeAllModals();
 		} catch (e) {
 			console.error(e);
@@ -285,6 +295,7 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 
 	const groups = [...new Set(drafts.map((d) => d.group))];
 	const images = session?.files.filter((f) => f.status === 'ready' && f.isImage) ?? [];
+	const playlists = [...new Set(session?.files.flatMap((f) => f.playlist ?? []))];
 	const skipped = session?.files.filter((f) => f.status === 'duplicate' || f.status === 'error') ?? [];
 
 	return {
@@ -301,6 +312,7 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 		groups,
 		images,
 		skipped,
+		playlists,
 		covers,
 		setCovers,
 		groupTags,
