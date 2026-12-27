@@ -28,6 +28,8 @@ export class WebBackend implements PlayerBackend {
 	private eventListeners = new Set<(event: PlayerEvent) => void>();
 	private listened = { last: 0, heard: 0, sent: false };
 	private listens = new ListenTracker();
+	/** Songs in a row that couldn't play */
+	private failures = 0;
 	/** As set, the element's volume also has the song's leveling */
 	private volume = 1;
 	/** Linear, an element can't go over full volume so only lowering applies */
@@ -44,7 +46,10 @@ export class WebBackend implements PlayerBackend {
 			this.state.status = status;
 			this.emit();
 		};
-		audio.addEventListener('playing', setStatus('playing'));
+		audio.addEventListener('playing', () => {
+			this.failures = 0;
+			setStatus('playing')();
+		});
 		audio.addEventListener('waiting', setStatus('loading'));
 		audio.addEventListener('pause', () => {
 			if (!audio.ended) setStatus('paused')();
@@ -53,6 +58,8 @@ export class WebBackend implements PlayerBackend {
 		audio.addEventListener('error', () => {
 			this.state.status = 'paused';
 			this.error(`couldn't play this song: ${audio.error?.message || 'unknown error'}`);
+			// Not when the connection dropped, it can go on from there
+			if (!audio.paused && audio.error?.code !== MediaError.MEDIA_ERR_NETWORK) this.skip();
 			this.emit();
 		});
 		audio.addEventListener('timeupdate', () => {
@@ -212,6 +219,11 @@ export class WebBackend implements PlayerBackend {
 		}
 	}
 
+	/** Past a song that can't play, unless none seem to */
+	private skip() {
+		if (++this.failures < 5) this.next();
+	}
+
 	private setPlaying(playing: boolean) {
 		if (this.state.trackId == null) {
 			if (!playing) return;
@@ -227,9 +239,9 @@ export class WebBackend implements PlayerBackend {
 
 	private play() {
 		this.state.status = 'loading';
-		// Browsers refuse until the page has been interacted with
+		// Browsers refuse until the page has been interacted with. Ones that can't load are an error event too
 		this.audio.play().catch((e) => {
-			if (e instanceof DOMException && e.name === 'AbortError') return;
+			if (e instanceof DOMException && ['AbortError', 'NotSupportedError'].includes(e.name)) return;
 			this.state.status = 'paused';
 			this.emit();
 		});
@@ -242,6 +254,7 @@ export class WebBackend implements PlayerBackend {
 		const kind = pickSource(item.sources, this.state.preferOriginal);
 		if (!kind) {
 			this.error(`${item.title} has no files to play`);
+			if (play) this.skip();
 			return;
 		}
 		this.state.index = this.queue.index();
@@ -303,6 +316,8 @@ export class WebBackend implements PlayerBackend {
 			this.audio.currentTime = 0;
 			this.play();
 		} else {
+			// Unless there's another
+			this.state.status = 'paused';
 			this.next();
 		}
 		this.emit();

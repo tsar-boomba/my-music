@@ -8,7 +8,7 @@ const SEND_EVERY_SECS = 15;
 const MAX_PENDING = 500;
 const STORAGE_KEY = 'player.pendingListens';
 /** Users who don't share what they play are asked again after this */
-const NOT_SHARING_MS = 60 * 60 * 1000;
+const NOT_SHARING_MS = 5 * 60 * 1000;
 /** This tab's, so the user's other players playing at once aren't mistaken for it */
 const DEVICE = Math.random().toString(36).slice(2);
 const KIND = 'Browser';

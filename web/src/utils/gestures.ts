@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef } from 'react';
 
 /** Moved this far, a touch picks its axis and keeps it */
 const LOCK = 10;
@@ -253,3 +253,10 @@ export const useModalSwipe = () =>
 			document.removeEventListener('touchcancel', onEnd);
 		};
 	}, []);
+
+/** Enter and space press what isn't a real button */
+export const pressKeys = (e: ReactKeyboardEvent<HTMLElement>) => {
+	if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+	e.preventDefault();
+	e.currentTarget.click();
+};

@@ -15,7 +15,8 @@ import { confirmRemoveDownload } from '../DownloadButton';
 import { openSongDetailModal } from '../SongDetailModal/SongDetailModal';
 import { openAddToPlaylist } from '../Playlists/AddToPlaylistModal';
 import { refreshPlaylists } from '../../utils/playlists';
-import { buzz, slide, useSwipe } from '../../utils/gestures';
+import { showError } from '../../utils/showError';
+import { buzz, pressKeys, slide, useSwipe } from '../../utils/gestures';
 import { useIsMobile } from '../Layout';
 import { SelectionBar } from './Selection';
 import * as classes from './Library.css';
@@ -102,6 +103,8 @@ export const TrackList = ({
 			<SwipeRow key={`${track.id}-${i}`} track={track} enabled={mobile && !selected} menu={!!user && !selected}>
 				<div
 					role='button'
+					tabIndex={0}
+					onKeyDown={pressKeys}
 					className={classes.row}
 					data-dragging={dragging || undefined}
 					data-selected={selected?.has(track.id) || undefined}
@@ -347,7 +350,7 @@ const OpenTrackMenu = ({ track, index, actions, onSelect }: MenuProps) => {
 					// Gone from playlists too. What's playing skips it when it comes up
 					await Promise.all([mutate(), refreshPlaylists()]);
 				} catch (e) {
-					console.error(e);
+					showError(e);
 				}
 			},
 		});

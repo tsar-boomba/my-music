@@ -27,7 +27,7 @@ import type { PlayerSnapshot, SourceKind } from '../../player/bindings';
 import { Rendition } from '../../types/Rendition';
 import { Queue } from './Queue';
 import { useLocation } from 'react-router';
-import { Swipe, buzz, slide, useSwipe } from '../../utils/gestures';
+import { Swipe, buzz, pressKeys, slide, useSwipe } from '../../utils/gestures';
 
 const SOURCE_KINDS: string[] = ['original', 'opus'] satisfies SourceKind[];
 /** Past this, back restarts the song instead of going back */
@@ -180,6 +180,16 @@ const Scrubber = ({ snapshot, stacked }: { snapshot: PlayerSnapshot; stacked?: b
 	const bar = (
 		<div
 			className={classes.scrubber}
+			role='slider'
+			tabIndex={0}
+			aria-label='Position'
+			aria-valuemax={duration}
+			aria-valuenow={shownSeconds}
+			aria-valuetext={formatSeconds(shownSeconds)}
+			onKeyDown={(e) => {
+				const by = { ArrowLeft: -5, ArrowRight: 5 }[e.key];
+				if (by) player.send({ type: 'seek', seconds: clamp(position + by, 0, duration) });
+			}}
 			data-no-swipe
 			data-dragging={drag != null || undefined}
 			data-disabled={!duration || undefined}
@@ -454,7 +464,7 @@ const MiniPlayer = (props: Shown) => {
 	});
 	return (
 		<>
-			<div ref={swipe} className={classes.mini} role='button' onClick={() => setOpen(true)}>
+			<div ref={swipe} className={classes.mini} role='button' tabIndex={0} onKeyDown={pressKeys} onClick={() => setOpen(true)}>
 				<div className={classes.miniProgress} style={{ transform: `scaleX(${played / 100})`, ...snap }} />
 				<div className={classes.miniInfo}>
 					<AlbumCover track={track} album={album} w={44} size={100} radius='sm' />
