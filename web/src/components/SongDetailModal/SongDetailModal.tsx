@@ -9,7 +9,7 @@ import {
 	Text,
 	TextInput,
 } from '@mantine/core';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { apiSend } from '../../api';
 import { TrackPatch } from '../../types/TrackPatch';
 import { useLibrary } from '../../utils/maps';
@@ -59,6 +59,36 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 		}
 	};
 
+	/** Picked but not saved yet, so the next tag doesn't wait for the last */
+	const [pickedTags, setPickedTags] = useState<number[] | null>(null);
+	const unsent = useRef<number[] | null>(null);
+	const sending = useRef(false);
+	const tagIds = pickedTags ?? live.tagIds;
+	const saveTags = async (ids: number[]) => {
+		setPickedTags(ids);
+		unsent.current = ids;
+		if (sending.current) return;
+		sending.current = true;
+		setError('');
+		try {
+			while (unsent.current) {
+				const tagIds = unsent.current;
+				unsent.current = null;
+				await apiSend(`/tracks/${track.id}`, 'PATCH', { tagIds });
+				if (!unsent.current) await mutate();
+			}
+		} catch (e) {
+			console.error(e);
+			unsent.current = null;
+			// An earlier one may have been saved
+			mutate();
+			setError(String(e));
+		} finally {
+			sending.current = false;
+			setPickedTags(null);
+		}
+	};
+
 	return (
 		<Stack align='center'>
 			{(album || live.coverAssetId != null) && (
@@ -85,7 +115,7 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 									<Tag key={`artist-${id}`} tag={plainTag(artist.name)} onClick={goTo(`/artists/${id}`)} />
 								) : null;
 							})}
-							{live.tagIds.map((id) => {
+							{tagIds.map((id) => {
 								const tag = library.tags.get(id);
 								return tag ? <Tag key={`tag-${id}`} tag={tag} onClick={goTo(`/tags/${id}`)} /> : null;
 							})}
@@ -124,8 +154,8 @@ export const SongDetailModal = ({ track, album: albumProp }: Props) => {
 					placeholder='Add tags'
 					searchable
 					disabled={saving}
-					value={live.tagIds.map(String)}
-					onChange={(ids) => patch({ tagIds: ids.map(Number) })}
+					value={tagIds.map(String)}
+					onChange={(ids) => saveTags(ids.map(Number))}
 				/>
 			)}
 			{error && <Text c='red'>{error}</Text>}
