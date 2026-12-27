@@ -121,7 +121,7 @@ export const UploadStep = ({ add }: { add: AddSongs }) => {
 			<Textarea
 				w='100%'
 				label='Links'
-				description='One per line. YouTube videos or playlists, SoundCloud songs, sets or likes. Likes and playlists become a playlist, albums an album. Other links are downloaded by the server, a song or a zip of them'
+				description='One per line. YouTube videos or playlists, a playlist becomes an album. SoundCloud songs, albums, playlists or likes, the last two become a playlist. Other links are downloaded by the server, a song or a zip of them'
 				autosize
 				minRows={1}
 				value={ytUrl}

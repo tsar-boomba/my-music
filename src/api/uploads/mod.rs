@@ -223,7 +223,7 @@ pub async fn create(
                     track_no: i as i64 + 1,
                 })
             });
-            let name = playlist.is_playlist.then(|| playlist.title.clone());
+            let name = (!playlist.is_album).then(|| playlist.title.clone());
             downloads.push((video.clone(), album, name));
         }
     }

@@ -224,11 +224,9 @@ pub fn playlist_url(url: &Url) -> Option<Url> {
 pub struct Playlist {
     /// Without YouTube Music's "Album - "
     pub title: String,
-    /// Its songs get it as their album
+    /// Its songs get it as their album, else it becomes a playlist. YouTube's
+    /// always are, SoundCloud says which
     pub is_album: bool,
-    /// It becomes a playlist. YouTube's can be both, it doesn't say when one
-    /// is an album outside of Music
-    pub is_playlist: bool,
     /// The channel, without " - Topic"
     pub artist: Option<String>,
     pub videos: Vec<String>,
@@ -334,12 +332,9 @@ pub async fn playlist(config: &Config, url: &Url) -> Result<Playlist, String> {
         ));
     }
     let title = flat.title.unwrap_or_else(|| "Untitled playlist".into());
-    let album_title = title.strip_prefix("Album - ");
-    let sc_album = flat.album_type.is_some_and(|kind| kind != "playlist");
     Ok(Playlist {
-        title: album_title.unwrap_or(&title).to_string(),
-        is_album: !soundcloud || sc_album,
-        is_playlist: album_title.is_none() && !sc_album,
+        title: title.strip_prefix("Album - ").unwrap_or(&title).to_string(),
+        is_album: !soundcloud || flat.album_type.is_some_and(|kind| kind != "playlist"),
         artist: flat
             .channel
             .or(flat.uploader)
