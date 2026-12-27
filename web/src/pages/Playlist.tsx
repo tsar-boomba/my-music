@@ -17,6 +17,7 @@ import { useNavigate, useParams } from 'react-router';
 import { TbDots, TbPencil, TbPlayerPlayFilled, TbPlus, TbTrash } from 'react-icons/tb';
 import { PageHeader } from '../components/Library/PageHeader';
 import { openAddSongs } from '../components/Playlists/AddSongsModal';
+import { showError } from '../utils/showError';
 import { useLibrary } from '../utils/maps';
 import { searchTracks, tagsOf } from '../utils/search';
 import { SearchBar } from '../components/SearchBar';
@@ -29,7 +30,7 @@ import { LoadError } from '../components/LoadError';
 export const Playlist = () => {
 	const { id } = useParams();
 	const { library, error } = useLibrary();
-	const { data: playlists, error: playlistsError } = usePlaylists();
+	const { data: playlists, error: playlistsError, isLoading } = usePlaylists();
 	const { startSession } = usePlayback();
 	const navigate = useNavigate();
 	const [renaming, setRenaming] = useState<string | null>(null);
@@ -41,7 +42,8 @@ export const Playlist = () => {
 		return <LoadError error={error ?? playlistsError} />;
 	}
 
-	if (!library || !playlists) {
+	const playlist = playlists?.find((p) => p.id === Number(id));
+	if (!library || !playlists || (!playlist && isLoading)) {
 		return (
 			<Center>
 				<Loader size='xl' />
@@ -49,7 +51,6 @@ export const Playlist = () => {
 		);
 	}
 
-	const playlist = playlists.find((p) => p.id === Number(id));
 	if (!playlist) {
 		return <Center>Playlist not found</Center>;
 	}
@@ -60,8 +61,9 @@ export const Playlist = () => {
 		return track ? [{ track, at }] : [];
 	});
 	const tracks = shown.map((s) => s.track);
-	const setTrackIds = (trackIds: number[]) => updatePlaylist(playlist.id, { trackIds }).catch(console.error);
-	const actions: ListActions = {
+	const setTrackIds = (trackIds: number[]) => updatePlaylist(playlist.id, { trackIds }).catch(showError);
+	// Not on the saved copy, it'd undo changes made since
+	const actions: ListActions | undefined = isLoading ? undefined : {
 		reorder: (from, to) => {
 			const ids = [...playlist.trackIds];
 			const [moved] = ids.splice(shown[from].at, 1);
@@ -76,7 +78,7 @@ export const Playlist = () => {
 
 	const rename = async () => {
 		if (!renaming?.trim()) return;
-		await updatePlaylist(playlist.id, { name: renaming }).catch(console.error);
+		await updatePlaylist(playlist.id, { name: renaming }).catch(showError);
 		setRenaming(null);
 	};
 
@@ -88,7 +90,7 @@ export const Playlist = () => {
 			labels: { confirm: 'Delete', cancel: 'Cancel' },
 			confirmProps: { color: 'red' },
 			onConfirm: async () => {
-				await deletePlaylist(playlist.id).catch(console.error);
+				await deletePlaylist(playlist.id).catch(showError);
 				navigate('/');
 			},
 		});
@@ -153,7 +155,7 @@ export const Playlist = () => {
 						onChange={(e) =>
 							updatePlaylist(playlist.id, {
 								radio: e.currentTarget.checked,
-							}).catch(console.error)
+							}).catch(showError)
 						}
 					/>
 					{playlist.radio && (
@@ -165,7 +167,7 @@ export const Playlist = () => {
 								onChange={(v) =>
 									updatePlaylist(playlist.id, {
 										radioShuffle: v === 'Shuffle',
-									}).catch(console.error)
+									}).catch(showError)
 								}
 							/>
 							<Text size='sm' c='dimmed'>

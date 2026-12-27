@@ -1,5 +1,6 @@
 import { User } from '../types/User';
 import { apiUrl } from '../api';
+import { useEffect } from 'react';
 import useSWR from 'swr';
 import { useNavigate } from 'react-router';
 import { IN_APP, NATIVE_API } from '../inApp';
@@ -36,7 +37,7 @@ export const authFetcher = (url: string): Promise<User | undefined> =>
 			// Can't reach the server, still whoever was signed in
 			if (IN_APP && res.headers.get('x-my-music-offline')) {
 				firstCheck();
-				return cachedUser;
+				return savedUser();
 			}
 			checked = true;
 			if (res.status === 401) {
@@ -48,11 +49,11 @@ export const authFetcher = (url: string): Promise<User | undefined> =>
 					localStorage.setItem(USER_KEY, JSON.stringify(user));
 					return user;
 				});
-			} else return Promise.resolve(undefined);
+			} else return savedUser();
 		},
 		(e) => {
 			console.error(e);
-			return undefined;
+			return savedUser();
 		},
 	);
 
@@ -64,13 +65,10 @@ export const useAuth = ({ admin, allowAnon }: { admin?: boolean; allowAnon?: boo
 		fallbackData: cachedUser,
 	});
 
-	if (error && !allowAnon) {
-		navigate('/login');
-	}
-
-	if (user && admin) {
-		if (!user.admin) navigate('/');
-	}
+	useEffect(() => {
+		if (error && !allowAnon) navigate('/login');
+		else if (admin && user && !user.admin) navigate('/');
+	}, [error, user]);
 
 	// The saved user is stale once the server says no
 	return { user: error ? undefined : user };

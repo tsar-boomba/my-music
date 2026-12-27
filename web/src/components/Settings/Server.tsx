@@ -31,7 +31,7 @@ export const Server = () => {
 		if (data) setForm(data);
 	}, [data]);
 
-	if (error) {
+	if (error && !data) {
 		return <LoadError error={error} />;
 	}
 

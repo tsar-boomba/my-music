@@ -1,9 +1,10 @@
+import { showError } from '../../utils/showError';
 import { KeyedMutator } from 'swr';
 import { Tag as TagType } from '../../types/Tag';
 import { TagInput } from '../../types/TagInput';
 import { useForm } from 'react-hook-form';
-import { Button, Group, Stack, TextInput } from '@mantine/core';
-import { closeAllModals } from '@mantine/modals';
+import { Button, Group, Stack, Text, TextInput } from '@mantine/core';
+import { closeAllModals, modals } from '@mantine/modals';
 import { useState } from 'react';
 import { apiSend } from '../../api';
 import { Tag } from '../Tag';
@@ -35,7 +36,7 @@ export const EditTagModal = ({
 			await mutate();
 			closeAllModals();
 		} catch (e) {
-			console.error(e);
+			showError(e);
 		} finally {
 			setUpdating(false);
 		}
@@ -75,7 +76,16 @@ export const EditTagModal = ({
 					color='red'
 					variant='light'
 					loading={updating}
-					onClick={() => run(() => apiSend(`/tags/${tag.id}`, 'DELETE'))}
+					onClick={() =>
+						modals.openConfirmModal({
+							title: `Delete ${tag.name}`,
+							centered: true,
+							children: <Text size='sm'>It comes off every song that has it.</Text>,
+							labels: { confirm: 'Delete', cancel: 'Cancel' },
+							confirmProps: { color: 'red' },
+							onConfirm: () => run(() => apiSend(`/tags/${tag.id}`, 'DELETE')),
+						})
+					}
 				>
 					Delete
 				</Button>

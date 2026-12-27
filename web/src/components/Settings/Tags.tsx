@@ -1,3 +1,4 @@
+import { showError } from '../../utils/showError';
 import { Button, Center, Group, Loader, Stack, TextInput } from '@mantine/core';
 import { useLibrary } from '../../utils/maps';
 import { Tag } from '../Tag';
@@ -62,7 +63,7 @@ export const Tags = () => {
 							await apiSend<TagType>('/tags', 'POST', body);
 							await mutate();
 						} catch (e) {
-							console.error(e);
+							showError(e);
 						} finally {
 							setCreatingSource(false);
 						}

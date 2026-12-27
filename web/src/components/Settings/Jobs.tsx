@@ -1,3 +1,4 @@
+import { showError } from '../../utils/showError';
 import { Box, Button, Center, Code, Group, Loader, Stack, Table, Text } from '@mantine/core';
 import * as classes from '../Library/Library.css';
 import useSWR from 'swr';
@@ -33,7 +34,7 @@ export const Jobs = () => {
 	const { data, error, mutate } = useSWR<JobsStatus>('/jobs', apiFetcher, { refreshInterval: 3000 });
 	const [running, setRunning] = useState<string | null>(null);
 
-	if (error) {
+	if (error && !data) {
 		return <LoadError error={error} />;
 	}
 
@@ -51,7 +52,7 @@ export const Jobs = () => {
 			await apiSend(path, 'POST');
 			await mutate();
 		} catch (e) {
-			console.error(e);
+			showError(e);
 		} finally {
 			setRunning(null);
 		}

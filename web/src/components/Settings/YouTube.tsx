@@ -35,7 +35,7 @@ export const YouTube = () => {
 		return status;
 	});
 
-	if (error) return <LoadError error={error} />;
+	if (error && !data) return <LoadError error={error} />;
 
 	const cookies = data?.cookies;
 	const cookiesText = !data

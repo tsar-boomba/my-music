@@ -33,7 +33,7 @@ export const StorageReads = () => {
 	const [days, setDays] = useState('7');
 	const { data, error } = useSWR<Row[]>(`/storage-reads?days=${days}`, apiFetcher, { refreshInterval: 60000 });
 
-	if (error) {
+	if (error && !data) {
 		return <LoadError error={error} />;
 	}
 

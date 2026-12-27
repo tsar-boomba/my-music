@@ -6,6 +6,7 @@ import { ModalsProvider } from '@mantine/modals';
 import { Notifications } from '@mantine/notifications';
 import { UploadWatcher } from './components/UploadWatcher';
 import { AppUpdate } from './components/AppUpdate';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { useIsMobile } from './components/Layout';
 import { theme } from './theme';
 import { Outlet, useLocation } from 'react-router';
@@ -46,7 +47,10 @@ export default function App() {
 				<UploadWatcher />
 				<AppUpdate />
 				<Layout>
-					<Outlet />
+					{/* A new page starts over, like another album's search */}
+					<ErrorBoundary key={location.pathname}>
+						<Outlet />
+					</ErrorBoundary>
 				</Layout>
 			</ModalsProvider>
 		</MantineProvider>

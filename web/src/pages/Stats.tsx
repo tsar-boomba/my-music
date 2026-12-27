@@ -11,6 +11,7 @@ import { ListenStats } from '../types/ListenStats';
 import { useLibrary } from '../utils/maps';
 import { PublicListening } from '../components/PublicListening';
 import { LoadError } from '../components/LoadError';
+import { showError } from '../utils/showError';
 import { createPlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
 import { useOnline } from '../utils/online';
 import { TbPlaylistAdd } from 'react-icons/tb';
@@ -38,7 +39,7 @@ const Tile = ({ value, label }: { value: string; label: string }) => (
 );
 
 /** The top songs as a playlist, the same one again each time for a range */
-const SaveTop = ({ range, trackIds }: { range: string; trackIds: number[] }) => {
+const SaveTop = ({ range, trackIds, loading }: { range: string; trackIds: number[]; loading: boolean }) => {
 	const online = useOnline();
 	const navigate = useNavigate();
 	const { data: playlists } = usePlaylists();
@@ -54,7 +55,7 @@ const SaveTop = ({ range, trackIds }: { range: string; trackIds: number[] }) => 
 			else id = (await createPlaylist({ name, trackIds })).id;
 			navigate(`/playlists/${id}`);
 		} catch (e) {
-			console.error(e);
+			showError(e);
 		} finally {
 			setSaving(false);
 		}
@@ -66,7 +67,7 @@ const SaveTop = ({ range, trackIds }: { range: string; trackIds: number[] }) => 
 			variant='light'
 			leftSection={<TbPlaylistAdd />}
 			loading={saving}
-			disabled={!online || !playlists}
+			disabled={!online || !playlists || loading}
 			onClick={save}
 		>
 			{playlists?.some((p) => p.name === name) ? 'Update playlist' : 'Save as playlist'}
@@ -83,7 +84,7 @@ export const Stats = () => {
 	const query = new URLSearchParams();
 	if (range !== 'all') query.set('days', range);
 	if (user) query.set('user', user);
-	const { data: stats, error } = useSWR<ListenStats>(
+	const { data: stats, error, isLoading } = useSWR<ListenStats>(
 		`/listens/stats${query.size ? `?${query}` : ''}`,
 		apiFetcher,
 		{ keepPreviousData: true },
@@ -160,7 +161,7 @@ export const Stats = () => {
 						<Group justify='space-between'>
 							<Title order={4}>Top Songs</Title>
 							{/* Only one's own */}
-							{!user && <SaveTop range={range} trackIds={top.map((t) => t.track.id)} />}
+							{!user && <SaveTop range={range} trackIds={top.map((t) => t.track.id)} loading={isLoading} />}
 						</Group>
 						<TrackList tracks={top.map((t) => t.track)} detail={(track) => minutes(seconds.get(track.id) ?? 0)} />
 					</Stack>

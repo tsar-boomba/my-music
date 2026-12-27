@@ -8,7 +8,7 @@ import { LoadError } from '../LoadError';
 export const Sources = () => {
 	const { data: sources, error } = useSWR<Asset[]>('/assets', apiFetcher);
 
-	if (error) {
+	if (error && !sources) {
 		return <LoadError error={error} />;
 	}
 

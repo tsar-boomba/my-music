@@ -95,7 +95,7 @@ export const Users = () => {
 	const navigate = useNavigate();
 	const { data: users, error, mutate } = useSWR<UserSummary[]>('/users', apiFetcher);
 
-	if (error) {
+	if (error && !users) {
 		return <LoadError error={error} />;
 	}
 
