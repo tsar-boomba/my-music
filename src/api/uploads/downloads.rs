@@ -407,5 +407,11 @@ async fn from_soundcloud(state: &State, file_id: i64, url: &str) -> Result<Stage
     tokio::fs::rename(&file, staging_path(&state.config, file_id)).await?;
     // Its type is in the name it had
     let ext = file.rsplit('.').next().unwrap_or_default();
-    stage(state, file_id, &format!("{url}.{ext}"), None).await
+    let mut staged = stage(state, file_id, &format!("{url}.{ext}"), None).await?;
+    if let Staged::Song(meta) = &mut staged {
+        // SoundCloud's artists are one text, yt-dlp takes it for one name and
+        // swaps its commas
+        meta.artists = db::artist::split_names(&meta.artists.join(",").replace('，', ","));
+    }
+    Ok(staged)
 }
