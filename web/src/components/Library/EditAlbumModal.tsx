@@ -115,6 +115,7 @@ const EditAlbumModal = ({ album }: { album: LibraryAlbum }) => {
 				onChange={(v) => setYear(typeof v === 'number' ? v : null)}
 			/>
 			<TagsInput
+				splitChars={[]}
 				label='Album Artists'
 				data={[...(library?.artists.values() ?? [])].map((a) => a.name)}
 				value={artists}

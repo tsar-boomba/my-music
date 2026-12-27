@@ -188,6 +188,7 @@ const BatchEdit = ({ tracks, onDone }: { tracks: LibraryTrack[]; onDone: () => v
 				/>
 			</Group>
 			<TagsInput
+				splitChars={[]}
 				label='Add artists'
 				data={[...library.artists.values()].map((a) => a.name)}
 				value={addArtists}

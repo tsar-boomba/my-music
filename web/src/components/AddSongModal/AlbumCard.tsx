@@ -1,4 +1,4 @@
-import { Checkbox, Group, Image, NumberInput, Select, Stack, TextInput } from '@mantine/core';
+import { Checkbox, Group, Image, NumberInput, Select, Stack, TagsInput, TextInput } from '@mantine/core';
 import { TagNamesInput } from '../TagInputs';
 import { apiUrl } from '../../api';
 import { AddSongs } from './useAddSongs';
@@ -26,11 +26,12 @@ export const AlbumCard = ({ add, group }: { add: AddSongs; group: string }) => {
 					value={first.album}
 					onChange={(e) => editGroup(group, { album: e.target.value })}
 				/>
-				<TextInput
+				<TagsInput
 					flex={1}
+					splitChars={[]}
 					label='Album Artists'
 					value={first.albumArtists}
-					onChange={(e) => editGroup(group, { albumArtists: e.target.value })}
+					onChange={(albumArtists) => editGroup(group, { albumArtists })}
 				/>
 				{!!images.length && (
 					<Select
@@ -68,11 +69,12 @@ export const AlbumCard = ({ add, group }: { add: AddSongs; group: string }) => {
 						value={d.title}
 						onChange={(e) => editDraft(d.fileId, { title: e.target.value })}
 					/>
-					<TextInput
+					<TagsInput
 						flex={1}
+						splitChars={[]}
 						placeholder='Artists'
 						value={d.artists}
-						onChange={(e) => editDraft(d.fileId, { artists: e.target.value })}
+						onChange={(artists) => editDraft(d.fileId, { artists })}
 					/>
 				</Group>
 			))}

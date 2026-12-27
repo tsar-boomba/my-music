@@ -176,6 +176,7 @@ const EditForm = ({
 				onChange={setAlbumTitle}
 			/>
 			<TagsInput
+				splitChars={[]}
 				label='Artists'
 				data={[...(library?.artists.values() ?? [])].map((a) => a.name)}
 				value={artists}

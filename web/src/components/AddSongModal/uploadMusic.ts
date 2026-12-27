@@ -28,7 +28,9 @@ export const parseYouTubeUrl = (urlString: string): YouTubeLink => {
 		const list = url.searchParams.get('list');
 		const playlist = list && !list.startsWith('RD') ? `https://${host}/playlist?list=${list}` : undefined;
 		const videoId =
-			url.searchParams.get('v') || (url.hostname.endsWith('youtu.be') ? url.pathname.slice(1) : null);
+			url.searchParams.get('v') ||
+			url.pathname.match(/^\/(?:shorts|live)\/([^/]+)/)?.[1] ||
+			(url.hostname.endsWith('youtu.be') ? url.pathname.slice(1) : null);
 		const video = videoId ? `https://www.youtube.com/watch?v=${videoId}` : undefined;
 		return { video, playlist };
 	} catch (error) {
@@ -72,7 +74,7 @@ const sendFile = async (url: string, file: Blob, onProgress: (loaded: number) =>
 };
 
 /** Uploads this page is still sending files of, the server only sees them waiting */
-const sending = new Set<number>();
+export const sending = new Set<number>();
 
 /** Stages files, zips of them and links, calling onUpdate as files finish.
  * The server works out what each is */
@@ -249,9 +251,3 @@ export const commitUpload = async (
 };
 
 export const discardUpload = (sessionId: number) => apiSend(`/uploads/${sessionId}`, 'DELETE');
-
-export const splitNames = (names: string) =>
-	names
-		.split(',')
-		.map((name) => name.trim())
-		.filter(Boolean);

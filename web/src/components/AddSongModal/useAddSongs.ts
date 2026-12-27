@@ -7,7 +7,6 @@ import {
 	commitUpload,
 	discardUpload,
 	handleUpload,
-	splitNames,
 	useUploads,
 	waitForDownloads,
 	watching,
@@ -20,18 +19,18 @@ import { useLibrary } from '../../utils/maps';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
 
-/** Editable copy of a staged file's tags, names are comma separated */
+/** Editable copy of a staged file's tags */
 type Draft = {
 	fileId: number;
 	/** Album as read from the file, groups tracks while editing */
 	group: string;
 	include: boolean;
 	title: string;
-	artists: string;
+	artists: string[];
 	trackNo: number | null;
 	discNo: number | null;
 	album: string;
-	albumArtists: string;
+	albumArtists: string[];
 	year: number | null;
 	hasCover: boolean;
 };
@@ -43,11 +42,11 @@ const toDraft = (file: UploadFile): Draft => {
 		group: meta.album ?? '',
 		include: true,
 		title: meta.title,
-		artists: meta.artists.join(', '),
+		artists: meta.artists,
 		trackNo: meta.trackNo,
 		discNo: meta.discNo,
 		album: meta.album ?? '',
-		albumArtists: meta.albumArtists.join(', '),
+		albumArtists: meta.albumArtists,
 		year: meta.year,
 		hasCover: meta.hasCover,
 	};
@@ -115,6 +114,8 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 		resume(found);
 	}, [uploads]);
 
+	const show = (s: UploadSession) => discarded.current !== s.id && setSession(s);
+
 	const upload = async () => {
 		const youTube = links.filter((link) => link.video || link.playlist);
 		const direct = links.filter((link) => !link.video && !link.playlist);
@@ -132,7 +133,7 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 		setLoading(true);
 		try {
 			const done = await handleUpload(files, ytUrls, urls, (s) => {
-				setSession(s);
+				show(s);
 				refreshUploads();
 			}, setUploadProgress);
 			await review(done);
@@ -150,6 +151,11 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 	const review = async (done: UploadSession) => {
 		const ready = done.files.filter((f) => f.status === 'ready' && f.meta);
 		const images = done.files.filter((f) => f.status === 'ready' && f.isImage);
+		if (!ready.length && done.files.some((f) => f.status === 'waiting')) {
+			setError("Its files aren't here yet. They're being sent from another window, or never were");
+			setSession(null);
+			return;
+		}
 		if (!ready.length) {
 			// The list goes with the upload, so say why
 			const dupes = done.files.filter((f) => f.status === 'duplicate').length;
@@ -180,7 +186,7 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 		setSession(upload);
 		setLoading(true);
 		try {
-			await review(await waitForDownloads(upload, setSession));
+			await review(await waitForDownloads(upload, show));
 			if (upload.commitError) setError(`Last try failed: ${upload.commitError}`);
 		} catch (e) {
 			if (discarded.current != null) return;
@@ -217,8 +223,8 @@ export const useAddSongs = (admin: boolean, resumeId?: number) => {
 					fileId: d.fileId,
 					title: d.title,
 					album: d.album.trim() || null,
-					albumArtists: splitNames(d.albumArtists),
-					artists: splitNames(d.artists),
+					albumArtists: d.albumArtists,
+					artists: d.artists,
 					trackNo: d.trackNo,
 					discNo: d.discNo,
 					year: d.year,

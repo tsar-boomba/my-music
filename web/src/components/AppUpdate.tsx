@@ -2,8 +2,13 @@ import { Button, Stack, Text } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { useEffect } from 'react';
 import { IN_APP } from '../inApp';
+import { sending } from './AddSongModal/uploadMusic';
 
 const NOTIFICATION = 'app-update';
+
+/** Something a reload would lose: a dialog or a CD being named, or files being sent */
+const busy = () =>
+	!!sending.size || location.pathname === '/import-cd' || !!document.querySelector('[role=dialog], input:focus');
 
 /** The app copied a newer version of the pages: a reload shows it, on its own once the app's away */
 export const AppUpdate = () => {
@@ -17,7 +22,7 @@ export const AppUpdate = () => {
 			location.reload();
 		};
 		const away = () => {
-			if (document.hidden) reload();
+			if (document.hidden && !busy()) reload();
 		};
 		import('../player/bindings')
 			.then(({ events }) =>
