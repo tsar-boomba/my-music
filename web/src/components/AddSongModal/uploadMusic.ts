@@ -1,6 +1,7 @@
 import { FileWithPath } from '@mantine/dropzone';
 import useSWR from 'swr';
-import { apiFetcher, apiSend, apiUrl, fileBody } from '../../api';
+import { apiFetcher, apiSend, apiUrl } from '../../api';
+import { IN_APP } from '../../inApp';
 import { NewUpload } from '../../types/NewUpload';
 import { UploadSession } from '../../types/UploadSession';
 import { UploadFile } from '../../types/UploadFile';
@@ -10,6 +11,7 @@ import { CommitProgress } from '../../types/CommitProgress';
 
 const PARALLEL_UPLOADS = 4;
 const COMMIT_POLL_MS = 500;
+const PART_BYTES = 4 * 1024 * 1024;
 
 export type YouTubeLink = { video?: string; playlist?: string };
 
@@ -55,6 +57,20 @@ const putFile = (url: string, body: Blob | ArrayBuffer, onProgress: (loaded: num
 		xhr.send(body);
 	});
 
+/** The app's webview reads a whole request before sending any and doesn't say
+ * how far it is, so there files go in parts */
+const sendFile = async (url: string, file: Blob, onProgress: (loaded: number) => void) => {
+	if (!IN_APP) return putFile(url, file, onProgress);
+	for (let at = 0; ; at += PART_BYTES) {
+		const end = Math.min(at + PART_BYTES, file.size);
+		const more = end < file.size;
+		const part = await file.slice(at, end).arrayBuffer();
+		const res = await putFile(`${url}?offset=${at}&more=${more}`, part, () => {});
+		if (!res.ok || !more) return res;
+		onProgress(end);
+	}
+};
+
 /** Uploads this page is still sending files of, the server only sees them waiting */
 const sending = new Set<number>();
 
@@ -78,15 +94,18 @@ export const handleUpload = async (
 
 	// Each upload answers with the whole session, these are still going
 	const uploading = new Set<number>();
+	/** Why sending failed, the server only sees them waiting */
+	const failed = new Map<number, string>();
 	const update = (next: UploadSession) => {
 		session = {
 			...next,
-			files: next.files.map((f) => (uploading.has(f.id) ? { ...f, status: 'uploading' } : f)),
+			files: next.files.map((f) => {
+				if (uploading.has(f.id)) return { ...f, status: 'uploading' };
+				return failed.has(f.id) ? { ...f, status: 'error', error: failed.get(f.id)! } : f;
+			}),
 		};
 		onUpdate(session);
 	};
-	const setFile = (file: UploadFile) =>
-		update({ ...session, files: session.files.map((f) => (f.id === file.id ? file : f)) });
 
 	// Files are created in the order sent, yt ones after
 	const queue = session.files
@@ -109,18 +128,19 @@ export const handleUpload = async (
 		for (let next = queue.shift(); next; next = queue.shift()) {
 			const { file, data } = next;
 			uploading.add(file.id);
-			setFile({ ...file, status: 'uploading' });
+			update(session);
 			try {
-				const res = await putFile(apiUrl(`/uploads/${session.id}/files/${file.id}`), await fileBody(data), (loaded) => {
+				const res = await sendFile(apiUrl(`/uploads/${session.id}/files/${file.id}`), data, (loaded) => {
 					sent[file.id] = loaded;
 					report();
 				});
 				uploading.delete(file.id);
 				if (res.ok) update(JSON.parse(res.text));
-				else setFile({ ...file, status: 'error', error: res.text });
+				else throw new Error(res.text || `Bad response ${res.status}`);
 			} catch (e) {
 				uploading.delete(file.id);
-				setFile({ ...file, status: 'error', error: String(e) });
+				failed.set(file.id, e instanceof Error ? e.message : String(e));
+				update(session);
 			}
 			sent[file.id] = data.size;
 			report();

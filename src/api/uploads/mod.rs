@@ -313,11 +313,20 @@ pub async fn get(
     Ok(Json(load_session(session_id, &state.sqlite).await?))
 }
 
+/// Where a file sent in parts is at, whole without
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Part {
+    offset: u64,
+    more: bool,
+}
+
 /// Raw bytes for one waiting file, streamed to disk. Returns the session,
 /// since a zip turns into the files in it
 pub async fn put_file(
     extract::State(state): extract::State<State>,
     extract::Path((session_id, file_id)): extract::Path<(i64, i64)>,
+    extract::Query(part): extract::Query<Part>,
     cookies: CookieJar,
     body: Body,
 ) -> Result<Json<UploadSession>, ApiError> {
@@ -339,7 +348,16 @@ pub async fn put_file(
     }
 
     let written = async {
-        let mut out = tokio::fs::File::create(staging_path(&state.config, file_id)).await?;
+        let mut out = tokio::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(staging_path(&state.config, file_id))
+            .await?;
+        if out.metadata().await?.len() < part.offset {
+            return Err(ApiError::BadRequest("part of the file is missing".into()));
+        }
+        // Drops what's left of an earlier try
+        out.set_len(part.offset).await?;
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.try_next().await? {
             out.write_all(&chunk).await?;
@@ -350,6 +368,7 @@ pub async fn put_file(
     .await;
     let mime = file.mime_type.as_deref();
     match written {
+        Ok(()) if part.more => {}
         Ok(()) => land(&state, session_id, file_id, &file.name, mime).await,
         Err(err) => {
             finish(&state, file_id, Err(err)).await;
