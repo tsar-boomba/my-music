@@ -227,19 +227,24 @@ async fn get_asset(
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    let asset = sized_asset(&state, asset_id, query.size)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    serve_asset(&state, asset, &headers).await
+    let (asset, made) = sized_asset(&state, asset_id, query.size).await?;
+    let mut res = serve_asset(&state, asset, &headers).await?;
+    if !made {
+        res.headers_mut().insert(CACHE_CONTROL, NO_STORE);
+    }
+    Ok(res)
 }
 
-/// The smallest copy that's at least `size`, else the original
+const NO_STORE: http::HeaderValue = http::HeaderValue::from_static("no-store");
+
+/// The smallest copy that's at least `size`, else the original. False when
+/// that's only until its copies are made, so it isn't cached as one
 async fn sized_asset(
     state: &State,
     asset_id: i64,
     size: Option<i64>,
-) -> Result<Option<Asset>, ApiError> {
-    let asset_id = match size {
+) -> Result<(Asset, bool), ApiError> {
+    let copy = match size {
         Some(size) => sqlx::query_scalar!(
             "SELECT asset_id FROM asset_variants WHERE source_asset_id = $1 AND max_px >= $2 ORDER BY max_px LIMIT 1",
             asset_id,
@@ -247,11 +252,13 @@ async fn sized_asset(
         )
         .fetch_optional(&state.sqlite)
         .await
-        .map_err(|e| crate::db::Error::Select("asset_variants", e))?
-        .unwrap_or(asset_id),
-        None => asset_id,
+        .map_err(|e| crate::db::Error::Select("asset_variants", e))?,
+        None => Some(asset_id),
     };
-    Ok(Asset::get_by_id(asset_id, &state.sqlite).await?)
+    let asset = Asset::get_by_id(copy.unwrap_or(asset_id), &state.sqlite)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok((asset, copy.is_some()))
 }
 
 /// Redirects to a presigned url if the backend has them, otherwise serves the bytes

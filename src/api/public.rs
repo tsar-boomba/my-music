@@ -436,14 +436,16 @@ pub async fn cover(
     if !heard && !now_playing {
         return Err(ApiError::NotFound);
     }
-    let asset = super::sized_asset(&state, asset_id, query.size)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let (asset, made) = super::sized_asset(&state, asset_id, query.size).await?;
     let mut res = super::serve_asset(&state, asset, &headers).await?;
     // Anyone may keep it, it's public
     res.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
+        if made {
+            HeaderValue::from_static("public, max-age=86400")
+        } else {
+            super::NO_STORE
+        },
     );
     Ok(res)
 }
