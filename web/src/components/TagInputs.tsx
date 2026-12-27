@@ -29,6 +29,7 @@ export const TagIdsSelect = (props: Omit<MultiSelectProps, 'data' | 'renderPill'
 
 	return (
 		<MultiSelect
+			hidePickedOptions
 			{...props}
 			data={library?.tagsArray.map((tag) => ({ value: String(tag.id), label: tag.name })) ?? []}
 			renderPill={({ value, onRemove, disabled }) =>
