@@ -15,11 +15,13 @@ const PART_BYTES = 4 * 1024 * 1024;
 
 export type YouTubeLink = { video?: string; playlist?: string };
 
-/** The video and playlist a link points to, without the extras. Neither if it isn't YouTube */
+/** The video and playlist a link points to, without the extras. Neither if it's
+ * another site. SoundCloud's are all videos here, the server tells them apart */
 export const parseYouTubeUrl = (urlString: string): YouTubeLink => {
 	try {
 		const normalized = /^https?:\/\//i.test(urlString) ? urlString : `https://${urlString}`;
 		const url = new URL(normalized);
+		if (/(^|\.)soundcloud\.com$/.test(url.hostname)) return { video: normalized };
 		if (!/(^|\.)(youtube\.com|youtu\.be)$/.test(url.hostname)) return {};
 		const host = url.hostname === 'music.youtube.com' ? url.hostname : 'www.youtube.com';
 		if (url.pathname.startsWith('/browse/')) return { playlist: `https://${host}${url.pathname}` };

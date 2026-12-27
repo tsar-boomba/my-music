@@ -2,11 +2,32 @@ import { Button, FileButton, Group, Stack, Text, Textarea, Title } from '@mantin
 import { useState } from 'react';
 import useSWR from 'swr';
 import { apiFetcher, apiSend } from '../../api';
+import { Site } from '../../types/Site';
 import { YtDlpStatus } from '../../types/YtDlpStatus';
 import { LoadError } from '../LoadError';
 
+const SITES = {
+	youtube: {
+		title: 'YouTube',
+		none: 'No cookies, YouTube may ask to sign in',
+		about: 'Only used when YouTube asks to sign in. Export them in Netscape cookies.txt format, ideally from a throwaway account',
+	},
+	soundcloud: {
+		title: 'SoundCloud',
+		none: 'No cookies, songs come in the quality guests get',
+		about: 'Used for every SoundCloud import, a paid account gets better quality where there is any. Export them in Netscape cookies.txt format',
+	},
+};
+
 /** yt-dlp's version and cookies, both change without a restart */
-export const YouTube = () => {
+export const YouTube = () => (
+	<>
+		<SiteCookies site='youtube' />
+		<SiteCookies site='soundcloud' />
+	</>
+);
+
+const SiteCookies = ({ site }: { site: Site }) => {
 	const { data, error, mutate } = useSWR<YtDlpStatus>('/yt-dlp', apiFetcher);
 	const [busy, setBusy] = useState<'update' | 'cookies' | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
@@ -24,7 +45,7 @@ export const YouTube = () => {
 		}
 	};
 
-	const sendCookies = (text: string) => apiSend<YtDlpStatus>('/yt-dlp/cookies', 'PUT', { cookies: text });
+	const sendCookies = (text: string) => apiSend<YtDlpStatus>('/yt-dlp/cookies', 'PUT', { cookies: text, site });
 	const setCookies = (file: File | null) => {
 		if (!file) return;
 		run('cookies', async () => sendCookies(await file.text()))();
@@ -37,30 +58,34 @@ export const YouTube = () => {
 
 	if (error && !data) return <LoadError error={error} />;
 
-	const cookies = data?.cookies;
+	const cookies = site === 'youtube' ? data?.cookies : data?.soundcloudCookies;
 	const cookiesText = !data
 		? 'Loading…'
 		: !cookies
-			? 'No cookies, YouTube may ask to sign in'
+			? SITES[site].none
 			: `${cookies.fromSettings ? 'Uploaded here' : "From the config's cookies file"}, updated ${new Date(cookies.updatedAtMs).toLocaleString()}`;
 
 	return (
 		<Stack gap='xs'>
-			<Title order={4}>YouTube</Title>
-			<Group justify='space-between'>
-				<Text size='sm'>yt-dlp {data ? (data.version ?? "isn't working") : '…'}</Text>
-				<Button
-					size='xs'
-					variant='light' color='gray'
-					loading={busy === 'update'}
-					onClick={run('update', () => apiSend<YtDlpStatus>('/yt-dlp/update', 'POST'))}
-				>
-					Update
-				</Button>
-			</Group>
-			<Text size='sm' c='dimmed'>
-				Downloads break when YouTube changes, updating usually fixes them
-			</Text>
+			<Title order={4}>{SITES[site].title}</Title>
+			{site === 'youtube' && (
+				<>
+					<Group justify='space-between'>
+						<Text size='sm'>yt-dlp {data ? (data.version ?? "isn't working") : '…'}</Text>
+						<Button
+							size='xs'
+							variant='light' color='gray'
+							loading={busy === 'update'}
+							onClick={run('update', () => apiSend<YtDlpStatus>('/yt-dlp/update', 'POST'))}
+						>
+							Update
+						</Button>
+					</Group>
+					<Text size='sm' c='dimmed'>
+						Downloads from here and SoundCloud break when the sites change, updating usually fixes them
+					</Text>
+				</>
+			)}
 			<Group justify='space-between'>
 				<Text size='sm'>{cookiesText}</Text>
 				<Group gap='xs'>
@@ -70,7 +95,7 @@ export const YouTube = () => {
 							variant='light'
 							color='red'
 							disabled={!!busy}
-							onClick={run('cookies', () => apiSend<YtDlpStatus>('/yt-dlp/cookies', 'DELETE'))}
+							onClick={run('cookies', () => apiSend<YtDlpStatus>(`/yt-dlp/cookies?site=${site}`, 'DELETE'))}
 						>
 							Remove
 						</Button>
@@ -100,8 +125,7 @@ export const YouTube = () => {
 				</Button>
 			)}
 			<Text size='sm' c='dimmed'>
-				Only used when YouTube asks to sign in. Export them in Netscape cookies.txt format, ideally from a
-				throwaway account
+				{SITES[site].about}
 			</Text>
 			{actionError && (
 				<Text size='sm' c='red'>

@@ -297,7 +297,7 @@ pub(super) struct FromPlaylist {
     pub(super) track_no: i64,
 }
 
-/// Downloads into staging, remuxed to mp4 since there's no ogg in the library
+/// Downloads into staging
 pub(super) async fn yt_download(
     state: &State,
     file_id: i64,
@@ -312,36 +312,10 @@ pub(super) async fn yt_download(
     if wanted.is_none() {
         return Err(ApiError::BadRequest("discarded".into()));
     }
-    let staging = state.config.staging_dir();
-    let opus = staging.join(format!("{file_id}.yt.opus"));
-
-    let mut args: Vec<OsString> = [
-        "-x",
-        "--audio-format",
-        "opus",
-        "--audio-quality",
-        "0",
-        "--embed-metadata",
-        "--embed-thumbnail",
-        "--sleep-requests",
-        "0.75",
-        "--no-playlist",
-        "-o",
-    ]
-    .map(OsString::from)
-    .into();
-    args.push(opus.clone().into());
-    args.push(url.into());
-    yt_dlp::run(&state.config, &args)
-        .await
-        .map_err(ApiError::BadRequest)?;
-
-    let path = staging_path(&state.config, file_id);
-    let remuxed = media::remux_opus_to_mp4(&opus, &path).await;
-    tokio::fs::remove_file(&opus).await.ok();
-    remuxed.map_err(|err| ApiError::BadRequest(format!("remux failed: {err}")))?;
-
-    let mut staged = stage(state, file_id, url, Some("audio/mp4")).await?;
+    let mut staged = match yt_dlp::Site::of(url) {
+        yt_dlp::Site::YouTube => from_youtube(state, file_id, url).await?,
+        yt_dlp::Site::SoundCloud => from_soundcloud(state, file_id, url).await?,
+    };
     if let Staged::Song(meta) = &mut staged {
         if let Some(album) = album {
             // The playlist is the album, in its order
@@ -363,4 +337,75 @@ pub(super) async fn yt_download(
         .map_err(|e| db::Error::Update("upload_files", e))?;
     }
     Ok(staged)
+}
+
+/// Remuxed to mp4 since there's no ogg in the library
+async fn from_youtube(state: &State, file_id: i64, url: &str) -> Result<Staged, ApiError> {
+    let staging = state.config.staging_dir();
+    let opus = staging.join(format!("{file_id}.yt.opus"));
+
+    let mut args: Vec<OsString> = [
+        "-x",
+        "--audio-format",
+        "opus",
+        "--audio-quality",
+        "0",
+        "--embed-metadata",
+        "--embed-thumbnail",
+        "--sleep-requests",
+        "0.75",
+        "--no-playlist",
+        "-o",
+    ]
+    .map(OsString::from)
+    .into();
+    args.push(opus.clone().into());
+    args.push(url.into());
+    yt_dlp::run(&state.config, yt_dlp::Site::YouTube, &args)
+        .await
+        .map_err(ApiError::BadRequest)?;
+
+    let path = staging_path(&state.config, file_id);
+    let remuxed = media::remux_opus_to_mp4(&opus, &path).await;
+    tokio::fs::remove_file(&opus).await.ok();
+    remuxed.map_err(|err| ApiError::BadRequest(format!("remux failed: {err}")))?;
+
+    stage(state, file_id, url, Some("audio/mp4")).await
+}
+
+/// The artist's own file when they offer it, else the best stream. Kept as it
+/// is, converting would only lose quality
+async fn from_soundcloud(state: &State, file_id: i64, url: &str) -> Result<Staged, ApiError> {
+    let out = state.config.staging_dir().join(format!("{file_id}.sc"));
+    let mut args: Vec<OsString> = [
+        "-f",
+        "ba[format_id!*=preview]",
+        "-x",
+        // Uncompressed ones aren't in the library
+        "--audio-format",
+        "wav>flac/aiff>flac/aif>flac/best",
+        "--embed-metadata",
+        "--embed-thumbnail",
+        "--sleep-requests",
+        "0.75",
+        "--sleep-interval",
+        "3",
+        "--no-playlist",
+        "--print",
+        "after_move:filepath",
+        "-o",
+    ]
+    .map(OsString::from)
+    .into();
+    args.push(format!("{}.%(ext)s", out.display()).into());
+    args.push(url.into());
+    let stdout = yt_dlp::run(&state.config, yt_dlp::Site::SoundCloud, &args)
+        .await
+        .map_err(ApiError::BadRequest)?;
+
+    let file = String::from_utf8_lossy(&stdout).trim().to_string();
+    tokio::fs::rename(&file, staging_path(&state.config, file_id)).await?;
+    // Its type is in the name it had
+    let ext = file.rsplit('.').next().unwrap_or_default();
+    stage(state, file_id, &format!("{url}.{ext}"), None).await
 }

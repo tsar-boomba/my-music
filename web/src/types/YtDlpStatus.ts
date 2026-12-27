@@ -5,4 +5,4 @@ export type YtDlpStatus = {
 /**
  * `None` when it won't run
  */
-version: string | null, cookies: CookiesInfo | null, };
+version: string | null, cookies: CookiesInfo | null, soundcloudCookies: CookiesInfo | null, };

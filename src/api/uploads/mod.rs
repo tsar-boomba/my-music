@@ -51,6 +51,7 @@ const SESSION_TTL: &str = "-24 hours";
 pub struct NewUpload {
     #[serde(default)]
     files: Vec<NewUploadFile>,
+    /// SoundCloud's too
     #[serde(default)]
     yt_urls: Vec<String>,
     /// Direct links to a song, cover or zip of them
@@ -202,6 +203,9 @@ pub async fn create(
     let mut downloads = Vec::new();
     for raw in &new.yt_urls {
         let url = yt_dlp::check_url(raw).map_err(ApiError::BadRequest)?;
+        let url = yt_dlp::follow_share(url)
+            .await
+            .map_err(ApiError::BadRequest)?;
         let Some(list) = yt_dlp::playlist_url(&url) else {
             downloads.push((url.to_string(), None));
             continue;
@@ -210,12 +214,14 @@ pub async fn create(
             .await
             .map_err(ApiError::BadRequest)?;
         for (i, video) in playlist.videos.iter().enumerate() {
-            let album = Arc::new(FromPlaylist {
-                title: playlist.title.clone(),
-                artist: playlist.artist.clone(),
-                track_no: i as i64 + 1,
+            let album = playlist.title.clone().map(|title| {
+                Arc::new(FromPlaylist {
+                    title,
+                    artist: playlist.artist.clone(),
+                    track_no: i as i64 + 1,
+                })
             });
-            downloads.push((video.clone(), Some(album)));
+            downloads.push((video.clone(), album));
         }
     }
 

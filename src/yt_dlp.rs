@@ -6,7 +6,7 @@ use std::{
     process::Stdio,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::Mutex};
 use url::Url;
 
@@ -14,22 +14,53 @@ use crate::config::Config;
 
 /// Big enough for any album, small enough that a mix link isn't a disaster
 const MAX_PLAYLIST: usize = 200;
+/// Likes run long, and SoundCloud has no mix links
+const MAX_SOUNDCLOUD: usize = 1000;
 const LATEST_RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
 const COOKIES_HEADER: &str = "# Netscape HTTP Cookie File";
+
+/// Said when SoundCloud doesn't take the cookies' login
+const EXPIRED: &str = "authorization token is invalid";
 
 /// Binary chosen by `bin`, reset after an update
 static BIN: Mutex<Option<PathBuf>> = Mutex::const_new(None);
 
-/// Cookies set from the ui, they win over the config's
-pub fn ui_cookies_path(config: &Config) -> PathBuf {
-    config.data_dir.join("yt-dlp-cookies.txt")
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../web/src/types/Site.ts")]
+#[serde(rename_all = "lowercase")]
+pub enum Site {
+    YouTube,
+    SoundCloud,
 }
 
-pub async fn cookies_path(config: &Config) -> Option<PathBuf> {
-    for path in [
-        ui_cookies_path(config),
-        PathBuf::from(&*config.yt_dlp_cookies_path),
-    ] {
+impl Site {
+    /// Of a link `check_url` took
+    pub fn of(url: &str) -> Self {
+        match Url::parse(url) {
+            Ok(url) if url.host_str().is_some_and(is_soundcloud) => Self::SoundCloud,
+            _ => Self::YouTube,
+        }
+    }
+}
+
+fn is_soundcloud(host: &str) -> bool {
+    host == "soundcloud.com" || host.ends_with(".soundcloud.com")
+}
+
+/// Cookies set from the ui, they win over the config's
+pub fn ui_cookies_path(config: &Config, site: Site) -> PathBuf {
+    config.data_dir.join(match site {
+        Site::YouTube => "yt-dlp-cookies.txt",
+        Site::SoundCloud => "soundcloud-cookies.txt",
+    })
+}
+
+pub async fn cookies_path(config: &Config, site: Site) -> Option<PathBuf> {
+    let from_config = (site == Site::YouTube).then(|| PathBuf::from(&*config.yt_dlp_cookies_path));
+    for path in [Some(ui_cookies_path(config, site)), from_config]
+        .into_iter()
+        .flatten()
+    {
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Some(path);
         }
@@ -114,7 +145,7 @@ pub async fn update(config: &Config) -> Result<String, String> {
 }
 
 /// Normalizes a cookies.txt export, refusing things that aren't one
-pub fn clean_cookies(text: &str) -> Result<String, String> {
+pub fn clean_cookies(text: &str, site: Site) -> Result<String, String> {
     let text = text.replace("\r\n", "\n");
     let has_cookie = text.lines().any(|line| {
         let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
@@ -122,6 +153,11 @@ pub fn clean_cookies(text: &str) -> Result<String, String> {
     });
     if !has_cookie {
         return Err("that doesn't look like a cookies.txt file".into());
+    }
+    if site == Site::SoundCloud && !text.contains("\toauth_token\t") {
+        return Err(
+            "there's no SoundCloud login in that, sign in there and export it again".into(),
+        );
     }
     // yt-dlp won't read it without the header
     if text.starts_with("# Netscape HTTP Cookie File") || text.starts_with("# HTTP Cookie File") {
@@ -131,7 +167,7 @@ pub fn clean_cookies(text: &str) -> Result<String, String> {
     }
 }
 
-/// YouTube and YouTube Music links only
+/// YouTube, YouTube Music and SoundCloud links only
 pub fn check_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw.trim()).map_err(|_| format!("not a link: {raw}"))?;
     let youtube = matches!(
@@ -140,15 +176,36 @@ pub fn check_url(raw: &str) -> Result<Url, String> {
             "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
         )
     );
-    if !youtube {
-        return Err(format!("not a YouTube link: {raw}"));
+    if !youtube && !url.host_str().is_some_and(is_soundcloud) {
+        return Err(format!("not a YouTube or SoundCloud link: {raw}"));
     }
     Ok(url)
 }
 
+/// Where a link the SoundCloud app shares goes, others are as they are
+pub async fn follow_share(url: Url) -> Result<Url, String> {
+    if url.host_str() != Some("on.soundcloud.com") {
+        return Ok(url);
+    }
+    let res = reqwest::get(url)
+        .await
+        .and_then(|res| res.error_for_status())
+        .map_err(|e| format!("couldn't open the link: {e}"))?;
+    check_url(res.url().as_str())
+}
+
 /// The playlist page for any link with one, including a video opened in it.
-/// Mixes (RD...) are endless radio queues, so those stay a single video
+/// Mixes (RD...) are endless radio queues, so those stay a single video.
+/// On SoundCloud a set, or someone's likes, tracks or reposts
 pub fn playlist_url(url: &Url) -> Option<Url> {
+    if url.host_str().is_some_and(is_soundcloud) {
+        let mut path = url.path_segments()?.filter(|s| !s.is_empty()).skip(1);
+        let list = matches!(
+            path.next(),
+            None | Some("sets" | "albums" | "likes" | "tracks" | "reposts")
+        );
+        return list.then(|| url.clone());
+    }
     if url.path().starts_with("/browse/") {
         return Some(url.clone());
     }
@@ -165,8 +222,9 @@ pub fn playlist_url(url: &Url) -> Option<Url> {
 }
 
 pub struct Playlist {
-    /// Without YouTube Music's "Album - "
-    pub title: String,
+    /// Without YouTube Music's "Album - ". None when it isn't an album, like
+    /// someone's likes
+    pub title: Option<String>,
     /// The channel, without " - Topic"
     pub artist: Option<String>,
     pub videos: Vec<String>,
@@ -184,17 +242,26 @@ struct FlatPlaylist {
 #[derive(Deserialize)]
 struct FlatEntry {
     id: String,
+    url: String,
 }
 
 /// Runs yt-dlp as a guest, then with the cookies only if YouTube wants a
-/// login, so the account is only used when it has to be. Returns stdout
-pub async fn run(config: &Config, args: &[OsString]) -> Result<Vec<u8>, String> {
+/// login, so the account is only used when it has to be. SoundCloud gives
+/// guests lower quality without saying so, so there it's always used. Returns
+/// stdout
+pub async fn run(config: &Config, site: Site, args: &[OsString]) -> Result<Vec<u8>, String> {
+    if site == Site::SoundCloud {
+        let cookies = cookies_path(config, site).await;
+        return run_once(config, args, cookies.as_deref())
+            .await?
+            .map_err(|stderr| soundcloud_error(&stderr));
+    }
     let stderr = match run_once(config, args, None).await? {
         Ok(stdout) => return Ok(stdout),
         Err(stderr) => stderr,
     };
     if needs_login(&stderr)
-        && let Some(cookies) = cookies_path(config).await
+        && let Some(cookies) = cookies_path(config, site).await
     {
         tracing::info!("youtube wants a login, retrying with cookies");
         return run_once(config, args, Some(&cookies))
@@ -221,10 +288,11 @@ async fn run_once(
         .output()
         .await
         .map_err(|e| format!("couldn't run yt-dlp: {e}"))?;
-    if output.status.success() {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // It goes on as a guest then
+    if output.status.success() && !stderr.contains(EXPIRED) {
         return Ok(Ok(output.stdout));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let who = if cookies.is_some() {
         "with cookies"
     } else {
@@ -237,21 +305,32 @@ async fn run_once(
 /// Lists a playlist's videos without downloading them
 pub async fn playlist(config: &Config, url: &Url) -> Result<Playlist, String> {
     let args = ["--flat-playlist", "-J", url.as_str()].map(OsString::from);
-    let stdout = run(config, &args).await?;
-    let flat: FlatPlaylist =
+    let site = Site::of(url.as_str());
+    let soundcloud = site == Site::SoundCloud;
+    let stdout = run(config, site, &args).await?;
+    let mut flat: FlatPlaylist =
         serde_json::from_slice(&stdout).map_err(|e| format!("couldn't read the playlist: {e}"))?;
+    // Sets liked or reposted, each is a link of its own
+    flat.entries
+        .retain(|e| !soundcloud || !e.url.contains("/sets/"));
     if flat.entries.is_empty() {
-        return Err(format!("no videos in {url}"));
+        return Err(format!("no songs in {url}"));
     }
-    if flat.entries.len() > MAX_PLAYLIST {
+    let max = if soundcloud {
+        MAX_SOUNDCLOUD
+    } else {
+        MAX_PLAYLIST
+    };
+    if flat.entries.len() > max {
         return Err(format!(
-            "{} videos is too many, the limit is {MAX_PLAYLIST}",
+            "{} songs is too many, the limit is {max}",
             flat.entries.len()
         ));
     }
     let title = flat.title.unwrap_or_else(|| "Untitled playlist".into());
+    let is_album = !soundcloud || url.path().contains("/sets/");
     Ok(Playlist {
-        title: title.strip_prefix("Album - ").unwrap_or(&title).to_string(),
+        title: is_album.then(|| title.strip_prefix("Album - ").unwrap_or(&title).to_string()),
         artist: flat
             .channel
             .or(flat.uploader)
@@ -259,7 +338,13 @@ pub async fn playlist(config: &Config, url: &Url) -> Result<Playlist, String> {
         videos: flat
             .entries
             .into_iter()
-            .map(|e| format!("https://www.youtube.com/watch?v={}", e.id))
+            .map(|e| {
+                if soundcloud {
+                    e.url
+                } else {
+                    format!("https://www.youtube.com/watch?v={}", e.id)
+                }
+            })
             .collect(),
     })
 }
@@ -284,6 +369,24 @@ pub fn readable_error(stderr: &str) -> String {
         return "YouTube wants a signed in account, add or update the cookies in Settings → Server"
             .into();
     }
+    last_error(stderr)
+}
+
+/// yt-dlp's last error, or what it means on SoundCloud
+fn soundcloud_error(stderr: &str) -> String {
+    if stderr.contains(EXPIRED) {
+        "SoundCloud signed the cookies' account out, update or remove them in Settings → Server"
+            .into()
+    } else if stderr.contains("DRM protected") {
+        "SoundCloud protects this song, it can't be imported".into()
+    } else if stderr.contains("Requested format is not available") {
+        "SoundCloud only gives a preview of this song".into()
+    } else {
+        last_error(stderr)
+    }
+}
+
+fn last_error(stderr: &str) -> String {
     stderr
         .lines()
         .rev()
@@ -323,15 +426,37 @@ mod tests {
     }
 
     #[test]
+    fn soundcloud_links() {
+        let list = |path: &str| {
+            let url = check_url(&format!("https://soundcloud.com/{path}")).unwrap();
+            assert!(Site::of(url.as_str()) == Site::SoundCloud);
+            playlist_url(&url).is_some()
+        };
+        assert!(list("someone/likes"));
+        assert!(list("someone"));
+        assert!(list("someone/sets/an-ep/s-secret"));
+        assert!(!list("someone/a-song"));
+        assert!(!list("someone/a-song?in=someone/sets/an-ep"));
+        assert!(check_url("https://notsoundcloud.com/a/b").is_err());
+        assert!(
+            soundcloud_error("ERROR: [soundcloud] 1: This video is DRM protected")
+                .contains("protects")
+        );
+    }
+
+    #[test]
     fn cookies_files() {
         let line = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc";
         assert_eq!(
-            clean_cookies(&format!("{line}\r\n")).unwrap(),
+            clean_cookies(&format!("{line}\r\n"), Site::YouTube).unwrap(),
             format!("{COOKIES_HEADER}\n{line}\n")
         );
         let exported = format!("# Netscape HTTP Cookie File\n#HttpOnly_{line}\n");
-        assert_eq!(clean_cookies(&exported).unwrap(), exported);
-        assert!(clean_cookies("hello").is_err());
+        assert_eq!(clean_cookies(&exported, Site::YouTube).unwrap(), exported);
+        assert!(clean_cookies("hello", Site::YouTube).is_err());
+        assert!(clean_cookies(line, Site::SoundCloud).is_err());
+        let line = ".soundcloud.com\tTRUE\t/\tTRUE\t0\toauth_token\tabc";
+        assert!(clean_cookies(line, Site::SoundCloud).is_ok());
     }
 
     #[test]
