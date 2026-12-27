@@ -65,9 +65,18 @@
               root = ./.;
               fileset = lib.fileset.unions [
                 ./Cargo.toml ./Cargo.lock ./sqlx.toml ./.cargo
-                ./src ./migrations ./player ./app ./cd
+                ./src ./migrations
+                # Cargo wants every member's manifest, but the server uses none
+                # of their code, so changing it doesn't rebuild the server
+                ./player/Cargo.toml ./app/Cargo.toml ./cd/Cargo.toml
               ];
             };
+            postPatch = ''
+              for member in player app cd; do
+                mkdir -p $member/src
+                touch $member/src/lib.rs
+              done
+            '';
             strictDeps = true;
             cargoExtraArgs = "--locked -p my-music";
             # cmake builds the bundled libopus (opusic-sys)
@@ -96,26 +105,38 @@
             '';
           };
 
-          my-music = craneLib.buildPackage (crateArgs // {
-            nativeBuildInputs = crateArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+          server = craneLib.buildPackage (crateArgs // {
+            pname = "my-music-server";
+
+            # LTO between this crate's own codegen units is a fifth of its
+            # compile. Only skipped here, dependencies keep it
+            cargoBuildCommand = "cargoWithProfile rustc";
+            cargoExtraArgs = "${commonArgs.cargoExtraArgs} -- -Clto=off";
 
             # Compiling the tests rebuilds the whole crate, a third of every
             # deploy. They run in `nix flake check` instead
             doCheck = false;
 
-            postInstall = ''
-              mkdir -p $out/share
-              # Copied, not symlinked: the static file handler rejects
-              # paths that resolve outside web_dir
-              cp -r --no-preserve=mode ${web} $out/share/my-music-web
-              wrapProgram $out/bin/my-music --prefix PATH : ${lib.makeBinPath runtimePath}
-            '';
-
             meta.mainProgram = "my-music";
           });
+
+          # Put together separately so web changes don't recompile the server
+          my-music = pkgs.runCommand "my-music-${version}" {
+            pname = "my-music";
+            inherit version;
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            meta.mainProgram = "my-music";
+          } ''
+            mkdir -p $out/bin $out/share
+            # Copied, not symlinked: the static file handler rejects
+            # paths that resolve outside web_dir
+            cp -r --no-preserve=mode ${web} $out/share/my-music-web
+            makeWrapper ${lib.getExe server} $out/bin/my-music \
+              --prefix PATH : ${lib.makeBinPath runtimePath}
+          '';
         in {
           packages = {
-            inherit my-music web;
+            inherit my-music server web;
             default = my-music;
           };
 
@@ -127,7 +148,7 @@
           # `nix develop`: rust toolchain, the same native libs as the package,
           # and the tools my-music runs, so `cargo run` works like the deployed build
           devShells.default = craneLib.devShell (nativeLibEnv // {
-            inputsFrom = [ my-music ];
+            inputsFrom = [ server ];
             packages = runtimePath ++ [
               pkgs.rust-analyzer
               pkgs.sqlx-cli
