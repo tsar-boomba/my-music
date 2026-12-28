@@ -8,10 +8,9 @@ use std::{
     },
 };
 
-use futures::StreamExt;
 use http::header::CONTENT_TYPE;
 use rustc_hash::FxHashMap;
-use tokio::{io::AsyncWriteExt, sync::Semaphore};
+use tokio::sync::Semaphore;
 
 use super::{
     sql,
@@ -101,6 +100,13 @@ fn download_name(res: &reqwest::Response) -> String {
         .unwrap_or_else(|| "download".into())
 }
 
+fn is_page() -> ApiError {
+    ApiError::BadRequest(
+        "the link goes to a web page, not a file. It may have expired or been used up, get a new one"
+            .into(),
+    )
+}
+
 /// Downloads a link into staging, giving its name and type
 pub(super) async fn url_download(
     state: &State,
@@ -114,6 +120,9 @@ pub(super) async fn url_download(
         .await
         .and_then(|r| r.error_for_status())
         .map_err(fail)?;
+    if ranged::is_page(&res) {
+        return Err(is_page());
+    }
     let name = download_name(&res);
     let content_type = res
         .headers()
@@ -134,14 +143,14 @@ pub(super) async fn url_download(
     let path = staging_path(&state.config, file_id);
     let tracked = Tracked::start(file_id, res.content_length().map(|n| n as i64));
     let transfer = &tracked.1;
+    let check = || transfer.check();
     let written = async {
         let Some(len) = ranged::ranged_len(&res) else {
-            return stream_whole(res, &path, transfer).await;
+            return ranged::whole(res, &path, &transfer.done, check).await;
         };
         let url = res.url().clone();
         drop(res);
-        match ranged::download(&url, &path, len, &transfer.done, || transfer.check()).await {
-            Ok(()) => Ok(()),
+        match ranged::download(&url, &path, len, &transfer.done, check).await {
             Err(ranged::Error::NotRanged) => {
                 tracing::info!("{url} doesn't take ranges after all, downloading it whole");
                 transfer.done.store(0, Ordering::Relaxed);
@@ -150,43 +159,30 @@ pub(super) async fn url_download(
                     .send()
                     .await
                     .and_then(|r| r.error_for_status())
-                    .map_err(fail)?;
-                stream_whole(res, &path, transfer).await
+                    .map_err(|e| ranged::Error::Http(e.to_string()))?;
+                if ranged::is_page(&res) {
+                    return Err(ranged::Error::Page);
+                }
+                ranged::whole(res, &path, &transfer.done, check).await
             }
-            Err(ranged::Error::Io(err)) => Err(err.into()),
-            Err(ranged::Error::Http(err)) => {
-                Err(ApiError::BadRequest(format!("download failed: {err}")))
-            }
+            res => res,
         }
     }
     .await;
     drop(tracked);
     if let Err(err) = written {
         tokio::fs::remove_file(&path).await.ok();
-        return Err(err);
+        return Err(match err {
+            ranged::Error::Page => is_page(),
+            ranged::Error::NotRanged => {
+                ApiError::BadRequest("download stopped and couldn't be resumed".into())
+            }
+            ranged::Error::Io(err) => err.into(),
+            ranged::Error::Http(err) => ApiError::BadRequest(format!("download failed: {err}")),
+        });
     }
 
     Ok((name, content_type))
-}
-
-/// One request start to end, for small files or servers without ranges
-async fn stream_whole(
-    res: reqwest::Response,
-    path: &std::path::Path,
-    transfer: &Transfer,
-) -> Result<(), ApiError> {
-    let mut out = tokio::fs::File::create(path).await?;
-    let mut stream = res.bytes_stream();
-    let mut size = 0;
-    while let Some(chunk) = stream.next().await {
-        transfer.check()?;
-        let chunk = chunk.map_err(|e| ApiError::BadRequest(format!("download failed: {e}")))?;
-        size += chunk.len() as i64;
-        transfer.done.store(size, Ordering::Relaxed);
-        out.write_all(&chunk).await?;
-    }
-    out.flush().await?;
-    Ok(())
 }
 
 /// Stages a zip's music and covers as their own files, then drops the zip's row
