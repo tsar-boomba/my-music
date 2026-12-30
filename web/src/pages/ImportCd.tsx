@@ -28,7 +28,7 @@ import { uploadAlbumCover } from '../api';
 import { useIsMobile } from '../components/Layout/nav';
 import * as classes from '../components/Library/Library.css';
 import type { CdAlbum, CdDisc, CdImportStatus, CdName, CdStage, CdTrackStatus } from '../player/bindings';
-import { formatSeconds } from '../components/Playback/Playback';
+import { formatSeconds } from '../components/Playback/parts';
 import { commands, events } from '../player/bindings';
 import { surface } from '../theme.css';
 import { useAuth } from '../utils/useAuth';

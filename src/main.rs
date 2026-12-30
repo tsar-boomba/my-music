@@ -1,6 +1,6 @@
 use std::{io::IsTerminal, net::SocketAddr, sync::Arc, time::Duration};
 
-use api::api_router;
+use api::{api_router, page_router};
 use axum::{Router, extract};
 use color_eyre::eyre::Context;
 use config::Config;
@@ -103,6 +103,7 @@ async fn server(config: Config) -> color_eyre::Result<()> {
     radio::spawn(sqlite.clone());
     db::storage_reads::spawn_flush(sqlite.clone());
 
+    let page_router = page_router(config.clone(), sqlite.clone());
     let api_router = api_router(config.clone(), sqlite)?;
 
     let base_router = Router::<Arc<Config>>::new()
@@ -116,6 +117,11 @@ async fn server(config: Config) -> color_eyre::Result<()> {
         })
         .with_state(config.clone())
         .nest(&format!("{base_path}/api"), api_router)
+        .merge(if base_path.is_empty() {
+            page_router
+        } else {
+            Router::new().nest(base_path, page_router)
+        })
         .layer(
             CompressionLayer::new()
                 .quality(CompressionLevel::Fastest)

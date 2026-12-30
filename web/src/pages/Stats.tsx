@@ -10,6 +10,7 @@ import { surface } from '../theme.css';
 import { ListenStats } from '../types/ListenStats';
 import { useLibrary } from '../utils/maps';
 import { PublicListening } from '../components/PublicListening';
+import { SharedLinks } from '../components/Sharing/SharedLinks';
 import { LoadError } from '../components/LoadError';
 import { showError } from '../utils/showError';
 import { createPlaylist, updatePlaylist, usePlaylists } from '../utils/playlists';
@@ -169,6 +170,7 @@ export const Stats = () => {
 			)}
 			{/* Only one's own */}
 			{!user && <PublicListening />}
+			{!user && <SharedLinks />}
 		</Stack>
 	);
 };

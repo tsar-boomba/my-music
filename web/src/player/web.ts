@@ -27,7 +27,6 @@ export class WebBackend implements PlayerBackend {
 	private listeners = new Set<() => void>();
 	private eventListeners = new Set<(event: PlayerEvent) => void>();
 	private listened = { last: 0, heard: 0, sent: false };
-	private listens = new ListenTracker();
 	/** Songs in a row that couldn't play */
 	private failures = 0;
 	/** As set, the element's volume also has the song's leveling */
@@ -35,7 +34,8 @@ export class WebBackend implements PlayerBackend {
 	/** Linear, an element can't go over full volume so only lowering applies */
 	private gain = 1;
 
-	constructor() {
+	/** Without `listens` nothing's told to the server, for visitors who have no account there */
+	constructor(private listens: ListenTracker | null = new ListenTracker()) {
 		const audio = this.audio;
 		audio.preload = 'auto';
 		if ('audioSession' in navigator) {
@@ -365,7 +365,7 @@ export class WebBackend implements PlayerBackend {
 			muted: audio.muted,
 		};
 		const item = (this.state.trackId != null && this.queue.current()) || undefined;
-		this.listens.observe(
+		this.listens?.observe(
 			item && {
 				trackId: item.trackId,
 				playId: this.state.playId,

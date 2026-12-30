@@ -8,6 +8,7 @@ import { apiUrl } from './api/index.ts';
 import { Albums } from './pages/Albums.tsx';
 import { Album } from './pages/Album.tsx';
 import { Artist } from './pages/Artist.tsx';
+import { Song } from './pages/Song.tsx';
 import { Artists } from './pages/Artists.tsx';
 import { TagPage } from './pages/TagPage.tsx';
 import { Playlist } from './pages/Playlist.tsx';
@@ -47,6 +48,7 @@ loadCachedLibrary().then(() => {
 						<Route index element={<Home />} />
 						<Route path='albums' element={<Albums />} />
 						<Route path='albums/:id' element={<Album />} />
+						<Route path='songs/:id' element={<Song />} />
 						<Route path='artists' element={<Artists />} />
 						<Route path='artists/:id' element={<Artist />} />
 						<Route path='tags/:id' element={<TagPage />} />

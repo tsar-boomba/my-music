@@ -8,6 +8,7 @@ import { Jobs } from '../components/Settings/Jobs';
 import { Playback } from '../components/Settings/Playback';
 import { Server } from '../components/Settings/Server';
 import { Downloads } from '../components/Settings/Downloads';
+import { AllSharedLinks } from '../components/Sharing/SharedLinks';
 import { StorageReads } from '../components/Settings/StorageReads';
 import { useDownloads } from '../utils/downloads';
 import * as classes from '../components/Library/Library.css';
@@ -26,6 +27,7 @@ export const Settings = () => {
 	return <Tabs value={tab} p='md'>
 		<Tabs.List className={classes.tabs}>
 			<Tabs.Tab value='users' onClick={() => setTab('users')}>Users</Tabs.Tab>
+			<Tabs.Tab value='links' onClick={() => setTab('links')}>Shared Links</Tabs.Tab>
 			<Tabs.Tab value='sources' onClick={() => setTab('sources')}>Sources</Tabs.Tab>
 			<Tabs.Tab value='tags' onClick={() => setTab('tags')}>Tags</Tabs.Tab>
 			<Tabs.Tab value='jobs' onClick={() => setTab('jobs')}>
@@ -41,6 +43,10 @@ export const Settings = () => {
 
 		<Tabs.Panel value='users'>
 			<Users />
+		</Tabs.Panel>
+
+		<Tabs.Panel value='links'>
+			{tab === 'links' && <AllSharedLinks />}
 		</Tabs.Panel>
 
 		<Tabs.Panel value='sources'>

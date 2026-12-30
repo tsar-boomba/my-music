@@ -8,6 +8,7 @@ mod playlists;
 mod public;
 mod ranged;
 mod settings;
+mod shares;
 mod uploads;
 mod users;
 mod yt_dlp;
@@ -103,6 +104,17 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
         .route("/public/{username}/playing", get(public::playing))
         .route("/public/{username}/recent", get(public::recent))
         .route("/public/{username}/covers/{asset_id}", get(public::cover))
+        .route("/shares", get(shares::list).post(shares::create))
+        .route(
+            "/shares/{token}",
+            patch(shares::patch).delete(shares::delete),
+        )
+        .route("/public/shares/{token}", get(shares::public))
+        .route(
+            "/public/shares/{token}/tracks/{id}/stream",
+            get(shares::stream),
+        )
+        .route("/public/shares/{token}/covers/{id}", get(shares::cover))
         .route("/library", get(crud::get_library))
         .route("/uploads", get(uploads::list).post(uploads::create))
         .route("/uploads/{id}", get(uploads::get).delete(uploads::delete))
@@ -178,6 +190,13 @@ pub fn api_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> color_eyre::Resu
     Ok(router)
 }
 
+/// Pages the server fills in, by the web app's
+pub fn page_router(config: Arc<Config>, sqlite: Pool<Sqlite>) -> Router {
+    Router::new()
+        .route("/share/{token}", get(shares::page))
+        .with_state(State { config, sqlite })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamQuery {
@@ -193,9 +212,18 @@ async fn stream_track(
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-
-    let renditions = Track::renditions(track_id, &state.sqlite).await?;
     let prefer_original = query.prefer.as_deref() == Some("original");
+    serve_track(&state, track_id, prefer_original, &headers).await
+}
+
+/// Any checks are the caller's
+async fn serve_track(
+    state: &State,
+    track_id: i64,
+    prefer_original: bool,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let renditions = Track::renditions(track_id, &state.sqlite).await?;
     let rendition = pick_rendition(&renditions, prefer_original).ok_or(ApiError::NotFound)?;
     // The same audio without the tags and art in front, so it starts sooner
     let asset_id = sqlx::query_scalar!(
@@ -210,7 +238,7 @@ async fn stream_track(
         .await?
         .ok_or(ApiError::NotFound)?;
 
-    serve_asset(&state, asset, &headers).await
+    serve_asset(state, asset, headers).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,8 +255,18 @@ async fn get_asset(
     cookies: CookieJar,
 ) -> Result<Response, ApiError> {
     let _user = authenticate(&state, cookies.get(AUTH_COOKIE)).await?;
-    let (asset, made) = sized_asset(&state, asset_id, query.size).await?;
-    let mut res = serve_asset(&state, asset, &headers).await?;
+    serve_image(&state, asset_id, query.size, &headers).await
+}
+
+/// Any checks are the caller's
+async fn serve_image(
+    state: &State,
+    asset_id: i64,
+    size: Option<i64>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let (asset, made) = sized_asset(state, asset_id, size).await?;
+    let mut res = serve_asset(state, asset, headers).await?;
     if !made {
         res.headers_mut().insert(CACHE_CONTROL, NO_STORE);
     }

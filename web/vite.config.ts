@@ -1,7 +1,18 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type ViteDevServer } from 'vite';
 import { vanillaExtractPlugin } from '@vanilla-extract/vite-plugin';
 import react from '@vitejs/plugin-react';
 import viteCompression from 'vite-plugin-compression';
+
+/** Shared links have their own page. Built, the server fills it in */
+const share = {
+	name: 'share',
+	configureServer: (server: ViteDevServer) => {
+		server.middlewares.use((req, _, next) => {
+			if (req.url?.startsWith('/share/')) req.url = '/share.html';
+			next();
+		});
+	},
+};
 
 /** When it was built, so the app can tell which of its copies of the pages is newer */
 const built = {
@@ -18,11 +29,16 @@ export default defineConfig(({ mode }) => ({
 		react(),
 		vanillaExtractPlugin(),
 		built,
+		share,
 		mode !== 'app' &&
 			viteCompression({
 				deleteOriginFile: true,
 			}),
 	],
+	build: {
+		// Links open in a browser, the app has no use for their page
+		rollupOptions: { input: mode === 'app' ? ['index.html'] : ['index.html', 'share.html'] },
+	},
 	server: {
 		// Set by `tauri ios dev`, so the phone can reach this
 		host: process.env.TAURI_DEV_HOST || undefined,

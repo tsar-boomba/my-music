@@ -1,6 +1,9 @@
 import type { Gain } from '../player/bindings';
-import { LibraryMaps } from './maps';
 import { LibraryTrack } from '../types/LibraryTrack';
+
+type Song = Pick<LibraryTrack, 'albumId' | 'loudnessLufs' | 'peakDbfs'>;
+/** Songs albums are measured by, the library or what a link shares */
+type Songs = { tracksArray: Song[] };
 
 /** LUFS songs are brought to, where most streaming services play */
 const TARGET = -14;
@@ -14,13 +17,13 @@ const MAX_BOOST = 12;
 const toTarget = ({ lufs, peak }: Measured) =>
 	Math.min(TARGET - lufs, peak != null ? -peak : Infinity, MAX_BOOST);
 
-const measured = (track: LibraryTrack): Measured | undefined =>
+const measured = (track: Song): Measured | undefined =>
 	track.loudnessLufs != null ? { lufs: track.loudnessLufs, peak: track.peakDbfs } : undefined;
 
-/** Per library, each album measured as one: its songs' loudness by energy, its loudest peak */
-const albums = new WeakMap<LibraryMaps, Map<number, Measured>>();
+/** Per set of songs, each album measured as one: its songs' loudness by energy, its loudest peak */
+const albums = new WeakMap<Songs, Map<number, Measured>>();
 
-const albumMeasured = (library: LibraryMaps, albumId: number): Measured | undefined => {
+const albumMeasured = (library: Songs, albumId: number): Measured | undefined => {
 	let byAlbum = albums.get(library);
 	if (!byAlbum) {
 		const sums = new Map<number, { energy: number; count: number; peak: number | null }>();
@@ -42,7 +45,7 @@ const albumMeasured = (library: LibraryMaps, albumId: number): Measured | undefi
 };
 
 /** The song's leveling, once it's measured */
-export const trackGain = (library: LibraryMaps, track: LibraryTrack): Gain | undefined => {
+export const trackGain = (library: Songs, track: Song): Gain | undefined => {
 	const own = measured(track);
 	if (!own) return undefined;
 	const album = track.albumId != null ? albumMeasured(library, track.albumId) : undefined;

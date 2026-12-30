@@ -3,7 +3,8 @@ import { modals } from '@mantine/modals';
 import { notifications } from '@mantine/notifications';
 import { Fragment, ReactNode, useEffect, useRef, useState } from 'react';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
-import { TbCircleCheckFilled, TbDots, TbListCheck, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbTrash, TbX } from 'react-icons/tb';
+import { TbCircleCheckFilled, TbDots, TbListCheck, TbDownload, TbGripVertical, TbInfoCircle, TbPlaylist, TbPlaylistAdd, TbShare, TbTrash, TbX } from 'react-icons/tb';
+import { openShare } from '../Sharing/ShareModal';
 import { usePlayback, usePlayingTrackId } from '../Playback';
 import { AlbumCover } from '../Playback/AlbumCover';
 import { LibraryTrack } from '../../types/LibraryTrack';
@@ -373,6 +374,7 @@ const OpenTrackMenu = ({ track, index, actions, onSelect }: MenuProps) => {
 				{item(<TbInfoCircle />, 'Details', () => openSongDetailModal({ track, album }))}
 				{item(<TbPlaylist />, 'Add to Queue', () => addToQueue([{ id: track.id, title: track.title }]))}
 				{item(<TbPlaylistAdd />, 'Add to Playlist', () => openAddToPlaylist([track.id]))}
+				{item(<TbShare />, 'Share', () => openShare({ kind: 'track', id: track.id, title: track.title }))}
 				{/* Kept some other way, an album or playlist, says nothing here */}
 				{status &&
 					(pinned

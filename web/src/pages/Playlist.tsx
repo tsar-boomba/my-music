@@ -14,7 +14,7 @@ import {
 import { modals } from '@mantine/modals';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { TbDots, TbPencil, TbPlayerPlayFilled, TbPlus, TbTrash } from 'react-icons/tb';
+import { TbDots, TbPencil, TbPlayerPlayFilled, TbPlus, TbShare, TbTrash } from 'react-icons/tb';
 import { PageHeader } from '../components/Library/PageHeader';
 import { openAddSongs } from '../components/Playlists/AddSongsModal';
 import { showError } from '../utils/showError';
@@ -26,6 +26,7 @@ import { deletePlaylist, updatePlaylist, usePlaylists } from '../utils/playlists
 import { ListActions, TrackList } from '../components/Library/TrackList';
 import { usePlayback } from '../components/Playback';
 import { LoadError } from '../components/LoadError';
+import { openShare } from '../components/Sharing/ShareModal';
 
 export const Playlist = () => {
 	const { id } = useParams();
@@ -124,6 +125,12 @@ export const Playlist = () => {
 						<Menu.Dropdown>
 							<Menu.Item leftSection={<TbPencil />} onClick={() => setRenaming(playlist.name)}>
 								Rename
+							</Menu.Item>
+							<Menu.Item
+								leftSection={<TbShare />}
+								onClick={() => openShare({ kind: 'playlist', id: playlist.id, title: playlist.name })}
+							>
+								Share
 							</Menu.Item>
 							<Menu.Item leftSection={<TbTrash />} c='red' onClick={confirmDelete}>
 								Delete

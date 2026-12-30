@@ -1,5 +1,5 @@
 import { Anchor, Button, Center, Loader, Stack } from '@mantine/core';
-import { TbPlayerPlayFilled } from 'react-icons/tb';
+import { TbPlayerPlayFilled, TbShare } from 'react-icons/tb';
 import { Link, useParams } from 'react-router';
 import { useState } from 'react';
 import { useLibrary } from '../utils/maps';
@@ -13,6 +13,7 @@ import { useAuth } from '../utils/useAuth';
 import { PageHeader } from '../components/Library/PageHeader';
 import { usePlayback } from '../components/Playback';
 import { LoadError } from '../components/LoadError';
+import { openShare } from '../components/Sharing/ShareModal';
 
 export const Album = () => {
 	const { id } = useParams();
@@ -78,6 +79,16 @@ export const Album = () => {
 					Play
 				</Button>
 				<DownloadButton pin={{ type: 'album', id: album.id }} name={album.title} trackIds={tracks.map((t) => t.id)} />
+				{user && (
+					<Button
+						variant='light'
+						color='gray'
+						leftSection={<TbShare />}
+						onClick={() => openShare({ kind: 'album', id: album.id, title: album.title })}
+					>
+						Share
+					</Button>
+				)}
 				{user?.admin && (
 					<Button variant='light' color='gray' onClick={() => openEditAlbumModal(album)}>
 						Edit
